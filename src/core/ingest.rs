@@ -280,7 +280,7 @@ impl Core {
         note: Option<String>,
         lang: crate::infer::lang::Lang,
     ) -> Result<IngestOutcome> {
-        self.ingest_link(url, title, note, None, lang).await
+        self.ingest_link(url, title, note, None, lang, None).await
     }
 
     /// An unreadable link is stored with what came with it and retried by a `Fetch` unit.
@@ -292,13 +292,16 @@ impl Core {
         note: Option<String>,
         shared: Option<String>,
         lang: crate::infer::lang::Lang,
+        // The viewer's zone, for a date read off whatever the link turns out to be.
+        tz: Option<String>,
     ) -> Result<IngestOutcome> {
         // A scheme nothing reads is not a link that failed; it is not a link.
         crate::core::fetch::ensure_readable(url)?;
         match self.read_link(url).await {
-            Ok(read) => self.ingest_read(url, read, title, note, lang).await,
+            Ok(read) => self.ingest_read(url, read, title, note, lang, tz).await,
             Err(Error::Validation(why)) => {
-                self.hold_link(url, title, note, shared, lang, &why).await
+                self.hold_link(url, title, note, shared, lang, tz, &why)
+                    .await
             }
             Err(e) => Err(e),
         }
@@ -333,6 +336,7 @@ impl Core {
         title: Option<String>,
         note: Option<String>,
         lang: crate::infer::lang::Lang,
+        tz: Option<String>,
     ) -> Result<IngestOutcome> {
         let source_url = Some(url.to_string());
         match read {
@@ -347,6 +351,7 @@ impl Core {
                         .with_lang(lang)
                         .with_title(title.or(page_title))
                         .with_note(note)
+                        .with_tz(tz)
                         .with_source_url(source_url),
                 )
                 .await
@@ -361,6 +366,7 @@ impl Core {
                         lang,
                     },
                     source_url,
+                    tz,
                 )
                 .await
             }
@@ -374,6 +380,7 @@ impl Core {
                         lang,
                     },
                     source_url,
+                    tz,
                 )
                 .await
             }
@@ -388,6 +395,7 @@ impl Core {
         note: Option<String>,
         shared: Option<String>,
         lang: crate::infer::lang::Lang,
+        tz: Option<String>,
         why: &str,
     ) -> Result<IngestOutcome> {
         let shared = shared
@@ -401,6 +409,7 @@ impl Core {
             .with_lang(lang)
             .with_title(title.clone())
             .with_note(note)
+            .with_tz(tz)
             .with_source_url(Some(url.to_string()));
         c.metadata["fetch"] = serde_json::json!({
             "pending": true,
@@ -457,7 +466,8 @@ impl Core {
             read @ (ReadLink::Pdf(_) | ReadLink::Image(_)) => {
                 let lang = crate::infer::lang::of_corpus(&src.metadata);
                 let title = title_given.then(|| src.title_hint.clone()).flatten();
-                let out = self.ingest_read(&url, read, title, note, lang).await?;
+                let tz = src.metadata["tz"].as_str().map(str::to_string);
+                let out = self.ingest_read(&url, read, title, note, lang, tz).await?;
                 self.delete_corpus(&src.id).await?;
                 tracing::info!(corpus_id = %src.id, now = %out.id, url = %url, "a held link was read into a file capture");
             }
@@ -736,7 +746,7 @@ impl Core {
     }
 
     pub async fn ingest_pdf(&self, c: PdfCapture) -> Result<IngestOutcome> {
-        self.ingest_pdf_from(c, None).await
+        self.ingest_pdf_from(c, None, None).await
     }
 
     /// The link is provenance on the corpus, as for a fetched page.
@@ -744,6 +754,7 @@ impl Core {
         &self,
         c: PdfCapture,
         source_url: Option<String>,
+        tz: Option<String>,
     ) -> Result<IngestOutcome> {
         let PdfCapture {
             bytes,
@@ -779,6 +790,9 @@ impl Core {
         // PDFs and images bypass `Capture`, so the `Capture::with_lang` key must be written here
         // too.
         metadata["lang"] = serde_json::json!(lang.tag());
+        if let Some(t) = tz.filter(|t| !t.is_empty()) {
+            metadata["tz"] = serde_json::Value::String(t);
+        }
         let note = clean_note(note);
         if let Some(n) = &note {
             metadata["note"] = serde_json::json!(n);
@@ -821,13 +835,14 @@ impl Core {
     }
 
     pub async fn ingest_image(&self, c: ImageCapture) -> Result<IngestOutcome> {
-        self.ingest_image_from(c, None).await
+        self.ingest_image_from(c, None, None).await
     }
 
     pub async fn ingest_image_from(
         &self,
         c: ImageCapture,
         source_url: Option<String>,
+        tz: Option<String>,
     ) -> Result<IngestOutcome> {
         // No vision role is not a refusal: stored, and `Stage::Describe` waits for the role.
         if self.describer.is_none() {
@@ -880,6 +895,9 @@ impl Core {
         // PDFs and images bypass `Capture`, so the `Capture::with_lang` key must be written here
         // too.
         metadata["lang"] = serde_json::json!(lang.tag());
+        if let Some(t) = tz.filter(|t| !t.is_empty()) {
+            metadata["tz"] = serde_json::Value::String(t);
+        }
         let note = clean_note(note);
         if let Some(n) = &note {
             metadata["note"] = serde_json::Value::String(n.clone());

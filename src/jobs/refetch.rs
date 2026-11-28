@@ -55,6 +55,7 @@ mod tests {
                 Some("read this for the API talk".into()),
                 Some("What is a REST API?".into()),
                 crate::infer::lang::Lang::default(),
+                None,
             )
             .await
             .expect("a link that cannot be read is still stored");

@@ -443,7 +443,10 @@ async fn capture(
             Some(u) => {
                 // The body is one link, so this is a fetch; see `refuse_time_fields`.
                 refuse_time_fields(q.intent.as_deref())?;
-                tenant.core.ingest_url(&u, q.title, q.note, lang).await?
+                tenant
+                    .core
+                    .ingest_link(&u, q.title, q.note, None, lang, time.tz)
+                    .await?
             }
             None => {
                 let mut c = crate::core::ingest::Capture::new(text, ORIGIN_WEB)
@@ -502,7 +505,14 @@ async fn capture(
             out.push(
                 tenant
                     .core
-                    .ingest_link(&u, title.clone(), note.clone(), shared, lang)
+                    .ingest_link(
+                        &u,
+                        title.clone(),
+                        note.clone(),
+                        shared,
+                        lang,
+                        time.tz.clone(),
+                    )
                     .await?,
             );
         } else if let Some(text) = fields.remove("text") {
@@ -5861,6 +5871,51 @@ mod patch_tests {
             core.store.get_corpus(&id).await.unwrap().metadata["tz"],
             "Europe/Berlin"
         );
+    }
+
+    #[tokio::test]
+    async fn a_link_keeps_the_zone_it_was_captured_in() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let body = format!(
+            "<html><head><title>Fair</title></head><body><article><h1>Fair</h1>{}</article></body></html>",
+            "<p>The book fair opens on the fourth of September at nine in the morning.</p>"
+                .repeat(6)
+        );
+        Mock::given(method("GET"))
+            .and(path("/fair"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/html"))
+            .mount(&server)
+            .await;
+        let (app, token, core) = app_token_and_core().await;
+        let post = |uri: &str, body: String| {
+            Request::builder()
+                .uri(uri)
+                .method("POST")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "text/plain")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        // Read, and held: the second address answers nothing, so the link itself is stored.
+        for page in ["fair", "gone"] {
+            let res = app
+                .clone()
+                .oneshot(post(
+                    "/api/v1/capture?tz=Europe%2FBerlin",
+                    format!("{}/{page}", server.uri()),
+                ))
+                .await
+                .unwrap();
+            assert!(res.status().is_success(), "{page}: {}", res.status());
+            let id = json_of(res).await["id"].as_str().unwrap().to_string();
+            assert_eq!(
+                core.store.get_corpus(&id).await.unwrap().metadata["tz"],
+                "Europe/Berlin",
+                "{page}: a date on the page is read in the default zone instead"
+            );
+        }
     }
 
     #[tokio::test]

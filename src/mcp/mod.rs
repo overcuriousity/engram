@@ -490,7 +490,10 @@ impl PkdbTools {
             .await
         } else if let Some(raw) = p.url {
             match url::Url::parse(&raw) {
-                Ok(u) => core.ingest_url(&u, p.title, p.note, lang).await,
+                Ok(u) => {
+                    core.ingest_link(&u, p.title, p.note, None, lang, time.tz)
+                        .await
+                }
                 Err(e) => Err(Error::Validation(format!("url: {e}"))),
             }
         } else {
