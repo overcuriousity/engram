@@ -61,7 +61,7 @@ pub(crate) async fn try_supersede(core: &Core, loser: &str, winner: &str, why: &
 }
 
 /// Claim one unit from the instance-wide queue and run it against the core its row names.
-/// A worker never holds a tenant across two units, which round-robins users without a scheduler.
+/// A worker never holds a tenant across two units; the claim itself takes tenants in turn.
 pub async fn run_any(tenants: &crate::tenants::Tenants) -> Result<bool> {
     // Shut, the generating stages are passed over (`Stage::calls_a_generator`); a server never
     // shuts it.

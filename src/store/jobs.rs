@@ -771,8 +771,8 @@ impl Store {
 
 /// Instance-wide: one worker pool serves every tenant.
 impl Control {
-    /// One statement under SQLite's write lock, so two workers never take the same row. Order:
-    /// class, attempts (a failing job yields), seq (interleaves batches and tenants), id.
+    /// Order: class, then the tenant with ready work who was served longest ago, then attempts
+    /// (a failing job yields), seq (interleaves batches), id.
     pub async fn claim_job(&self) -> Result<Option<(String, Job)>> {
         self.claim_job_holding(&[]).await
     }
@@ -796,7 +796,8 @@ impl Control {
         }
     }
 
-    /// One claimed row; the job is `None` where its stage name does not parse.
+    /// One claimed row; the job is `None` where its stage name does not parse. One immediate
+    /// transaction, so two workers never take the same row and the turn moves with the claim.
     async fn claim_row(
         &self,
         held: &[Stage],
@@ -806,37 +807,92 @@ impl Control {
         } else {
             format!("AND stage NOT IN ({})", vec!["?"; held.len()].join(", "))
         };
-        let sql = format!(
-            "UPDATE jobs
-                SET state = 'running', claimed_at = ?, attempts = attempts + 1
-              WHERE id = (
-                SELECT id FROM jobs
-                 WHERE state = 'pending' AND run_after <= ? {except}
-                 ORDER BY class, attempts, seq, id LIMIT 1
-              )
-              RETURNING id, subject, stage, target_kind, target_id, attempts"
+        let at = now();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // The head of the queue, in the order `idx_jobs_claim3` walks.
+        let head = format!(
+            "SELECT id, subject, class FROM jobs
+              WHERE state = 'pending' AND run_after <= ? {except}
+              ORDER BY class, attempts, seq, id LIMIT 1"
         );
         // runtime: the claim leaves out a variable list of held stages.
-        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(now())
-            .bind(now());
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(head)).bind(at);
         for stage in held {
             q = q.bind(stage.as_str());
         }
-        let row = q.fetch_optional(&self.pool).await?;
+        let Some(row) = q.fetch_optional(&mut *tx).await? else {
+            return Ok(None);
+        };
+        let mut id: i64 = row.get("id");
+        let subject: String = row.get("subject");
+        let class: i64 = row.get("class");
 
-        Ok(row.map(|r| {
-            let id: i64 = r.get("id");
-            let stage: String = r.get("stage");
-            let job = Stage::parse(&stage).map(|stage| Job {
-                id,
-                stage,
-                target_kind: r.get("target_kind"),
-                target_id: r.get("target_id"),
-                attempts: r.get("attempts"),
-            });
-            (r.get::<String, _>("subject"), id, stage, job)
-        }))
+        // Another tenant with ready work in this class and an older turn goes first.
+        let waiting = format!(
+            "SELECT u.subject FROM users u
+              WHERE u.subject <> ?1
+                AND COALESCE((SELECT turn FROM served WHERE subject = u.subject), 0)
+                  < COALESCE((SELECT turn FROM served WHERE subject = ?1), 0)
+                AND EXISTS (SELECT 1 FROM jobs
+                             WHERE subject = u.subject AND state = 'pending' AND class = ?2
+                               AND run_after <= ?3 {except})
+              ORDER BY COALESCE((SELECT turn FROM served WHERE subject = u.subject), 0), u.subject
+              LIMIT 1"
+        );
+        // runtime: the claim leaves out a variable list of held stages.
+        let mut q = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(waiting))
+            .bind(&subject)
+            .bind(class)
+            .bind(at);
+        for stage in held {
+            q = q.bind(stage.as_str());
+        }
+        if let Some(other) = q.fetch_optional(&mut *tx).await? {
+            let own = format!(
+                "SELECT id FROM jobs
+                  WHERE subject = ? AND state = 'pending' AND class = ? AND run_after <= ? {except}
+                  ORDER BY attempts, seq, id LIMIT 1"
+            );
+            // runtime: the claim leaves out a variable list of held stages.
+            let mut q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(own))
+                .bind(&other)
+                .bind(class)
+                .bind(at);
+            for stage in held {
+                q = q.bind(stage.as_str());
+            }
+            if let Some(theirs) = q.fetch_optional(&mut *tx).await? {
+                id = theirs;
+            }
+        }
+
+        let r = sqlx::query!(
+            "UPDATE jobs SET state = 'running', claimed_at = ?, attempts = attempts + 1
+              WHERE id = ?
+              RETURNING id, subject, stage, target_kind, target_id, attempts",
+            at,
+            id
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        sqlx::query!(
+            "INSERT INTO served (subject, turn)
+             VALUES (?, (SELECT COALESCE(MAX(turn), 0) + 1 FROM served))
+             ON CONFLICT(subject) DO UPDATE SET turn = excluded.turn",
+            r.subject
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        let job = Stage::parse(&r.stage).map(|stage| Job {
+            id: r.id,
+            stage,
+            target_kind: r.target_kind,
+            target_id: r.target_id,
+            attempts: r.attempts,
+        });
+        Ok(Some((r.subject, r.id, r.stage, job)))
     }
 
     pub async fn waiting_on(&self, subject: &str, stages: &[Stage]) -> Result<i64> {
@@ -1889,6 +1945,66 @@ mod tests {
             .unwrap();
         assert!(a.live_job(Stage::Embed, "shared-id").await.unwrap());
         assert!(!b.live_job(Stage::Embed, "shared-id").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_tenants_backlog_does_not_make_another_tenant_wait_behind_it() {
+        let control = crate::store::control::Control::memory().await.unwrap();
+        control.provision("sub-a", None).await.unwrap();
+        control.provision("sub-b", None).await.unwrap();
+        let a = crate::store::Store::memory_with(control.clone())
+            .await
+            .unwrap()
+            .for_subject("sub-a");
+        let b = crate::store::Store::memory_with(control.clone())
+            .await
+            .unwrap()
+            .for_subject("sub-b");
+        for doc in ["a1", "a2", "a3", "a4"] {
+            a.enqueue(Stage::Embed, "corpus", doc).await.unwrap();
+        }
+        b.enqueue(Stage::Embed, "corpus", "b1").await.unwrap();
+        b.enqueue(Stage::Embed, "corpus", "b2").await.unwrap();
+
+        let mut order = Vec::new();
+        while let Some((subject, job)) = control.claim_job().await.unwrap() {
+            order.push(format!("{subject}:{}", job.target_id));
+        }
+        assert_eq!(
+            order,
+            [
+                "sub-a:a1", "sub-b:b1", "sub-a:a2", "sub-b:b2", "sub-a:a3", "sub-a:a4"
+            ],
+            "taken in turn while both have work, each in its own order"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_turn_does_not_outrank_what_someone_is_waiting_on() {
+        let control = crate::store::control::Control::memory().await.unwrap();
+        control.provision("sub-a", None).await.unwrap();
+        control.provision("sub-b", None).await.unwrap();
+        let a = crate::store::Store::memory_with(control.clone())
+            .await
+            .unwrap()
+            .for_subject("sub-a");
+        let b = crate::store::Store::memory_with(control.clone())
+            .await
+            .unwrap()
+            .for_subject("sub-b");
+        a.enqueue(Stage::Embed, "corpus", "a1").await.unwrap();
+        a.enqueue(Stage::Embed, "corpus", "a2").await.unwrap();
+        // Background work of the tenant whose turn it would be.
+        b.arm_now(Stage::Consolidate, "collection", "all")
+            .await
+            .unwrap();
+
+        let (first, _) = control.claim_job().await.unwrap().unwrap();
+        let (second, _) = control.claim_job().await.unwrap().unwrap();
+        let (third, job) = control.claim_job().await.unwrap().unwrap();
+        assert_eq!((first.as_str(), second.as_str()), ("sub-a", "sub-a"));
+        assert_eq!(third, "sub-b");
+        assert_eq!(job.stage, Stage::Consolidate);
     }
 
     #[tokio::test]
