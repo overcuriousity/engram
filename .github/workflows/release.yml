@@ -309,10 +309,9 @@ jobs:
             --notes-file notes.md \
             dist/*.tar.gz dist/*.apk dist/install.sh dist/SHA256SUMS
 
-      # The stamp goes back to master, so the next release's notes are its own and not the whole
-      # section again. After the release, and never failing it: where master has moved on under
-      # the same lines, or refuses the push, the next notes repeat these and nothing else is lost.
-      # A push by this token starts no workflow, so this does not release itself.
+      # The stamp goes back to master, so the next release's notes are its own. Never failing a
+      # release that is out: where master moved on under these lines or refuses the push, the next
+      # notes repeat these. A push by this token starts no workflow, so this releases nothing.
       - name: Commit the stamped changelog to master
         run: |
           set -euo pipefail

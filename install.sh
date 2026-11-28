@@ -1,7 +1,6 @@
 #!/bin/sh
 # Fetch the newest released engram binary for this machine and put it on PATH; POSIX sh, curl, tar, sha256.
-# Offline: install.sh --archive engram-<version>-<target>-offline.tar.gz [--system] [--prefix DIR]
-# --system and --prefix also work without --archive: the downloaded bundle is installed the same way.
+# Offline: install.sh --archive engram-<version>-<target>-offline.tar.gz; [--system] [--prefix DIR] with or without it.
 # Environment: ENGRAM_INSTALL_DIR (default: see `pick_dir`), ENGRAM_VERSION (a tag; default: newest).
 set -eu
 
