@@ -283,6 +283,22 @@ async fn tenant_store(
     engram::store::Store::connect(&path.to_string_lossy(), control.clone(), &user.subject).await
 }
 
+/// Removes a base's file and its WAL and SHM beside it; answers what could not be removed and
+/// why. A file that is not there is not a failure: a checkpointed base has no WAL.
+fn remove_base_files(db: &std::path::Path) -> Vec<String> {
+    ["", "-wal", "-shm"]
+        .iter()
+        .filter_map(|ext| {
+            let path = format!("{}{ext}", db.display());
+            match std::fs::remove_file(&path) {
+                Ok(()) => None,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => Some(format!("{path} ({e})")),
+            }
+        })
+        .collect()
+}
+
 /// The account subcommands; returns whether one ran. The operator at a shell, no admin role.
 async fn run_account_command(
     args: &Args,
@@ -343,8 +359,13 @@ async fn run_account_command(
             }
         }
         control.delete_user(subject).await?;
-        for ext in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{ext}", db.display()));
+        let left = remove_base_files(&db);
+        if !left.is_empty() {
+            return Err(Error::Validation(format!(
+                "{subject}'s row, credentials and vectors are gone, but not every file: {}. \
+                 Remove what is left by hand; it still holds their notes.",
+                left.join("; ")
+            )));
         }
         println!("{subject} is gone");
         return Ok(true);
@@ -942,5 +963,20 @@ mod tests {
 
         let bare = Args::try_parse_from(["engram"]).expect("no flags");
         assert!(!server_command(&bare), "a bare pipe is still a capture");
+    }
+
+    #[test]
+    fn a_base_file_that_will_not_go_is_named_and_a_missing_one_is_not() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let db = dir.path().join("sub-a.db");
+        std::fs::write(&db, b"notes").expect("the base");
+        assert!(remove_base_files(&db).is_empty(), "no WAL is not a failure");
+        assert!(!db.exists());
+
+        // A directory in the file's place cannot be unlinked, whoever runs the test.
+        std::fs::create_dir(&db).expect("a directory");
+        let left = remove_base_files(&db);
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].starts_with(&db.display().to_string()), "{left:?}");
     }
 }
