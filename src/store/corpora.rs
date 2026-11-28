@@ -804,6 +804,27 @@ impl Store {
         Ok(())
     }
 
+    /// As `set_read_text`, for a capture whose text is its identity: a held link that was
+    /// filled is hashed as the page, so the same page captured again is a duplicate.
+    pub async fn set_fetched_text(&self, id: &str, text: &str, shingles: Vec<u64>) -> Result<()> {
+        let hash = content_hash(text);
+        let res = sqlx::query!(
+            "UPDATE corpora SET raw_text = ?, shingles = ?, content_hash = ?, updated_at = ?
+              WHERE id = ?",
+            text,
+            super::shingle::encode(&shingles),
+            hash,
+            now(),
+            id
+        )
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(Error::NotFound);
+        }
+        Ok(())
+    }
+
     pub async fn set_corpus_metadata(&self, id: &str, metadata: &serde_json::Value) -> Result<()> {
         let res = sqlx::query!(
             "UPDATE corpora SET metadata = ?, updated_at = ? WHERE id = ?",

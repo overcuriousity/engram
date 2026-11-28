@@ -435,8 +435,16 @@ impl Core {
         let note = src.metadata["note"].as_str().map(str::to_string);
         match read {
             ReadLink::Page { markdown, title } => {
+                // The page may have been captured meanwhile; one source holds it, not two.
+                if let Some(stored) = self.store.find_by_hash(&content_hash(&markdown)).await?
+                    && stored.id != src.id
+                {
+                    self.delete_corpus(&src.id).await?;
+                    tracing::info!(corpus_id = %src.id, stored = %stored.id, url = %url, "a held link was read; its page is already stored");
+                    return Ok(());
+                }
                 let sig = crate::store::shingle::signature(&markdown);
-                self.store.set_read_text(&src.id, &markdown, sig).await?;
+                self.store.set_fetched_text(&src.id, &markdown, sig).await?;
                 if !title_given && let Some(t) = title.as_deref() {
                     self.store.set_title_hint(&src.id, t).await?;
                 }
