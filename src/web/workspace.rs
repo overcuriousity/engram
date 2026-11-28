@@ -507,6 +507,17 @@ async fn ask_submit(
     Ok(axum::Json(serde_json::json!({ "id": handoff })).into_response())
 }
 
+/// What the error frame says: the page shows it as text, so a store or parse failure is
+/// withheld and written to the log instead.
+fn stream_error(e: &Error) -> String {
+    if e.status().is_server_error() {
+        tracing::error!(error = %e, stream = "ask", "stream failed");
+    } else {
+        tracing::debug!(error = %e, stream = "ask", "stream rejected");
+    }
+    e.client_message()
+}
+
 /// Takes an `Identity`: an unauthenticated inference endpoint would be a free-inference hole.
 /// Leaving before `Done` records nothing: the id reaches the page only there.
 async fn ask_stream(
@@ -533,7 +544,7 @@ async fn ask_stream(
             yield match ev {
                 Ok(e) => sse_event(e),
                 // Terminal: the `try_stream!` producer ends at its first error.
-                Err(e) => Ok(SseEvent::default().event("error").data(e.to_string())),
+                Err(e) => Ok(SseEvent::default().event("error").data(stream_error(&e))),
             };
         }
     };
@@ -932,6 +943,20 @@ async fn ask_door(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ask_streams_error_frame_withholds_what_the_store_said() {
+        let e = crate::error::Error::Store("no such table: sources".into());
+        let said = stream_error(&e);
+        assert!(!said.contains("sources"), "{said}");
+        assert!(said.contains("internal error"), "{said}");
+        let asked = crate::error::Error::Validation("q is empty".into());
+        let said = stream_error(&asked);
+        assert!(
+            said.contains("q is empty"),
+            "a refusal is still explained: {said}"
+        );
+    }
     use crate::web::test_support::{app_with_cookie, body_of, get_body};
     use axum::body::Body;
     use axum::http::{Request, StatusCode};

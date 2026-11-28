@@ -278,6 +278,17 @@ enum CoreSource {
     Tenant(std::sync::Arc<crate::tenants::Tenants>, String),
 }
 
+/// A tool's failure as the caller may read it: logged in full here, since a tool result is
+/// not an HTTP response and nothing else writes it down.
+fn failed(what: &str, e: &Error) -> String {
+    if e.status().is_server_error() {
+        tracing::error!(error = %e, tool = what, "MCP tool failed");
+    } else {
+        tracing::debug!(error = %e, tool = what, "MCP tool refused");
+    }
+    format!("{what} failed: {}", e.client_message())
+}
+
 impl CoreSource {
     async fn core(&self) -> crate::error::Result<Core> {
         match self {
@@ -457,7 +468,7 @@ impl PkdbTools {
     async fn ingest(&self, Parameters(p): Parameters<IngestParams>) -> String {
         let core = match self.source.core().await {
             Ok(c) => c,
-            Err(e) => return format!("Ingest failed: {e}"),
+            Err(e) => return failed("Ingest", &e),
         };
         let supplied = [p.text.is_some(), p.url.is_some(), p.file_base64.is_some()]
             .iter()
@@ -471,11 +482,11 @@ impl PkdbTools {
         if p.text.is_none()
             && let Err(e) = crate::web::api::refuse_time_fields(p.intent.as_deref())
         {
-            return format!("Ingest failed: {e}");
+            return failed("Ingest", &e);
         }
         let time = match crate::web::api::capture_time(p.tz, p.intent) {
             Ok(t) => t,
-            Err(e) => return format!("Ingest failed: {e}"),
+            Err(e) => return failed("Ingest", &e),
         };
         let lang = self.source.lang(&core).await;
         let outcome = if let Some(text) = p.text {
@@ -543,7 +554,7 @@ impl PkdbTools {
                     o.id
                 ),
             },
-            Err(e) => format!("Ingest failed: {e}"),
+            Err(e) => failed("Ingest", &e),
         }
     }
 
@@ -557,7 +568,7 @@ impl PkdbTools {
     async fn read(&self, Parameters(p): Parameters<ReadParams>) -> String {
         let core = match self.source.core().await {
             Ok(c) => c,
-            Err(e) => return format!("Read failed: {e}"),
+            Err(e) => return failed("Read", &e),
         };
         let (head, body) = match core.store.get_corpus(&p.id).await {
             Ok(c) => (corpus_head(&c), c.raw_text),
@@ -566,7 +577,7 @@ impl PkdbTools {
                 Ok(a) => match &a.corpus_id {
                     Some(cid) => match core.store.get_corpus(cid).await {
                         Ok(c) => (corpus_head(&c), c.raw_text),
-                        Err(e) => return format!("Read failed: {e}"),
+                        Err(e) => return failed("Read", &e),
                     },
                     None => (
                         format!(
@@ -582,9 +593,9 @@ impl PkdbTools {
                 Err(Error::NotFound) => {
                     return format!("Nothing stored under `{}`.", p.id);
                 }
-                Err(e) => return format!("Read failed: {e}"),
+                Err(e) => return failed("Read", &e),
             },
-            Err(e) => return format!("Read failed: {e}"),
+            Err(e) => return failed("Read", &e),
         };
         format!(
             "{head}\n\n{}",
@@ -602,13 +613,13 @@ impl PkdbTools {
     async fn due(&self, Parameters(p): Parameters<DueParams>) -> String {
         let core = match self.source.core().await {
             Ok(c) => c,
-            Err(e) => return format!("Due failed: {e}"),
+            Err(e) => return failed("Due", &e),
         };
         let now = core.clock.now();
         let horizon = due_horizon(now, p.horizon_hours.unwrap_or(core.time.horizon_hours));
         match core.store.open_due(now, horizon).await {
             Ok(rows) => format_due(&rows, now),
-            Err(e) => format!("Due failed: {e}"),
+            Err(e) => failed("Due", &e),
         }
     }
 
@@ -632,7 +643,7 @@ impl PkdbTools {
         };
         let core = match self.source.core().await {
             Ok(c) => c,
-            Err(e) => return format!("Search failed: {e}"),
+            Err(e) => return failed("Search", &e),
         };
         // The cap `Core::search` applies, so an explanation cannot change what the door returns.
         let cap = core
@@ -646,7 +657,7 @@ impl PkdbTools {
             .await
         {
             Ok((r, outcome)) => format_search_results(&r, explain.then_some(&outcome.explanation)),
-            Err(e) => format!("Search failed: {e}"),
+            Err(e) => failed("Search", &e),
         }
     }
 
@@ -658,7 +669,7 @@ impl PkdbTools {
     async fn ask(&self, Parameters(p): Parameters<AskParams>) -> String {
         let core = match self.source.core().await {
             Ok(c) => c,
-            Err(e) => return format!("Ask failed: {e}"),
+            Err(e) => return failed("Ask", &e),
         };
         match core
             .ask(
@@ -673,7 +684,7 @@ impl PkdbTools {
             .await
         {
             Ok(a) => format_answer(&a),
-            Err(e) => format!("Ask failed: {e}"),
+            Err(e) => failed("Ask", &e),
         }
     }
     #[tool(
@@ -709,7 +720,7 @@ impl PkdbTools {
         };
         let core = match self.source.core().await {
             Ok(c) => c,
-            Err(e) => return format!("Decide failed: {e}"),
+            Err(e) => return failed("Decide", &e),
         };
         // See `Core::decides`: only the contained build, whose decider stands for nothing.
         if !core.decides() {
@@ -717,7 +728,7 @@ impl PkdbTools {
         }
         match core.decide(&req, crate::store::feedback::Door::Mcp).await {
             Ok(d) => format_decision(&d),
-            Err(e) => format!("Decide failed: {e}"),
+            Err(e) => failed("Decide", &e),
         }
     }
 }
@@ -1046,6 +1057,20 @@ pub fn mcp_router(state: AppState) -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tool_failure_withholds_what_the_store_said() {
+        let e = crate::error::Error::Store("no such table: sources".into());
+        let said = failed("Search", &e);
+        assert!(!said.contains("sources"), "{said}");
+        assert!(said.contains("internal error"), "{said}");
+        let asked = crate::error::Error::Validation("q is empty".into());
+        let said = failed("Search", &asked);
+        assert!(
+            said.contains("q is empty"),
+            "a refusal is still explained: {said}"
+        );
+    }
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
