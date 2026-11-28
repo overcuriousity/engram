@@ -226,6 +226,17 @@ fn data_command(args: &Args) -> bool {
         || args.replay_decisions
 }
 
+/// Whether the server half was asked for by name, so `verb` leaves stdin alone. `--config`
+/// counts: only the server reads one, and a supervisor's pipe on stdin is not a note.
+fn server_command(args: &Args) -> bool {
+    args.config.is_some()
+        || args.print_config
+        || args.backup.is_some()
+        || args.backup_check.is_some()
+        || data_command(args)
+        || args.user.is_some()
+}
+
 /// The data commands that must not run beside a server: its writes during the swap or delete
 /// would be lost or orphaned.
 fn exclusive_data_command(args: &Args) -> bool {
@@ -365,15 +376,10 @@ async fn main() -> anyhow::Result<()> {
 
     // The client half needs no config or database. Server flags are passed so `verb` stands down
     // before it reads stdin: `echo yes | engram --delete-user x` is not a note.
-    let server_command = args.print_config
-        || args.backup.is_some()
-        || args.backup_check.is_some()
-        || data_command(&args)
-        || args.user.is_some();
     use std::io::IsTerminal;
     let verb = engram::cli::args::verb(
         &args.cli,
-        server_command,
+        server_command(&args),
         !std::io::stdin().is_terminal(),
         || {
             use std::io::Read;
@@ -913,5 +919,29 @@ mod startup_tests {
     #[test]
     fn a_valid_local_config_passes() {
         assert!(validate_auth(&Config::test_default()).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn a_config_path_asks_for_the_server_and_stdin_is_left_alone() {
+        let args = Args::try_parse_from(["engram", "--config", "/etc/engram/config.toml"])
+            .expect("the flag parses");
+        assert!(server_command(&args));
+        let read = std::cell::Cell::new(false);
+        let verb = engram::cli::args::verb(&args.cli, server_command(&args), true, || {
+            read.set(true);
+            Ok("a line from the supervisor's pipe".into())
+        })
+        .expect("no verb was named");
+        assert!(verb.is_none(), "the pipe became a capture");
+        assert!(!read.get(), "stdin was read, and an open pipe blocks there");
+
+        let bare = Args::try_parse_from(["engram"]).expect("no flags");
+        assert!(!server_command(&bare), "a bare pipe is still a capture");
     }
 }
