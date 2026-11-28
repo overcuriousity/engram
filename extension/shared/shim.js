@@ -4,6 +4,7 @@ const engramBrowser = globalThis.browser ?? globalThis.chrome;
 globalThis.engramShim = {
   runtime: engramBrowser.runtime,
   tabs: engramBrowser.tabs,
+  windows: engramBrowser.windows,
   scripting: engramBrowser.scripting,
   storage: engramBrowser.storage,
   permissions: engramBrowser.permissions,

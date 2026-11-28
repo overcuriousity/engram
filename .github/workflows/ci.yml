@@ -191,5 +191,5 @@ jobs:
       - run: cargo install --git https://github.com/overcuriousity/overcuriousity-dev-manifest --tag v2026.11.1 oc-check --locked
       - run: oc-check .
       - run: shellcheck install.sh build-lowmem.sh extension/pack.sh scripts/*.sh
-      - run: node --test assets/js/*.test.mjs
+      - run: node --test assets/js/*.test.mjs extension/tests/*.test.mjs
       - run: sh scripts/test-stamp-changelog.sh
