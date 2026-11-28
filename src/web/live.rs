@@ -78,13 +78,21 @@ pub fn sse_response(rx: broadcast::Receiver<LiveEvent>, reconnecting: bool) -> R
         Ok::<_, Infallible>(frame(name))
     });
     let stream = tokio_stream::iter(first).chain(changes);
-    let mut res = Sse::new(stream)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
-        .into_response();
-    res.headers_mut()
-        .insert("x-accel-buffering", HeaderValue::from_static("no"));
+    let mut res = unbuffered(
+        Sse::new(stream)
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+            .into_response(),
+    );
     res.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+/// Tells nginx not to hold a stream back, whatever its `location` says: a buffered answer
+/// arrives all at once, after the wait it was streamed to fill.
+pub fn unbuffered(mut res: Response) -> Response {
+    res.headers_mut()
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
     res
 }
 

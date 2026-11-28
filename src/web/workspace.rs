@@ -564,9 +564,11 @@ async fn ask_stream(
         }
     };
     // Kept alive: a slow model outlasts a proxy's idle timeout.
-    Ok(Sse::new(events)
-        .keep_alive(KeepAlive::default())
-        .into_response())
+    Ok(crate::web::live::unbuffered(
+        Sse::new(events)
+            .keep_alive(KeepAlive::default())
+            .into_response(),
+    ))
 }
 
 /// JSON for every payload: SSE frames data by line, so newlines would not survive.

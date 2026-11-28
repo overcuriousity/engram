@@ -1788,9 +1788,11 @@ async fn ask_stream(
         }
     };
     // Kept alive: a slow model outlasts a proxy's idle timeout.
-    Ok(Sse::new(events)
-        .keep_alive(KeepAlive::default())
-        .into_response())
+    Ok(crate::web::live::unbuffered(
+        Sse::new(events)
+            .keep_alive(KeepAlive::default())
+            .into_response(),
+    ))
 }
 
 /// One POST streams its own response, as `ask_stream` does.
@@ -1873,9 +1875,11 @@ async fn search_stream(tenant: Tenant, Query(q): Query<SearchParams>) -> Result<
             });
         }
     };
-    Ok(Sse::new(events)
-        .keep_alive(KeepAlive::default())
-        .into_response())
+    Ok(crate::web::live::unbuffered(
+        Sse::new(events)
+            .keep_alive(KeepAlive::default())
+            .into_response(),
+    ))
 }
 
 /// `stream` names the route in the log line.
@@ -2527,6 +2531,13 @@ pub(crate) mod tests {
     async fn sse_body(app: &axum::Router, uri: &str, token: &str) -> String {
         let res = app.clone().oneshot(get(uri, Some(token))).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK, "{uri}");
+        assert_eq!(
+            res.headers()
+                .get("x-accel-buffering")
+                .and_then(|v| v.to_str().ok()),
+            Some("no"),
+            "{uri}: a proxy holds this stream back until it ends"
+        );
         String::from_utf8(
             axum::body::to_bytes(res.into_body(), usize::MAX)
                 .await
@@ -2655,6 +2666,7 @@ pub(crate) mod tests {
             ))
             .await
             .unwrap();
+        assert_eq!(res.headers()["x-accel-buffering"], "no");
         crate::web::test_support::body_of(res).await;
         core.background.wait_idle().await;
         assert_eq!(
@@ -4376,6 +4388,7 @@ pub(crate) mod tests {
             ))
             .await
             .unwrap();
+        assert_eq!(res.headers()["x-accel-buffering"], "no");
         let body = crate::web::test_support::body_of(res).await;
         let frames = sse_frames(&body);
         let reads: Vec<_> = frames.iter().filter(|(n, _)| n == "read").collect();

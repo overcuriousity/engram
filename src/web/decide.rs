@@ -413,9 +413,11 @@ pub(crate) fn decide_sse(
         }
     };
     // Kept alive: sixteen reads on a slow model outlast a proxy's idle timeout.
-    Sse::new(events)
-        .keep_alive(KeepAlive::default())
-        .into_response()
+    crate::web::live::unbuffered(
+        Sse::new(events)
+            .keep_alive(KeepAlive::default())
+            .into_response(),
+    )
 }
 
 /// JSON for every payload but `error`: SSE frames data by line.
