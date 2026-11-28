@@ -1123,7 +1123,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_recurring_done_arms_the_next_occurrence() {
-        let core = test_core().await;
+        let mut core = test_core().await;
         let out = core
             .ingest_capture(Capture::new("Pay rent", "ui"))
             .await
@@ -1156,6 +1156,7 @@ mod tests {
             })
             .await
             .unwrap();
+        core.clock = crate::core::context::Clock::Fixed(at + 3_600);
         let (app, cookie) = app_with_cookie(core.clone()).await;
         app.oneshot(form(
             &format!("/ui/moments/{id}/done"),

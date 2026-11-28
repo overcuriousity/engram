@@ -282,6 +282,14 @@ impl Store {
     /// Fills `series_id` (own id for a head with a rule) and `origin_corpus_id`, which
     /// `carry_moments` would make underivable. For a merge, the lineage's note if it names one.
     pub async fn insert_moment(&self, m: &NewMoment) -> Result<String> {
+        let mut conn = self.pool.acquire().await?;
+        insert_moment_on(&mut conn, m).await
+    }
+}
+
+/// On a connection, so `complete_and_arm` writes the successor inside its own transaction.
+async fn insert_moment_on(conn: &mut sqlx::SqliteConnection, m: &NewMoment) -> Result<String> {
+    {
         let id = new_id();
         let series: Option<String> = match (&m.series_id, &m.rule) {
             (Some(s), _) => Some(s.clone()),
@@ -292,7 +300,7 @@ impl Store {
             "SELECT corpus_id FROM artifacts WHERE id = ?",
             &m.artifact_id
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *conn)
         .await?
         .flatten()
         {
@@ -306,7 +314,7 @@ impl Store {
                       LIMIT 2"#,
                     &m.artifact_id
                 )
-                .fetch_all(&self.pool)
+                .fetch_all(&mut *conn)
                 .await?;
                 match roots.len() {
                     1 => roots.into_iter().next(),
@@ -330,11 +338,13 @@ impl Store {
             &corpus,
             crate::store::now()
         )
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         Ok(id)
     }
+}
 
+impl Store {
     /// `IS`, not `=`, so an undated reminder matches. `moved_from` stops a re-read restoring a
     /// corrected date; `moved_at` covers the undated probe of a row moved off no instant.
     pub async fn has_moment_at(
@@ -544,6 +554,13 @@ impl Store {
     /// Also adopts the earlier rows of the same rule, so a `COUNT` spanning pre-column rows
     /// counts them. Safe to call on a row that already has a series.
     pub async fn adopt_into_own_series(&self, id: &str) -> Result<()> {
+        let mut conn = self.pool.acquire().await?;
+        adopt_into_own_series_on(&mut conn, id).await
+    }
+}
+
+async fn adopt_into_own_series_on(conn: &mut sqlx::SqliteConnection, id: &str) -> Result<()> {
+    {
         sqlx::query!(
             "UPDATE moments SET series_id = ?
               WHERE series_id IS NULL
@@ -558,11 +575,13 @@ impl Store {
             id,
             id
         )
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         Ok(())
     }
+}
 
+impl Store {
     /// Immune to supersession: `carry_moments` moves only the open row, so per-artifact counts
     /// would re-arm past `COUNT`.
     pub async fn occurrences_in_series(&self, series_id: &str) -> Result<i64> {
@@ -747,6 +766,44 @@ impl Store {
         .await?
         .rows_affected()
             > 0)
+    }
+
+    /// One transaction: the claim, the series adoption and the successor stand or fall
+    /// together. `next` is not written where a row already sits on its instant.
+    pub async fn complete_and_arm(
+        &self,
+        id: &str,
+        at: i64,
+        next: Option<&NewMoment>,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let claimed = sqlx::query!(
+            "UPDATE moments SET done_at = ? WHERE id = ? AND done_at IS NULL",
+            at,
+            id
+        )
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if claimed == 0 {
+            return Ok(false);
+        }
+        if let Some(n) = next {
+            let parked: i64 = sqlx::query_scalar!(
+                "SELECT COUNT(*) FROM moments WHERE artifact_id = ? AND kind = ? AND at IS ?",
+                &n.artifact_id,
+                n.kind.as_str(),
+                n.at
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            if parked == 0 {
+                adopt_into_own_series_on(&mut tx, id).await?;
+                insert_moment_on(&mut tx, n).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     pub async fn undo_done(&self, id: &str) -> Result<()> {
