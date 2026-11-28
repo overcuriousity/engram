@@ -267,6 +267,17 @@ async fn capture_submit(
 ) -> UiResult<Response> {
     // The account setting, or `Accept-Language` on automatic.
     let lang = crate::web::state::capture_lang(&tenant, &headers).await;
+    // A box holding one link is a link, as `POST /api/v1/capture` reads it: the page is fetched,
+    // not its address stored.
+    let from_ask = f.from_ask.as_deref().is_some_and(|s| !s.is_empty());
+    if !from_ask && let Some(url) = crate::core::fetch::only_a_url(&f.text) {
+        let tz = viewer_zone(f.tz.as_deref());
+        let out = tenant
+            .core
+            .ingest_link(&url, None, None, None, lang, tz)
+            .await?;
+        return Ok(captured(out));
+    }
     // A kept answer is an ordinary paste with an `ask` origin and metadata.
     // The two travel together: if the ask row is gone, it falls back to a plain paste.
     let capture = match f.from_ask.as_deref().filter(|s| !s.is_empty()) {
@@ -314,7 +325,11 @@ async fn capture_submit(
                 .with_tz(viewer_zone(f.tz.as_deref())),
         )
         .await?;
-    Ok(HtmlTemplate(CapturedTemplate {
+    Ok(captured(out))
+}
+
+fn captured(out: crate::core::ingest::IngestOutcome) -> Response {
+    HtmlTemplate(CapturedTemplate {
         id: out.id,
         duplicate: out.duplicate,
         near_dupe_percent: out
@@ -324,7 +339,7 @@ async fn capture_submit(
             .unwrap_or(0),
         near_dupe_of: out.near_duplicate.map(|n| n.corpus_id),
     })
-    .into_response())
+    .into_response()
 }
 
 /// An unknown name is dropped, not refused: nobody typed this field, and a 400 would lose the capture.
@@ -2408,6 +2423,53 @@ mod tests {
             receipt < pane,
             "the receipt is above the pane, not inside it: {html}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_link_pasted_into_the_box_is_read_not_stored_as_its_address() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let page = format!(
+            "<html><head><title>Fair</title></head><body><article><h1>Fair</h1>{}</article></body></html>",
+            "<p>The book fair opens on the fourth of September at nine in the morning.</p>"
+                .repeat(6)
+        );
+        Mock::given(method("GET"))
+            .and(path("/fair"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(page, "text/html"))
+            .mount(&server)
+            .await;
+        let core = crate::core::test_support::test_core().await;
+        let (app, cookie) = app_with_cookie(core.clone()).await;
+        let link = format!("{}/fair", server.uri());
+        let body = format!(
+            "text={}&tz=Europe%2FBerlin",
+            link.replace(':', "%3A").replace('/', "%2F")
+        );
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/ui/capture")
+                    .header("cookie", &cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(res.status().is_success(), "{}", res.status());
+        let stored = core.store.list_corpora(10, 0).await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].origin, crate::core::ingest::ORIGIN_FETCH);
+        assert_eq!(stored[0].source_url.as_deref(), Some(link.as_str()));
+        assert!(
+            stored[0].raw_text.contains("book fair opens"),
+            "the address was kept as the text: {}",
+            stored[0].raw_text
+        );
+        assert_eq!(stored[0].metadata["tz"], "Europe/Berlin");
     }
 
     #[tokio::test]
