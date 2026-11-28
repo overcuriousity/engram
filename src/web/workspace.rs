@@ -1926,6 +1926,18 @@ mod tests {
             f.contains("textContent"),
             "an error string is the one payload here that went through no renderer"
         );
+        assert!(
+            !f.contains("!target.id"),
+            "a target without an id fails silently: {f}"
+        );
+        let wipe = f
+            .split_once("target.textContent = ''")
+            .expect("the rail is no longer emptied")
+            .0;
+        assert!(
+            wipe.trim_end().ends_with("if (target.id === 'results') {"),
+            "a failed save wipes the card it was typed into: {f}"
+        );
         let r = js
             .split_once("function reasonOf(")
             .expect("the driver has no reasonOf()")

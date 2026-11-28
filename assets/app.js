@@ -1352,14 +1352,21 @@
   }
 
   function failedSwap(target, xhr) {
-    if (!target || !target.id) return;
+    if (!target) return;
     var reason = 'Server unreachable.';
     if (xhr) reason = reasonOf(xhr) || ('engram answered ' + xhr.status + '.');
-    target.textContent = '';
-    target.appendChild(notice('danger', 'That did not work · ' + reason));
-    // Nothing filled the rail.
-    var head = document.getElementById('rail-head');
-    if (head && target.id === 'results') head.textContent = '';
+    var box = notice('danger', 'That did not work · ' + reason);
+    box.setAttribute('data-failed-note', '');
+    // Only the rail is emptied: nothing filled it. Anywhere else the target is what the
+    // action was on, a card or a form with typed text, and it stays under the notice.
+    if (target.id === 'results') {
+      target.textContent = '';
+      var head = document.getElementById('rail-head');
+      if (head) head.textContent = '';
+    }
+    var old = target.querySelector(':scope > [data-failed-note]');
+    if (old) old.remove();
+    target.insertBefore(box, target.firstChild);
   }
 
   // The API answers `{"error": …}`; a `/ui` route answers a page marking its sentence `data-error-detail`.
