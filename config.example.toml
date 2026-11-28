@@ -405,6 +405,8 @@ fetch_max_bytes = 8388608
 min_extracted_chars = 200
 image_max_bytes = 26214400
 pdf_max_bytes = 52428800
+# Seconds one PDF may take to extract; past that it is parked as failed, to be re-extracted by hand.
+pdf_timeout_secs = 600
 # Longest edge of the preview; the original is stored untouched.
 image_preview_edge = 2048
 

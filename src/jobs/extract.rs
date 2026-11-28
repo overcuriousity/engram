@@ -23,9 +23,18 @@ pub async fn run(core: &Core, corpus_id: &str) -> Result<()> {
 
     // `to_markdown` never yields; on a Tokio worker it would stall everything polled on that
     // thread.
-    let read = tokio::task::spawn_blocking(move || crate::core::pdf::to_markdown(&bytes))
-        .await
-        .map_err(|e| Error::Internal(format!("extraction did not finish: {e}")))?;
+    let work = tokio::task::spawn_blocking(move || crate::core::pdf::to_markdown(&bytes));
+    // The thread cannot be stopped, but the unit and its worker need not wait on it for good.
+    let limit = std::time::Duration::from_secs(core.capture.pdf_timeout_secs);
+    let Ok(joined) = tokio::time::timeout(limit, work).await else {
+        let reason = format!(
+            "that PDF took longer than {} seconds to extract",
+            core.capture.pdf_timeout_secs
+        );
+        park_failed(core, corpus_id, &reason).await?;
+        return Ok(());
+    };
+    let read = joined.map_err(|e| Error::Internal(format!("extraction did not finish: {e}")))?;
 
     let text = match read {
         Ok(t) => t,
@@ -120,6 +129,21 @@ mod tests {
             .expect("synthesize queued");
         assert_eq!(next.stage, Stage::Synthesize);
         assert_eq!(next.target_id, id);
+    }
+
+    #[tokio::test]
+    async fn an_extraction_that_does_not_finish_in_time_is_parked_with_the_reason() {
+        let mut core = test_core().await;
+        // No time at all: the extractor is still on its own thread when the wait gives up.
+        core.capture.pdf_timeout_secs = 0;
+        let id = captured(&core, a_pdf()).await;
+        core.store.claim_job().await.unwrap();
+        run(&core, &id).await.unwrap();
+
+        let src = core.store.get_corpus(&id).await.unwrap();
+        assert_eq!(src.status, CorpusStatus::Failed);
+        let why = src.metadata["extract"]["error"].as_str().unwrap_or("");
+        assert!(why.contains("longer than"), "{why}");
     }
 
     #[tokio::test]

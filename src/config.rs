@@ -67,6 +67,8 @@ pub struct CaptureConfig {
     pub image_preview_edge: u32,
     /// Bytes an uploaded PDF may weigh (the upload door's own ceiling); no page cap.
     pub pdf_max_bytes: usize,
+    /// Seconds one PDF's extraction may take before the capture is parked as failed.
+    pub pdf_timeout_secs: u64,
     /// Whether a fetch may reach loopback, link-local and private addresses. Unset: yes for
     /// the one operator of local mode, no under OIDC; see `Config::fetch_reaches_private`.
     pub fetch_private: Option<bool>,
@@ -81,6 +83,7 @@ impl Default for CaptureConfig {
             image_max_bytes: 25 * 1024 * 1024,
             image_preview_edge: 2048,
             pdf_max_bytes: 50 * 1024 * 1024,
+            pdf_timeout_secs: 600,
             fetch_private: None,
         }
     }
