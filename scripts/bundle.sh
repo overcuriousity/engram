@@ -35,7 +35,9 @@ for target in "$@"; do
      CHANGELOG.md LICENSE-MIT LICENSE-APACHE install.sh "$dir/"
   cp "$dist/THIRD-PARTY-LICENSES" "$dir/THIRD-PARTY-LICENSES"
   (cd "$dir" && sha256sum -- * | grep -v ' SHA256SUMS$' > SHA256SUMS)
-  tar -C "$dist" -czf "$out/$name-offline.tar.gz" "$name"
+  # Owned by root in the archive, not by whoever built it.
+  tar -C "$dist" --owner=0 --group=0 --numeric-owner -czf "$out/$name-offline.tar.gz" "$name"
 done
 cp install.sh "$out/install.sh"
-(cd "$out" && sha256sum -- *.tar.gz install.sh > SHA256SUMS)
+# Spelled as the release workflow spells it; `install.sh` reads either.
+(cd "$out" && sha256sum ./*.tar.gz ./install.sh > SHA256SUMS)
