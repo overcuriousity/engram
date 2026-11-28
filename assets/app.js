@@ -2557,7 +2557,9 @@
     var el = document.activeElement;
     if (!el) return false;
     var tag = el.tagName;
-    return tag === 'INPUT' || tag === 'TEXTAREA' || el.isContentEditable;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable) return true;
+    // The dropdown `menu.js` builds takes its own arrows and letters; see `shouldIgnore` in keys.js.
+    return !!(el.closest && el.closest('.oc-menu-wrap'));
   }
 
   // Arrows and j/k move through the rail. Gated on `typing()` too: in the textarea Down is the next line.

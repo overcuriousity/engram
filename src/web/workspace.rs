@@ -1972,6 +1972,21 @@ mod tests {
         assert!(r.contains("[data-error-detail]"), "{r}");
     }
 
+    #[test]
+    fn the_rails_keys_stay_out_of_a_dropdown() {
+        let js = crate::web::assets::Assets::get("app.js").expect("app.js is embedded");
+        let js = String::from_utf8(js.data.into_owned()).unwrap();
+        let f = js
+            .split_once("function typing() {")
+            .expect("the driver has no typing()")
+            .1;
+        let f = &f[..f.find("\n  }\n").expect("typing() ends")];
+        assert!(
+            f.contains("'SELECT'") && f.contains(".oc-menu-wrap"),
+            "an arrow in a dropdown also moves the rail: {f}"
+        );
+    }
+
     #[tokio::test]
     async fn opening_a_result_leaves_the_ask_and_capture_targets_standing() {
         let html = workspace("/ui").await;
