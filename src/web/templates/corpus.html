@@ -36,6 +36,7 @@
       <button class="oc-btn" type="submit">Fetch again</button>
     </form>
     {% endif %}
+    {% if named %}
     {% let tc_id = "delete-source" %}
     {% let tc_name = title.as_str() %}
     {% let tc_open = "Delete" %}
@@ -43,6 +44,21 @@
     {% let tc_action = format!("/ui/corpora/{}/delete", self.id) %}
     {% let tc_label = format!("Delete '{}' and {} artifacts", self.title, self.artifact_count) %}
     {% include "_typed_confirm.html" %}
+    {% else %}
+    {# No name to type: the dialog shows the source's own opening and asks once. #}
+    <button type="button" class="oc-btn oc-btn--danger" data-oc-dialog-open="delete-source">Delete</button>
+    <dialog id="delete-source" class="oc-dialog" aria-labelledby="delete-source-title">
+      <form class="oc-dialog__body" hx-post="/ui/corpora/{{ id }}/delete" hx-target="#delete-source-error" hx-swap="innerHTML">
+        <h2 class="oc-dialog__title" id="delete-source-title">Delete this source</h2>
+        <p class="name-opening">{{ title }}</p>
+        <div id="delete-source-error" aria-live="polite"></div>
+        <div class="oc-dialog__actions">
+          <button type="button" class="oc-btn" data-oc-dialog-close>Cancel</button>
+          <button type="submit" class="oc-btn oc-btn--danger">Delete with {{ artifact_count }} artifacts</button>
+        </div>
+      </form>
+    </dialog>
+    {% endif %}
   </div>
 
   <dl class="oc-facts">
