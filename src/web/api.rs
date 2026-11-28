@@ -329,6 +329,27 @@ pub(crate) fn capture_time(tz: Option<String>, intent: Option<String>) -> Result
     Ok(CaptureTime { tz, intent })
 }
 
+/// The two checks every door that takes a date makes: an instant readers can do arithmetic in,
+/// and a zone that exists. An empty zone is UTC; an unknown one is refused.
+pub(crate) fn checked_instant(at: i64, tz: &str) -> Result<String> {
+    if chrono::DateTime::from_timestamp(at, 0).is_none() || !(YEAR_ONE..=END_OF_9999).contains(&at)
+    {
+        return Err(Error::Validation(format!(
+            "at={at}: seconds since the epoch, within the years 1 to 9999"
+        )));
+    }
+    let name = tz.trim();
+    if name.is_empty() {
+        return Ok(crate::core::moments::zone(None).name().to_string());
+    }
+    match name.parse::<chrono_tz::Tz>() {
+        Ok(z) => Ok(z.name().to_string()),
+        Err(_) => Err(Error::Validation(format!(
+            "tz={name}: not an IANA zone name"
+        ))),
+    }
+}
+
 /// `intent` cannot apply to a fetched page or a file, so it is refused.
 /// `tz` is ambient and let through: refusing it turned away captures from every client that sends it.
 pub(crate) fn refuse_time_fields(intent: Option<&str>) -> Result<()> {
@@ -443,7 +464,10 @@ async fn capture(
             Some(u) => {
                 // The body is one link, so this is a fetch; see `refuse_time_fields`.
                 refuse_time_fields(q.intent.as_deref())?;
-                tenant.core.ingest_url(&u, q.title, q.note, lang).await?
+                tenant
+                    .core
+                    .ingest_link(&u, q.title, q.note, None, lang, time.tz)
+                    .await?
             }
             None => {
                 let mut c = crate::core::ingest::Capture::new(text, ORIGIN_WEB)
@@ -502,7 +526,14 @@ async fn capture(
             out.push(
                 tenant
                     .core
-                    .ingest_link(&u, title.clone(), note.clone(), shared, lang)
+                    .ingest_link(
+                        &u,
+                        title.clone(),
+                        note.clone(),
+                        shared,
+                        lang,
+                        time.tz.clone(),
+                    )
                     .await?,
             );
         } else if let Some(text) = fields.remove("text") {
@@ -850,7 +881,7 @@ async fn get_file(
             (axum::http::header::CONTENT_TYPE, mime),
             (
                 axum::http::header::CACHE_CONTROL,
-                "private, max-age=3600".to_string(),
+                crate::web::etag::REVALIDATE.to_string(),
             ),
             (axum::http::header::ETAG, tag),
         ],
@@ -898,7 +929,7 @@ async fn get_image(
             (axum::http::header::CONTENT_TYPE, mime),
             (
                 axum::http::header::CACHE_CONTROL,
-                "private, max-age=3600".to_string(),
+                crate::web::etag::REVALIDATE.to_string(),
             ),
             (axum::http::header::ETAG, tag),
         ],
@@ -1174,14 +1205,14 @@ pub struct StaleParams {
     pub limit: Option<usize>,
 }
 
-/// Read-only: nothing here changes an artifact or feeds ranking.
+/// Read-only: nothing here changes an artifact or feeds ranking. Bounded by `limit`, so no cursor.
 async fn stale(
     tenant: Tenant,
     Query(p): Query<StaleParams>,
-) -> Result<Json<Vec<crate::core::search::SearchResult>>> {
-    Ok(Json(
+) -> Result<Json<Page<crate::core::search::SearchResult>>> {
+    Ok(Json(Page::whole(
         tenant.core.stale_candidates(p.limit.unwrap_or(20)).await?,
-    ))
+    )))
 }
 
 async fn ask(
@@ -1276,6 +1307,10 @@ async fn get_artifact(
     Query(p): Query<OpenParams>,
 ) -> Result<Json<ArtifactDetail>> {
     let chunk = tenant.core.store.get_artifact(&cid).await?;
+    // Trash is out of every read; `POST /artifacts/{id}/restore` is the way back.
+    if chunk.status == crate::store::artifacts::ArtifactStatus::Trashed {
+        return Err(Error::NotFound);
+    }
     // Attributed under the same three guards as the web pane; see `artifact::artifact_detail`.
     let mut search_event = None;
     if tenant.core.learn.enabled
@@ -1568,7 +1603,11 @@ async fn patch_artifact(
         .map(|c| c.map(|v| crate::infer::prompt::normalize_category(&v)));
     let tags = req.tags.as_deref().map(clean_tags).transpose()?;
 
-    tenant.core.store.get_artifact(&cid).await?;
+    // Trash is out of every write too: an edit there would queue an embed for a hidden row.
+    let held = tenant.core.store.get_artifact(&cid).await?;
+    if held.status == crate::store::artifacts::ArtifactStatus::Trashed {
+        return Err(Error::NotFound);
+    }
 
     // The embedder sees title and body, so only those invalidate the stored vector.
     let revectorize = text.is_some() || title.is_some();
@@ -1749,9 +1788,11 @@ async fn ask_stream(
         }
     };
     // Kept alive: a slow model outlasts a proxy's idle timeout.
-    Ok(Sse::new(events)
-        .keep_alive(KeepAlive::default())
-        .into_response())
+    Ok(crate::web::live::unbuffered(
+        Sse::new(events)
+            .keep_alive(KeepAlive::default())
+            .into_response(),
+    ))
 }
 
 /// One POST streams its own response, as `ask_stream` does.
@@ -1834,9 +1875,11 @@ async fn search_stream(tenant: Tenant, Query(q): Query<SearchParams>) -> Result<
             });
         }
     };
-    Ok(Sse::new(events)
-        .keep_alive(KeepAlive::default())
-        .into_response())
+    Ok(crate::web::live::unbuffered(
+        Sse::new(events)
+            .keep_alive(KeepAlive::default())
+            .into_response(),
+    ))
 }
 
 /// `stream` names the route in the log line.
@@ -2021,7 +2064,7 @@ async fn moment_snooze(
     if b.until <= now {
         return Err(Error::Validation(
             "until must be in the future; to put a reminder back on the band, \
-             DELETE the snooze instead"
+             POST /moments/{id}/unsnooze instead"
                 .into(),
         ));
     }
@@ -2098,6 +2141,11 @@ async fn set_moment(
             }
         },
     };
+    // Against its own date: a rule in the subset may still never come round from it.
+    if let Some(rule) = b.rule.as_deref() {
+        crate::core::moments::validate_rule_from(rule, b.at, crate::core::moments::zone(Some(&tz)))
+            .map_err(Error::Validation)?;
+    }
     let id = tenant
         .core
         .store
@@ -2483,6 +2531,13 @@ pub(crate) mod tests {
     async fn sse_body(app: &axum::Router, uri: &str, token: &str) -> String {
         let res = app.clone().oneshot(get(uri, Some(token))).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK, "{uri}");
+        assert_eq!(
+            res.headers()
+                .get("x-accel-buffering")
+                .and_then(|v| v.to_str().ok()),
+            Some("no"),
+            "{uri}: a proxy holds this stream back until it ends"
+        );
         String::from_utf8(
             axum::body::to_bytes(res.into_body(), usize::MAX)
                 .await
@@ -2611,6 +2666,7 @@ pub(crate) mod tests {
             ))
             .await
             .unwrap();
+        assert_eq!(res.headers()["x-accel-buffering"], "no");
         crate::web::test_support::body_of(res).await;
         core.background.wait_idle().await;
         assert_eq!(
@@ -3017,6 +3073,8 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(res.headers()["content-type"], "application/pdf");
+        // Revalidated, so the bytes do not outlive a sign-out in the browser's cache.
+        assert_eq!(res.headers()["cache-control"], crate::web::etag::REVALIDATE);
         let got = axum::body::to_bytes(res.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -4330,6 +4388,7 @@ pub(crate) mod tests {
             ))
             .await
             .unwrap();
+        assert_eq!(res.headers()["x-accel-buffering"], "no");
         let body = crate::web::test_support::body_of(res).await;
         let frames = sse_frames(&body);
         let reads: Vec<_> = frames.iter().filter(|(n, _)| n == "read").collect();
@@ -4978,6 +5037,118 @@ mod patch_tests {
         crate::jobs::embed::run(&core, &cid).await.unwrap();
         while core.store.claim_job().await.unwrap().is_some() {}
         (app, token, core, cid)
+    }
+
+    #[tokio::test]
+    async fn the_stale_list_is_a_list_as_every_other_is() {
+        let (app, token, _core) = app_token_and_core().await;
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/consolidation/stale")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let v = json_of(res).await;
+        assert!(v["items"].is_array(), "a bare array, against rule 1: {v}");
+        assert!(v["next"].is_null(), "{v}");
+    }
+
+    #[tokio::test]
+    async fn every_api_error_has_the_error_shape_whoever_raised_it() {
+        let (app, token, _core) = app_token_and_core().await;
+        let req = |method: &str, uri: &str, body: &'static str| {
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        for (what, r, status) in [
+            (
+                "an unknown route",
+                req("GET", "/api/v1/no-such-thing", ""),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "a query value of the wrong type",
+                req("GET", "/api/v1/search?q=x&limit=many", ""),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "a body that is not JSON",
+                req("POST", "/api/v1/ask", "{not json"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "a method the route does not take",
+                req("PUT", "/api/v1/search", ""),
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+        ] {
+            let res = app.clone().oneshot(r).await.unwrap();
+            assert_eq!(res.status(), status, "{what}");
+            let kind = res
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            assert!(kind.starts_with("application/json"), "{what}: {kind}");
+            let v = json_of(res).await;
+            assert!(
+                v["error"].as_str().is_some_and(|e| !e.is_empty()),
+                "{what}: {v}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_artifact_in_trash_is_not_read_over_the_api() {
+        let (app, token, core, cid) = one_artifact().await;
+        let read = || {
+            Request::builder()
+                .uri(format!("/api/v1/artifacts/{cid}"))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let res = app.clone().oneshot(read()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        core.trash_artifact(&cid).await.unwrap();
+        let res = app.clone().oneshot(read()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "out of every read");
+        core.restore_artifact(&cid).await.unwrap();
+        let res = app.clone().oneshot(read()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn an_artifact_in_trash_is_not_edited() {
+        let (app, token, core, cid) = one_artifact().await;
+        core.trash_artifact(&cid).await.unwrap();
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/v1/artifacts/{cid}"))
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"text": "rewritten in the bin"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        let c = core.store.get_artifact(&cid).await.unwrap();
+        assert_eq!(c.text, "the body");
+        assert_eq!(c.embed_state, EmbedState::Embedded, "an embed was queued");
     }
 
     #[tokio::test]
@@ -5745,6 +5916,36 @@ mod patch_tests {
     }
 
     #[tokio::test]
+    async fn a_rule_that_never_recurs_from_its_date_is_refused_over_the_api() {
+        let (app, token, core) = app_token_and_core().await;
+        let out = core
+            .ingest_capture(crate::core::ingest::Capture::new("Bins out", "api"))
+            .await
+            .unwrap();
+        crate::jobs::test_support::drain(&core).await;
+        let aid = core
+            .store
+            .artifacts_for_corpus(&out.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|c| c.in_results())
+            .expect("a live artifact")
+            .id;
+        // 2026-09-16T09:00Z, a Wednesday.
+        let res = app
+            .oneshot(post_json(
+                &format!("/api/v1/artifacts/{aid}/moments"),
+                &token,
+                serde_json::json!({"at": 1_789_549_200, "rule": "FREQ=DAILY;INTERVAL=7;BYDAY=TU"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert!(core.store.open_due(0, i64::MAX).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn capture_accepts_tz_and_intent() {
         let (app, token, core) = app_token_and_core().await;
         let text = |uri: &str, body: &str| {
@@ -5824,6 +6025,51 @@ mod patch_tests {
             core.store.get_corpus(&id).await.unwrap().metadata["tz"],
             "Europe/Berlin"
         );
+    }
+
+    #[tokio::test]
+    async fn a_link_keeps_the_zone_it_was_captured_in() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let body = format!(
+            "<html><head><title>Fair</title></head><body><article><h1>Fair</h1>{}</article></body></html>",
+            "<p>The book fair opens on the fourth of September at nine in the morning.</p>"
+                .repeat(6)
+        );
+        Mock::given(method("GET"))
+            .and(path("/fair"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/html"))
+            .mount(&server)
+            .await;
+        let (app, token, core) = app_token_and_core().await;
+        let post = |uri: &str, body: String| {
+            Request::builder()
+                .uri(uri)
+                .method("POST")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "text/plain")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        // Read, and held: the second address answers nothing, so the link itself is stored.
+        for page in ["fair", "gone"] {
+            let res = app
+                .clone()
+                .oneshot(post(
+                    "/api/v1/capture?tz=Europe%2FBerlin",
+                    format!("{}/{page}", server.uri()),
+                ))
+                .await
+                .unwrap();
+            assert!(res.status().is_success(), "{page}: {}", res.status());
+            let id = json_of(res).await["id"].as_str().unwrap().to_string();
+            assert_eq!(
+                core.store.get_corpus(&id).await.unwrap().metadata["tz"],
+                "Europe/Berlin",
+                "{page}: a date on the page is read in the default zone instead"
+            );
+        }
     }
 
     #[tokio::test]

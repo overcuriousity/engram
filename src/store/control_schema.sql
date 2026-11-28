@@ -155,3 +155,11 @@ CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at);
 -- and cannot narrow to a subject at all, so without this the hourly pass walks
 -- every waiting background unit on the instance once per registered user.
 CREATE INDEX IF NOT EXISTS idx_jobs_age ON jobs(subject, state, class);
+
+-- The turn each tenant was last handed a unit on. Within a class the claim
+-- gives the next unit to whoever has ready work and the oldest turn, so one
+-- tenant's large import does not make another's capture wait behind it.
+CREATE TABLE IF NOT EXISTS served (
+  subject TEXT PRIMARY KEY REFERENCES users(subject) ON DELETE CASCADE,
+  turn    INTEGER NOT NULL
+);

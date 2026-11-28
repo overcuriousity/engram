@@ -2,6 +2,7 @@
 name = "engram-android"
 version = "0.1.0"
 edition = "2024"
+license = "MIT OR Apache-2.0"
 publish = false
 
 [lib]
@@ -24,5 +25,12 @@ opt-level = 3
 lto = "thin"
 strip = true
 panic = "unwind"
+
+# The root's patch, restated: a `[patch]` counts only in the manifest being built, so without
+# this the phone gets the unpatched docling. Keep the revision the same as in ../../Cargo.toml.
+[patch.crates-io]
+docling = { git = "https://github.com/overcuriousity/docling.rs", rev = "73d773b49266314bff3bd089641bd579c3e6d6de" }
+docling-core = { git = "https://github.com/overcuriousity/docling.rs", rev = "73d773b49266314bff3bd089641bd579c3e6d6de" }
+docling-pdf = { git = "https://github.com/overcuriousity/docling.rs", rev = "73d773b49266314bff3bd089641bd579c3e6d6de" }
 
 [workspace]

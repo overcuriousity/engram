@@ -1,5 +1,6 @@
 package io.github.overcuriousity.engram.doors
 
+import android.content.ContentResolver
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -10,6 +11,7 @@ import androidx.lifecycle.lifecycleScope
 import io.github.overcuriousity.engram.App
 import io.github.overcuriousity.engram.MainActivity
 import kotlinx.coroutines.launch
+import java.io.IOException
 
 /**
  * Every share lands here and leaves at once: it copies, enqueues, toasts, and
@@ -38,13 +40,13 @@ class ShareActivity : ComponentActivity() {
                         val stream = IntentCompat.getParcelableExtra(i, Intent.EXTRA_STREAM, Uri::class.java)
                         val text = i.getStringExtra(Intent.EXTRA_TEXT)
                         when {
-                            stream != null -> Intake.uris(engram, listOf(stream), title, text)
+                            stream != null -> Intake.uris(engram, listOf(shared(stream)), title, text)
                             !text.isNullOrBlank() -> Intake.text(engram, text, title)
                         }
                     }
                     Intent.ACTION_SEND_MULTIPLE -> {
                         val streams = IntentCompat.getParcelableArrayListExtra(i, Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
-                        if (streams.isNotEmpty()) Intake.uris(engram, streams, title, i.getStringExtra(Intent.EXTRA_TEXT))
+                        if (streams.isNotEmpty()) Intake.uris(engram, streams.map(::shared), title, i.getStringExtra(Intent.EXTRA_TEXT))
                     }
                 }
                 if (unpaired) {
@@ -59,5 +61,15 @@ class ShareActivity : ComponentActivity() {
                 finish()
             }
         }
+    }
+
+    /**
+     * Only a `content:` stream is the sender's to give. A `file:` path is read
+     * with this app's own rights, so one that names its private storage would
+     * be copied out of it and sent on as a capture.
+     */
+    private fun shared(uri: Uri): Uri {
+        if (uri.scheme != ContentResolver.SCHEME_CONTENT) throw IOException("only shared content can be kept")
+        return uri
     }
 }

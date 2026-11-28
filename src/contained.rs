@@ -82,10 +82,6 @@ fn config_for(data_dir: &Path, local_hash: &str, ask: Option<&Endpoint>) -> Stri
     let control = data_dir.join("control.db");
     let ask_url = ask.map_or("http://127.0.0.1:9/v1", |e| e.base_url.as_str());
     let ask_model = ask.map_or("device", |e| e.model.as_str());
-    let ask_key = ask
-        .and_then(|e| e.api_key.as_deref())
-        .map(|k| format!("api_key = {}\n", quoted(k)))
-        .unwrap_or_default();
     format!(
         r#"[server]
 bind = "127.0.0.1:0"
@@ -102,13 +98,13 @@ collection = "artifacts"
 [infer.tiers.device-synthesize]
 base_url = {ask_url}
 model = {ask_model}
-{ask_key}context_tokens = 32768
+context_tokens = 32768
 max_output_tokens = 4096
 
 [infer.tiers.device-ask]
 base_url = {ask_url}
 model = {ask_model}
-{ask_key}context_tokens = 8192
+context_tokens = 8192
 max_output_tokens = 1024
 
 [infer.synthesize]
@@ -144,20 +140,35 @@ password_hash = {hash}
     )
 }
 
+/// Writes this build's defaults and loads them. The endpoint's key is not in the file: it is
+/// put on the loaded roles, so the phone's storage never holds it in the clear.
+fn load_config(
+    data_dir: &Path,
+    local_hash: &str,
+    ask: Option<&Endpoint>,
+) -> Result<crate::config::Config> {
+    let config_path = data_dir.join("config.toml");
+    // Rewritten every launch: it is this build's defaults, not a file anyone edits.
+    std::fs::write(&config_path, config_for(data_dir, local_hash, ask)).map_err(internal)?;
+    let mut cfg = crate::config::Config::load(Some(&config_path)).map_err(internal)?;
+    if let Some(key) = ask.and_then(|e| e.api_key.clone()) {
+        if let Some(role) = cfg.infer.ask.as_mut() {
+            role.api_key = Some(key.clone());
+        }
+        if let Some(role) = cfg.infer.synthesize.as_mut() {
+            role.api_key = Some(key);
+        }
+    }
+    Ok(cfg)
+}
+
 pub async fn start(data_dir: &Path, models: LocalModels) -> Result<(Started, Running)> {
     start_with(data_dir, Setup { models, ask: None }).await
 }
 
 pub async fn start_with(data_dir: &Path, setup: Setup) -> Result<(Started, Running)> {
     std::fs::create_dir_all(data_dir).map_err(internal)?;
-    let config_path = data_dir.join("config.toml");
-    // Rewritten every launch: it is this build's defaults, not a file anyone edits.
-    std::fs::write(
-        &config_path,
-        config_for(data_dir, &local_hash(data_dir)?, setup.ask.as_ref()),
-    )
-    .map_err(internal)?;
-    let cfg = crate::config::Config::load(Some(&config_path)).map_err(internal)?;
+    let cfg = load_config(data_dir, &local_hash(data_dir)?, setup.ask.as_ref())?;
 
     let control = crate::store::control::Control::connect(&cfg.store.control_path).await?;
     let cfg = Arc::new(cfg);
@@ -213,6 +224,7 @@ pub async fn start_with(data_dir: &Path, setup: Setup) -> Result<(Started, Runni
         decide_handoff: Default::default(),
     };
 
+    crate::jobs::reclaim_orphans(&tenants).await;
     let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
     let mut workers =
         crate::jobs::Worker::spawn(tenants.clone(), cfg.server.workers, shutdown_rx.clone());
@@ -258,7 +270,8 @@ impl Running {
         open
     }
 
-    /// Stop listening, then let a job in flight finish: a `running` row left behind needs repair.
+    /// Stop listening, then let each worker finish the unit it holds; a process killed first
+    /// leaves a `running` row for the next start to take back.
     pub async fn stop(self) {
         let _ = self.shutdown.send(true);
         let _ = self.server.await;
@@ -282,9 +295,27 @@ mod tests {
 
     fn parsed(ask: Option<&Endpoint>) -> crate::config::Config {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        std::fs::write(&path, config_for(dir.path(), "$argon2id$x", ask)).unwrap();
-        crate::config::Config::load(Some(&path)).unwrap()
+        load_config(dir.path(), "$argon2id$x", ask).unwrap()
+    }
+
+    #[test]
+    fn the_endpoints_key_is_used_and_never_written_to_the_phone() {
+        let e = Endpoint {
+            base_url: "https://llm.example/v1".into(),
+            model: "m".into(),
+            api_key: Some("sk-not-on-disk".into()),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = load_config(dir.path(), "$argon2id$x", Some(&e)).unwrap();
+        assert_eq!(
+            cfg.infer.ask.as_ref().unwrap().api_key.as_deref(),
+            Some("sk-not-on-disk")
+        );
+        let written = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        assert!(
+            !written.contains("sk-not-on-disk") && !written.contains("api_key"),
+            "the key is in the clear in app storage: {written}"
+        );
     }
 
     #[test]

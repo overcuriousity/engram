@@ -1,6 +1,6 @@
 #!/bin/sh
 # Fetch the newest released engram binary for this machine and put it on PATH; POSIX sh, curl, tar, sha256.
-# Offline: install.sh --archive engram-<version>-<target>-offline.tar.gz [--system] [--prefix DIR]
+# Offline: install.sh --archive engram-<version>-<target>-offline.tar.gz; [--system] [--prefix DIR] with or without it.
 # Environment: ENGRAM_INSTALL_DIR (default: see `pick_dir`), ENGRAM_VERSION (a tag; default: newest).
 set -eu
 
@@ -47,12 +47,18 @@ pick_dir() {
   fi
 }
 
+# The one line of SHA256SUMS that names the file, whether it was written `name`, `./name` or
+# `*name`; nothing when there is none, which the check then refuses.
+sum_line() {
+  awk -v want="$1" '{ name = $2; sub(/^\*/, "", name); sub(/^\.\//, "", name); if (name == want) print }' SHA256SUMS
+}
+
 verify() {
   # `sha256sum` on Linux, `shasum` where coreutils is not what is installed.
   if command -v sha256sum >/dev/null 2>&1; then
-    grep " \./$1\$" SHA256SUMS | sha256sum -c - >/dev/null
+    sum_line "$1" | sha256sum -c - >/dev/null
   elif command -v shasum >/dev/null 2>&1; then
-    grep " \./$1\$" SHA256SUMS | shasum -a 256 -c - >/dev/null
+    sum_line "$1" | shasum -a 256 -c - >/dev/null
   else
     die "no sha256sum or shasum, so the download cannot be checked; install one or download by hand"
   fi
@@ -66,8 +72,10 @@ install_archive() {
     die "run as root for --system; this script never calls sudo"
   fi
   work=$(mktemp -d)
-  trap 'rm -rf "$work"' EXIT INT TERM
-  tar -C "$work" -xzf "$archive"
+  # Also the download it may have been handed, whose own trap this one replaces.
+  trap 'rm -rf "$work" ${tmp:+"$tmp"}' EXIT INT TERM
+  # `-o`: as root, tar would otherwise give the files the builder's user id.
+  tar -C "$work" -xzof "$archive"
   set -- "$work"/*/
   [ $# -eq 1 ] && [ -d "$1" ] || die "the archive should contain exactly one directory"
   cd "${1%/}"
@@ -95,12 +103,12 @@ install_archive() {
   say "reverse proxy template: $doc/nginx.conf"
 }
 
-archive="" system=0 prefix="${HOME:-}/.local"
+archive="" system=0 prefix="${HOME:-}/.local" placed=0 tmp=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --archive) [ $# -ge 2 ] || die "--archive needs a file"; archive=$2; shift 2 ;;
-    --system) system=1; prefix=/usr/local; shift ;;
-    --prefix) [ $# -ge 2 ] || die "--prefix needs a directory"; prefix=$2; shift 2 ;;
+    --system) system=1; prefix=/usr/local; placed=1; shift ;;
+    --prefix) [ $# -ge 2 ] || die "--prefix needs a directory"; prefix=$2; placed=1; shift 2 ;;
     *) die "unknown option: $1" ;;
   esac
 done
@@ -133,7 +141,14 @@ curl -fsSL -o "$tmp/SHA256SUMS" "$base/SHA256SUMS" ||
 ( cd "$tmp" && verify "$archive" ) ||
   die "$archive does not match the published checksum; nothing was installed"
 
-tar -xzf "$tmp/$archive" -C "$tmp"
+# Asked where to put it: the download is the same bundle `--archive` takes, so it is installed
+# the same way, unit and config included for `--system`.
+if [ "$placed" -eq 1 ]; then
+  install_archive "$tmp/$archive" "$system" "$prefix"
+  exit 0
+fi
+
+tar -xzof "$tmp/$archive" -C "$tmp"
 binary="$tmp/engram-${version}-${target}/engram"
 [ -f "$binary" ] || die "the archive did not contain the binary it should"
 

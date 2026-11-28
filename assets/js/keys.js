@@ -4,9 +4,11 @@ export function matchesShortcut(shortcut, key) {
   return key === shortcut;
 }
 
+// A field, or the dropdown `menu.js` builds: its arrows and letters are its own.
 export function shouldIgnore(target) {
   if (!target) return false;
-  return ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) || target.isContentEditable === true;
+  if (["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) || target.isContentEditable === true) return true;
+  return Boolean(target.closest?.(".oc-menu-wrap"));
 }
 
 function visible(el) {

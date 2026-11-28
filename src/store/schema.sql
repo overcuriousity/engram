@@ -333,6 +333,9 @@ CREATE TABLE IF NOT EXISTS artifact_pairs (
   -- queued it). NULL: containment or one shared document at the review line,
   -- or a link.
   net            TEXT,
+  -- When a pending row's members were last rewritten (a merge, a supersession).
+  -- A decision logged before it was made about other notes and no longer counts.
+  moved_at       INTEGER,
   UNIQUE(a_id, b_id)
 );
 CREATE INDEX IF NOT EXISTS idx_pairs_state ON artifact_pairs(state, created_at DESC);
@@ -935,6 +938,40 @@ CREATE TABLE IF NOT EXISTS moments (
 CREATE INDEX IF NOT EXISTS idx_moments_open     ON moments(kind, done_at, at);
 CREATE INDEX IF NOT EXISTS idx_moments_artifact ON moments(artifact_id);
 CREATE INDEX IF NOT EXISTS idx_moments_series   ON moments(series_id);
+
+-- Each time an open moment was carried off a note that a merge or a replacement
+-- hid, so undoing that step puts it back where it was.
+CREATE TABLE IF NOT EXISTS moment_carries (
+  moment_id TEXT NOT NULL REFERENCES moments(id) ON DELETE CASCADE,
+  from_id   TEXT NOT NULL,
+  to_id     TEXT NOT NULL,
+  at        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_moment_carries_step ON moment_carries(to_id, from_id);
+
+-- Moments a person set or acted on, put aside while a reprocess replaces the
+-- artifact under them. The rerun hands them back, under their own ids, onto
+-- the first passage it writes. A row a re-read would file again is not held.
+CREATE TABLE IF NOT EXISTS held_moments (
+  id            TEXT PRIMARY KEY,
+  corpus_id     TEXT NOT NULL REFERENCES corpora(id) ON DELETE CASCADE,
+  kind          TEXT NOT NULL,
+  at            INTEGER,
+  until         INTEGER,
+  tz            TEXT NOT NULL,
+  rule          TEXT,
+  source        TEXT NOT NULL,
+  span          TEXT,
+  done_at       INTEGER,
+  snoozed_until INTEGER,
+  notified_at   INTEGER,
+  moved_from    INTEGER,
+  moved_at      INTEGER,
+  series_id     TEXT,
+  origin_corpus_id TEXT,
+  created_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_held_moments_corpus ON held_moments(corpus_id);
 
 -- Where a reaped artifact's text goes. Never read by search, FTS, or the
 -- embedder; permanent by design — its purpose is that no reap verdict is

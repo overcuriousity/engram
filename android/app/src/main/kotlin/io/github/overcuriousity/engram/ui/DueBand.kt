@@ -1,5 +1,10 @@
 package io.github.overcuriousity.engram.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -18,6 +23,7 @@ import androidx.compose.material3.TimePicker
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -29,8 +35,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import io.github.overcuriousity.engram.core.Engram
 import io.github.overcuriousity.engram.core.read.Api
 import io.github.overcuriousity.engram.core.read.Decode
@@ -61,6 +69,21 @@ internal const val COMING_UP_DAYS = 14L
  * is the one press answered at once: whether it can be taken back is the
  * server's to say, and the web asks the same question the same way.
  */
+/**
+ * A reminder on the band is where the permission means something. It used to
+ * be asked only by Settings, which a person may never open, so a reminder's
+ * push was dropped unseen. Android stops showing the question after two noes.
+ */
+@Composable
+private fun AskToNotify() {
+    val ctx = LocalContext.current
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    LaunchedEffect(Unit) {
+        val granted = ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !granted) ask.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+}
+
 @Composable
 fun DueBand(engram: Engram, onArtifact: (String) -> Unit, head: Boolean = false) {
     val due = rememberRead(engram, Api.due(), Decode.due)
@@ -79,6 +102,7 @@ fun DueBand(engram: Engram, onArtifact: (String) -> Unit, head: Boolean = false)
     ReadFrame(due) { page ->
         val coming = events.read.value?.items.orEmpty()
         if (page.items.isEmpty() && coming.isEmpty()) return@ReadFrame
+        if (page.items.isNotEmpty()) AskToNotify()
         if (head && page.items.isNotEmpty()) SectionHead("Due")
         val shown = if (all) page.items else page.items.take(DUE_FOLD)
         shown.forEach { key(it.moment.id) { DueLine(engram, it, settled, onArtifact) } }

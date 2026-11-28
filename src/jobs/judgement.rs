@@ -104,18 +104,14 @@ pub async fn apply(core: &Core, corpus_id: &str, anchor_id: &str, j: &Judgement)
             // prompt's `Current local time`, which postdates the capture. A day-only `when` is
             // checked by day, as its `DEFAULT_HOUR` is ours.
             let now = core.clock.now();
-            let at = j
-                .when
-                .as_deref()
-                .and_then(|w| parse_stated(w, tz))
-                .filter(|s| {
-                    if s.timed {
-                        s.at > now
-                    } else {
-                        day_not_past(s.at, now, tz)
-                    }
-                })
-                .map(|s| s.at);
+            let stated = j.when.as_deref().and_then(|w| parse_stated(w, tz));
+            let ahead = stated.as_ref().is_some_and(|s| {
+                if s.timed {
+                    s.at > now
+                } else {
+                    day_not_past(s.at, now, tz)
+                }
+            });
             let valid_rule = j
                 .rule
                 .clone()
@@ -126,16 +122,22 @@ pub async fn apply(core: &Core, corpus_id: &str, anchor_id: &str, j: &Judgement)
                         false
                     }
                 });
-            // A date only the rule carries, anchored at the later of capture and clock: a rule with
-            // no date can never fire (`uncovered`) nor arm its successor (`complete_moment`).
-            let at = at.or_else(|| {
-                valid_rule
-                    .as_deref()
-                    .and_then(|r| first_occurrence(r, src.created_at.max(now), tz))
-            });
+            let at = match (stated, valid_rule.as_deref()) {
+                (Some(s), _) if ahead => Some(s.at),
+                // A start behind the clock rolls forward on the rule, keeping its hour and weekday.
+                (Some(s), Some(r)) => crate::core::moments::next_after_both(r, s.at, tz, None, now),
+                // A date only the rule carries, anchored at the later of capture and clock: a rule
+                // with no date can never fire (`uncovered`) nor arm its successor.
+                (None, Some(r)) => first_occurrence(r, src.created_at.max(now), tz),
+                _ => None,
+            };
             let rule = valid_rule
                 // A rule with one occurrence is the date `when` already carries, not a repetition.
-                .filter(|r| !single_occurrence(r));
+                .filter(|r| !single_occurrence(r))
+                // Nor is one that never comes round from that date.
+                .filter(|r| {
+                    at.is_none_or(|a| crate::core::moments::validate_rule_from(r, a, tz).is_ok())
+                });
             // An undated judged reminder stays a plain capture; a forced one files undated and the
             // band asks for the date.
             let forced_remind = forced == Some("remind");
@@ -327,10 +329,10 @@ pub(crate) fn parse_stated(s: &str, tz: chrono_tz::Tz) -> Option<Stated> {
         Some((head, off)) => {
             use chrono::TimeZone;
             let (n, timed) = naive(head)?;
-            Some(Stated {
-                at: off.from_local_datetime(&n).single()?.timestamp(),
-                timed,
-            })
+            let at = off.from_local_datetime(&n).single()?.timestamp();
+            // The range `resolve_local` holds the other arm to.
+            let spelled = crate::core::moments::YEAR_ONE..=crate::core::moments::END_OF_9999;
+            spelled.contains(&at).then_some(Stated { at, timed })
         }
         None => {
             let (n, timed) = naive(s)?;
@@ -885,6 +887,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_past_start_under_a_rule_keeps_its_hour_and_weekday() {
+        // Tuesday 2026-09-15T15:00Z; the note's series began on a Thursday at 18:30.
+        const TUESDAY: i64 = 1_789_484_400;
+        let mut core = test_core().await;
+        core.clock = crate::core::context::Clock::Fixed(TUESDAY);
+        core.synthesizer = Some(judged_core_reply(Judgement {
+            intent: Some("remind".into()),
+            when: Some("2026-09-03T18:30".into()),
+            rule: Some("FREQ=WEEKLY".into()),
+            events: vec![],
+        }));
+        let mut c = Capture::new("donnerstags um halb sieben zum training", "web");
+        c.metadata["tz"] = serde_json::Value::String("UTC".into());
+        core.ingest_capture(c).await.unwrap();
+        drain(&core).await;
+
+        let rows = core.store.open_due(0, i64::MAX).await.unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        use chrono::TimeZone;
+        let at = chrono_tz::UTC
+            .timestamp_opt(rows[0].moment.at.expect("dated"), 0)
+            .single()
+            .unwrap();
+        assert_eq!(
+            at.format("%Y-%m-%d %H:%M").to_string(),
+            "2026-09-17 18:30",
+            "the next Thursday at the stated time, not the day of capture at the default hour"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_judged_rule_that_never_recurs_from_its_date_leaves_a_single_reminder() {
+        // Tuesday 2026-09-15T15:00Z; the stated date is a Wednesday.
+        const TUESDAY: i64 = 1_789_484_400;
+        let mut core = test_core().await;
+        core.clock = crate::core::context::Clock::Fixed(TUESDAY);
+        core.synthesizer = Some(judged_core_reply(Judgement {
+            intent: Some("remind".into()),
+            when: Some("2026-09-16T09:00".into()),
+            rule: Some("FREQ=DAILY;INTERVAL=7;BYDAY=TU".into()),
+            events: vec![],
+        }));
+        let mut c = Capture::new("mittwoch die tonne raus", "web");
+        c.metadata["tz"] = serde_json::Value::String("UTC".into());
+        core.ingest_capture(c).await.unwrap();
+        drain(&core).await;
+
+        let rows = core.store.open_due(0, i64::MAX).await.unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(
+            rows[0].moment.rule, None,
+            "a repetition that cannot happen is not shown as one"
+        );
+    }
+
+    #[test]
+    fn a_when_with_an_offset_is_held_to_the_years_a_date_can_spell() {
+        let utc = chrono_tz::UTC;
+        assert_eq!(parse_local("+12000-01-01T09:00:00", utc), None);
+        assert_eq!(parse_local("+12000-01-01T09:00:00Z", utc), None);
+        assert_eq!(parse_local("+12000-01-01T09:00:00+02:00", utc), None);
+        assert!(parse_local("9999-12-31T09:00:00Z", utc).is_some());
+    }
+
+    #[tokio::test]
     async fn a_judged_reminder_with_no_date_stays_a_plain_capture() {
         let mut core = test_core().await;
         core.synthesizer = Some(judged_core_reply(Judgement {
@@ -934,6 +1001,139 @@ mod tests {
             core.store.open_due(0, i64::MAX).await.unwrap().is_empty(),
             "the refusal outlived the re-read; {:?}",
             core.store.get_corpus(&out.id).await.unwrap().metadata
+        );
+    }
+
+    /// A reply cut off after its artifacts: `parse_judged` salvages them and drops the judgement.
+    struct Salvaged;
+
+    #[async_trait]
+    impl Synthesizer for Salvaged {
+        async fn segment(
+            &self,
+            input: SegmentInput<'_>,
+        ) -> crate::error::Result<Vec<ProposedArtifact>> {
+            Ok(vec![ProposedArtifact {
+                text: input.core.to_string(),
+                title: Some("salvaged".into()),
+                tags: vec![],
+                corpus_lines: None,
+                caveats: vec![],
+            }])
+        }
+        async fn segment_judged(
+            &self,
+            input: SegmentInput<'_>,
+        ) -> crate::error::Result<SegmentReply> {
+            Ok(SegmentReply {
+                artifacts: self.segment(input).await?,
+                judgement: None,
+            })
+        }
+        fn budget(&self) -> SynthesisBudget {
+            FAKE_BUDGET
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forced_remind_whose_reply_lost_its_judgement_is_still_filed() {
+        let mut core = test_core().await;
+        core.synthesizer = Some(std::sync::Arc::new(Salvaged));
+        let mut c = Capture::new("remind me about the gutters", "web");
+        c.metadata["intent"] = serde_json::Value::String("remind".into());
+        core.ingest_capture(c).await.unwrap();
+        drain(&core).await;
+        let rows = core.store.open_due(0, i64::MAX).await.unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "asked for by name, it stands undated and the band asks when"
+        );
+        assert_eq!(rows[0].moment.at, None);
+    }
+
+    /// Keeps the clock each judged call was handed.
+    struct ClockWatcher(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl Synthesizer for ClockWatcher {
+        async fn segment(
+            &self,
+            input: SegmentInput<'_>,
+        ) -> crate::error::Result<Vec<ProposedArtifact>> {
+            Ok(vec![ProposedArtifact {
+                text: input.core.to_string(),
+                title: Some("watched".into()),
+                tags: vec![],
+                corpus_lines: None,
+                caveats: vec![],
+            }])
+        }
+        async fn segment_judged(
+            &self,
+            input: SegmentInput<'_>,
+        ) -> crate::error::Result<SegmentReply> {
+            if let Some(ask) = input.judge {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(ask.now_local.clone());
+            }
+            Ok(SegmentReply {
+                artifacts: self.segment(input).await?,
+                judgement: Some(Judgement {
+                    intent: Some("remind".into()),
+                    when: Some("2099-09-04T13:45".into()),
+                    rule: None,
+                    events: vec![],
+                }),
+            })
+        }
+        fn budget(&self) -> SynthesisBudget {
+            FAKE_BUDGET
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reminder_asked_for_again_is_read_against_the_day_it_was_asked() {
+        let mut core = test_core().await;
+        let watcher = std::sync::Arc::new(ClockWatcher(std::sync::Mutex::new(Vec::new())));
+        core.synthesizer = Some(watcher.clone());
+        let capture = || {
+            let mut c = Capture::new("remind me tomorrow to water the plants", "web");
+            c.metadata["intent"] = serde_json::Value::String("remind".into());
+            c.metadata["tz"] = serde_json::Value::String("UTC".into());
+            c
+        };
+        let out = core.ingest_capture(capture()).await.unwrap();
+        drain(&core).await;
+        // runtime: the capture is made a month old for this test.
+        sqlx::query("UPDATE corpora SET created_at = created_at - 30 * 86400 WHERE id = ?")
+            .bind(&out.id)
+            .execute(&core.store.pool)
+            .await
+            .unwrap();
+
+        let again = core.ingest_capture(capture()).await.unwrap();
+        assert!(again.duplicate);
+        drain(&core).await;
+
+        use chrono::TimeZone;
+        let today = chrono_tz::UTC
+            .timestamp_opt(core.clock.now(), 0)
+            .single()
+            .unwrap()
+            .format("%Y-%m-%d")
+            .to_string();
+        let seen = watcher
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let last = seen.last().expect("the second request was read");
+        assert!(
+            last.starts_with(&today),
+            "tomorrow is counted from the day it was asked, not from a month ago: {seen:?}"
         );
     }
 

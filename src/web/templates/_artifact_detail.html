@@ -4,7 +4,11 @@
   <a class="back" href="/ui/search" data-back-to-results>Back to results</a>
 
   {# These forms swap the artifact in place (`closest [data-artifact]`); `to` serves a browser without htmx. #}
-  {% if let Some(winner) = d.superseded_by %}
+  {% if d.status.as_str() == "trashed" %}
+  <div class="oc-notice oc-notice--warning" role="status">{{ warn }}<span class="oc-notice__text">In Trash · not in search or ask results</span>
+    <button type="button" class="oc-btn" hx-post="/ui/artifacts/{{ d.id }}/restore" hx-swap="none">{{ crate::web::icons::icon("undo-2", 16) }}Restore</button>
+  </div>
+  {% else if let Some(winner) = d.superseded_by %}
   <div class="oc-notice oc-notice--warning" role="status">{{ warn }}<span class="oc-notice__text">Hidden from results · <a href="/ui/artifacts/{{ winner }}">a newer near-copy</a> was kept</span>
     <form method="post" action="/ui/ops/artifacts/{{ d.id }}/unsupersede"
       hx-post="/ui/ops/artifacts/{{ d.id }}/unsupersede?terms={{ d.terms|urlencode }}"
@@ -25,6 +29,7 @@
   {% endif %}
 
   {# The one way out of results by hand: into Trash, with an undo. Hiding is what the base does, and its notice above takes it back. #}
+  {% if d.status.as_str() != "trashed" %}
   <div class="actions pane-header">
     <form method="post" action="/ui/artifacts/{{ d.id }}/delete"
           hx-post="/ui/artifacts/{{ d.id }}/delete"
@@ -32,6 +37,7 @@
       <button class="oc-btn" type="submit" aria-label="Delete artifact">{{ crate::web::icons::icon("trash-2", 16) }}<span>Delete</span></button>
     </form>
   </div>
+  {% endif %}
 
   {% if d.may_be_out_of_date %}
   <div class="oc-notice oc-notice--warning" role="status">{{ warn }}<span class="oc-notice__text">May be out of date</span></div>

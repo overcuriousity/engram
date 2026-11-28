@@ -52,6 +52,8 @@ struct CorpusTemplate {
     coverage: Option<String>,
     /// The same label Recent, the idle foot and the day page use.
     title: String,
+    /// Whether `title` is a name; where it is the opening, nobody is asked to type it.
+    named: bool,
     artifact_count: usize,
 }
 
@@ -250,6 +252,10 @@ async fn corpus_detail(
         raw_text: s.raw_text.clone(),
         coverage,
         title: crate::web::ui::corpus_label(s.title_hint.clone(), &s.raw_text, &s.origin),
+        named: s
+            .title_hint
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty()),
         artifact_count: chunks.len(),
     })
     .into_response())
@@ -306,24 +312,31 @@ pub(crate) fn metadata_rows(m: &serde_json::Value) -> Vec<(String, String)> {
     rows
 }
 
-async fn corpus_title(tenant: &Tenant, cid: &str) -> crate::error::Result<String> {
-    let s = tenant.core.store.get_corpus(cid).await?;
-    Ok(crate::web::ui::corpus_label(
-        s.title_hint.clone(),
-        &s.raw_text,
-        &s.origin,
-    ))
+fn has_a_name(s: &crate::store::corpora::Corpus) -> bool {
+    s.title_hint
+        .as_deref()
+        .is_some_and(|t| !t.trim().is_empty())
 }
 
-/// Irreversible, so the source's own name has to be typed.
+#[derive(serde::Deserialize, Default)]
+struct DeleteForm {
+    #[serde(default)]
+    name: String,
+}
+
+/// Irreversible, so a source's own name has to be typed. One with no name has only its
+/// opening, which is not a thing to type: its dialog shows it and asks once.
 async fn delete_corpus_ui(
     tenant: Tenant,
     Path(cid): Path<String>,
-    Form(f): Form<crate::web::settings::TypedName>,
+    Form(f): Form<DeleteForm>,
 ) -> UiResult<Response> {
-    let title = corpus_title(&tenant, &cid).await?;
-    if f.name != title {
-        return Ok(crate::web::settings::name_mismatch());
+    let s = tenant.core.store.get_corpus(&cid).await?;
+    if has_a_name(&s) {
+        let title = crate::web::ui::corpus_label(s.title_hint.clone(), &s.raw_text, &s.origin);
+        if f.name != title {
+            return Ok(crate::web::settings::name_mismatch());
+        }
     }
     tenant.core.delete_corpus(&cid).await?;
     Ok(([("hx-redirect", "/ui")], Redirect::to("/ui")).into_response())
@@ -449,6 +462,62 @@ mod tests {
         let res = app.oneshot(del("Field notes")).await.unwrap();
         assert!(res.status().is_redirection());
         assert!(core.store.get_corpus(&out.id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn deleting_a_source_with_no_name_is_one_plain_confirmation() {
+        let (app, cookie, core) = crate::web::test_support::app_session_and_core().await;
+        let text = "the spare key for the cellar is kept with the neighbour at number nine, \
+                    and the one for the bicycle shed hangs behind the meter cupboard door";
+        let out = core.ingest(text, "web", None).await.unwrap();
+        assert!(
+            core.store
+                .get_corpus(&out.id)
+                .await
+                .unwrap()
+                .title_hint
+                .is_none()
+        );
+        let page =
+            crate::web::test_support::get_body(&app, &cookie, &format!("/ui/corpora/{}", out.id))
+                .await;
+        assert!(
+            !page.contains("data-oc-confirm-name"),
+            "sixty characters of its opening have to be typed: {page}"
+        );
+        assert!(
+            page.contains(&format!("hx-post=\"/ui/corpora/{}/delete\"", out.id)),
+            "{page}"
+        );
+        let res = app
+            .oneshot(crate::web::test_support::form(
+                &format!("/ui/corpora/{}/delete", out.id),
+                &cookie,
+                "",
+            ))
+            .await
+            .unwrap();
+        assert!(res.status().is_redirection(), "{}", res.status());
+        assert!(core.store.get_corpus(&out.id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_named_source_is_not_deleted_without_its_name() {
+        let (app, cookie, core) = crate::web::test_support::app_session_and_core().await;
+        let out = core
+            .ingest("alpha bravo", "web", Some("Field notes"))
+            .await
+            .unwrap();
+        let res = app
+            .oneshot(crate::web::test_support::form(
+                &format!("/ui/corpora/{}/delete", out.id),
+                &cookie,
+                "",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(core.store.get_corpus(&out.id).await.is_ok());
     }
 
     #[test]

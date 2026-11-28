@@ -9,6 +9,7 @@ pub async fn run(e: &Endpoint, face: &Face, json: bool) -> Result<i32> {
     let res = http
         .get(e.api("/status"))
         .bearer_auth(&e.token)
+        .timeout(crate::cli::endpoint::QUICK)
         .send()
         .await
         .map_err(|err| e.unreachable(err))?;
@@ -34,6 +35,7 @@ pub async fn run(e: &Endpoint, face: &Face, json: bool) -> Result<i32> {
     if let Ok(res) = http
         .get(e.api("/moments?kind=due"))
         .bearer_auth(&e.token)
+        .timeout(crate::cli::endpoint::QUICK)
         .send()
         .await
         && res.status().is_success()

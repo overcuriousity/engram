@@ -107,6 +107,9 @@ const ALL_HOSTS = ['https', 'http'].map((scheme) => scheme + '://*/*');
 let hasAllHosts = false;
 let openedForTabId = null;
 let tabChanged = false;
+/// The opened tab went somewhere else. Leaving its origin ends the grant as a tab switch does;
+/// which origin is not ours to read, so any navigation counts.
+let navigated = false;
 
 engramShim.permissions
   .contains({ origins: ALL_HOSTS })
@@ -121,6 +124,11 @@ engramShim.tabs
 // Only the id, which needs no permission; returning to the original tab restores the grant.
 engramShim.tabs.onActivated.addListener((info) => {
   tabChanged = info.tabId !== openedForTabId;
+});
+
+// `status` arrives without the `tabs` permission; the address does not.
+engramShim.tabs.onUpdated.addListener((tabId, change) => {
+  if (tabId === openedForTabId && change.status === 'loading') navigated = true;
 });
 
 /// Two injections: the scope is set first, so the second stays an ordinary file.
@@ -178,7 +186,7 @@ async function capture(scope) {
 
 $('capture-page').addEventListener('click', async () => {
   // Asked while the click is still a user gesture; a refusal is not fatal.
-  if (tabChanged && !hasAllHosts) {
+  if ((tabChanged || navigated) && !hasAllHosts) {
     try {
       hasAllHosts = await engramShim.permissions.request({ origins: ALL_HOSTS });
     } catch (e) {
@@ -528,7 +536,17 @@ function doWork(msg) {
   }
 }
 
+/// The window this panel sits in. Work from a context menu is for the panel beside that page;
+/// before, every open panel ran it, each on its own window's tab.
+let myWindowId = null;
+const myWindow = engramShim.windows
+  .getCurrent()
+  .then((w) => { myWindowId = w.id; })
+  .catch(() => {});
+
 engramShim.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  // Another window's work is left unanswered, so the answer the sender hears is its own panel's.
+  if (msg && msg.windowId != null && myWindowId != null && msg.windowId !== myWindowId) return false;
   doWork(msg);
   // Without a response the sender sees a delivery failure and would replay the work later.
   sendResponse(true);
@@ -536,7 +554,10 @@ engramShim.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 });
 
 // Collects work parked while the panel had no listener.
-engramShim.runtime.sendMessage({ type: 'pending' }).then(doWork).catch(() => {});
+myWindow
+  .then(() => engramShim.runtime.sendMessage({ type: 'pending', windowId: myWindowId }))
+  .then(doWork)
+  .catch(() => {});
 
 fit();
 reflectVerbs();

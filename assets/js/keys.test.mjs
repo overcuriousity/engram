@@ -16,3 +16,10 @@ test("letter shortcuts match without Shift, symbols match exactly", () => {
   assert.equal(matchesShortcut("F", "g"), false);
   assert.equal(matchesShortcut("/", "?"), false);
 });
+
+test("keys typed into a dropdown are the dropdown's", () => {
+  const inMenu = { tagName: "UL", closest: (sel) => (sel === ".oc-menu-wrap" ? {} : null) };
+  assert.equal(shouldIgnore(inMenu), true);
+  const row = { tagName: "A", closest: () => null };
+  assert.equal(shouldIgnore(row), false);
+});

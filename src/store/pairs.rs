@@ -23,7 +23,7 @@ pub const AWAITING_REVIEW: [PairState; 6] = [
     PairState::Contradiction,
     PairState::Superseded,
     PairState::Duplicate,
-    // The drain puts these back to `Pending`; listed until it has run.
+    // The drain puts `Vacuous` back to `Pending` and closes `Unmergeable`; listed until it has run.
     PairState::Vacuous,
     PairState::Unmergeable,
     PairState::Pending,
@@ -167,8 +167,23 @@ pub struct Disagreement {
     pub created_at: i64,
     pub other_id: String,
     pub other_title: Option<String>,
+    /// The other note's own first words, for one that has no title. Defaulted for older rows.
+    #[serde(default)]
+    pub other_opening: String,
     pub other_created_at: i64,
     pub detail: Option<String>,
+}
+
+impl Disagreement {
+    /// The other note by its title, else by its own opening. The stand-in is for a row
+    /// serialized before the opening was kept.
+    pub fn other_name(&self) -> String {
+        let name = crate::web::notice::name_of(self.other_title.as_deref(), &self.other_opening);
+        if name.is_empty() {
+            return "another note".into();
+        }
+        name
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -198,6 +213,8 @@ pub struct ArtifactPair {
     pub merged_into: Option<String>,
     /// `Some` when the pair may not act without a person, whatever its score.
     pub net: Option<Net>,
+    /// When the members were last rewritten; a decision from before is about other notes.
+    pub moved_at: Option<i64>,
 }
 
 /// Two counts: `jobs::did_work` reads this report, and counting only `moved` made the sweep
@@ -238,6 +255,7 @@ pub(crate) struct PairRow {
     pub synthesis_asked: i64,
     pub synthesis_by: Option<String>,
     pub net: Option<String>,
+    pub moved_at: Option<i64>,
 }
 
 pub(crate) fn row_to_pair(r: PairRow) -> ArtifactPair {
@@ -257,6 +275,7 @@ pub(crate) fn row_to_pair(r: PairRow) -> ArtifactPair {
         synthesis_asked: r.synthesis_asked != 0,
         synthesis_by: r.synthesis_by.as_deref().and_then(DecidedBy::parse),
         net: r.net.as_deref().map(Net::parse),
+        moved_at: r.moved_at,
     }
 }
 
@@ -661,7 +680,8 @@ impl Store {
     }
 
     /// Self-pairs and collisions are dismissed rather than moved; only `Pending` remains by
-    /// now. Counters reset; `score` goes stale but only orders the queue.
+    /// now. Counters reset and `moved_at` stamped: what was decided was about other members,
+    /// and `score` is theirs too until `dedupe::remeasured` reads it again.
     pub async fn repoint_open_pairs(&self, old: &[String], new_id: &str) -> Result<u64> {
         let mut moved = 0u64;
         for o in old {
@@ -712,10 +732,11 @@ impl Store {
                 sqlx::query!(
                     "UPDATE artifact_pairs
                         SET a_id = ?, b_id = ?, judge_attempts = 0, judge_unreadable = 0,
-                            detail = NULL
+                            detail = NULL, moved_at = ?
                       WHERE id = ?",
                     a,
                     b,
+                    now(),
                     p.id
                 )
                 .execute(&self.pool)
@@ -724,6 +745,18 @@ impl Store {
             }
         }
         Ok(moved)
+    }
+
+    /// For a pair whose members moved: the cosine of the two it names now.
+    pub async fn set_pair_score(&self, id: i64, score: f32) -> Result<()> {
+        sqlx::query!(
+            "UPDATE artifact_pairs SET score = ? WHERE id = ?",
+            score,
+            id
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// For the one caller that acts on the row itself.
@@ -750,7 +783,9 @@ impl Store {
         let mut q = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT p.a_id, p.b_id, p.detail,
                     a.title AS a_title, a.created_at AS a_created,
-                    b.title AS b_title, b.created_at AS b_created
+                    substr(a.text, 1, 200) AS a_open,
+                    b.title AS b_title, b.created_at AS b_created,
+                    substr(b.text, 1, 200) AS b_open
                FROM artifact_pairs p
                JOIN artifacts a ON a.id = p.a_id
                JOIN artifacts b ON b.id = p.b_id
@@ -777,6 +812,7 @@ impl Store {
                     created_at: r.get("a_created"),
                     other_id: b_id.clone(),
                     other_title: r.get("b_title"),
+                    other_opening: r.get("b_open"),
                     other_created_at: r.get("b_created"),
                     detail: detail.clone(),
                 });
@@ -787,6 +823,7 @@ impl Store {
                     created_at: r.get("b_created"),
                     other_id: a_id,
                     other_title: r.get("a_title"),
+                    other_opening: r.get("a_open"),
                     other_created_at: r.get("a_created"),
                     detail,
                 });
@@ -936,10 +973,11 @@ impl Store {
                 sqlx::query!(
                     "UPDATE artifact_pairs
                         SET a_id = ?, b_id = ?, judge_attempts = 0, judge_unreadable = 0,
-                            detail = NULL
+                            detail = NULL, moved_at = ?
                       WHERE id = ?",
                     a,
                     b,
+                    now(),
                     p.id
                 )
                 .execute(&self.pool)
@@ -1135,7 +1173,7 @@ impl Store {
             crate::store::pairs::PairRow,
             r#"SELECT p.id AS "id!", p.a_id, p.b_id, p.score, p.state, p.detail, p.created_at,
                       p.judge_attempts, p.judge_unreadable, p.obsolete_id, p.merged_into,
-                      p.decided_by, p.synthesis_asked, p.synthesis_by, p.net
+                      p.decided_by, p.synthesis_asked, p.synthesis_by, p.net, p.moved_at
                  FROM artifact_pairs p
                  JOIN artifacts a ON a.id = p.a_id
                  JOIN artifacts b ON b.id = p.b_id
@@ -1145,6 +1183,7 @@ impl Store {
                        WHERE d.question_id = 'pair_relation' AND d.subject_kind = 'pair'
                          AND d.subject_a = CAST(p.id AS TEXT) AND d.era = ?
                          AND d.rev_a = a.embed_rev AND d.rev_b = b.embed_rev
+                         AND d.decided_at > COALESCE(p.moved_at, 0)
                          AND d.reason IS NOT 'asked_again' AND d.reason IS NOT 'changed')
                 ORDER BY (COALESCE(p.net = 'decide', 0) AND p.judge_attempts = 0) DESC,
                          (p.score = 0 AND p.judge_attempts = 0) DESC,
@@ -1551,6 +1590,11 @@ mod tests {
         assert_eq!(from_a.detail.as_deref(), Some("30 days there, 14 here"));
         let from_b = got.iter().find(|d| d.artifact_id == b).unwrap();
         assert_eq!(from_b.other_id, a);
+        assert_eq!(
+            (from_a.other_name(), from_b.other_name()),
+            ("two".to_string(), "one".to_string()),
+            "a note with no title is called by its own words"
+        );
 
         assert_eq!(
             s.open_contradictions(std::slice::from_ref(&a))

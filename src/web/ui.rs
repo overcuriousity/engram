@@ -238,17 +238,14 @@ pub(crate) fn fate_echo(
     if !core.synthesizes() {
         return IntentEchoTemplate {
             kind: "stored as written",
-            detail: "no synthesizer is configured on this base; what you capture is kept \
-                     verbatim and found by meaning"
-                .into(),
+            detail: "no synthesizer configured · kept verbatim, found by meaning".into(),
         };
     }
     // No budget means this base stores the text and rewrites nothing.
     let Some(budget) = crate::jobs::synthesize::segment_budget(core, lang) else {
         return IntentEchoTemplate {
             kind: "stored as written",
-            detail: "the synthesizer's context is too small to rewrite anything on this                      base; what you capture is kept verbatim"
-                .into(),
+            detail: "synthesizer context too small to rewrite · kept verbatim".into(),
         };
     };
     let budget = budget.max(1);
@@ -579,24 +576,30 @@ pub(crate) async fn source_rows(
     merged_id: &str,
     roots: &[String],
 ) -> Vec<SourceRow> {
-    let mut sources = Vec::new();
-    for rid in roots {
-        // A deleted source leaves no row (the `orphaned` flag says so); the self guard covers older bases.
-        if rid == merged_id {
-            continue;
-        }
-        if let Ok(r) = store.get_artifact(rid).await {
-            let label = row_label(&r);
-            sources.push(SourceRow {
+    // One read for the whole list; a deleted source leaves no row (the `orphaned` flag says so).
+    let held: std::collections::HashMap<String, crate::store::artifacts::Chunk> = store
+        .artifacts_by_ids(roots)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| (c.id.clone(), c))
+        .collect();
+    roots
+        .iter()
+        // The self guard covers older bases.
+        .filter(|rid| rid.as_str() != merged_id)
+        .filter_map(|rid| held.get(rid))
+        .map(|r| {
+            let label = row_label(r);
+            SourceRow {
                 corpus_id: r.corpus_id.clone().unwrap_or_default(),
                 title: label.text,
                 named: label.named,
-                subtitle: row_subtitle(&r),
-                id: r.id,
-            });
-        }
-    }
-    sources
+                subtitle: row_subtitle(r),
+                id: r.id.clone(),
+            }
+        })
+        .collect()
 }
 
 /// Long enough for a real vocabulary, short enough that the row stays a row.
@@ -714,15 +717,13 @@ fn offer_view(o: crate::core::recommend::Offer, snippet: String) -> OfferView {
     OfferView {
         // A sentence, not a rung name; the signals are in Details.
         rung: match o.rung {
-            Rung::Pattern => {
-                "Offered because you tend to open things like this around now — like".to_string()
-            }
-            Rung::Similar => "Offered because it is like what you opened".to_string(),
+            Rung::Pattern => "Pattern · opened around this time, like".to_string(),
+            Rung::Similar => "Similar · like what you opened".to_string(),
             // The undecayed count in words: nobody reads a weight of 1.9 as twice.
             Rung::Tentative => match o.events {
-                0 | 1 => "Offered on one earlier occasion like this —".to_string(),
-                2 => "Offered on two earlier occasions like this —".to_string(),
-                n => format!("Offered on {n} earlier occasions like this —"),
+                0 | 1 => "Tentative · one earlier occasion like this —".to_string(),
+                2 => "Tentative · two earlier occasions like this —".to_string(),
+                n => format!("Tentative · {n} earlier occasions like this —"),
             },
             // Nothing about the situation produced it, so nothing is claimed.
             Rung::Random => String::new(),
@@ -731,15 +732,11 @@ fn offer_view(o: crate::core::recommend::Offer, snippet: String) -> OfferView {
         // In the zone it happened in.
         when: o
             .at
-            .map(|at| {
-                let t = crate::core::context::local_time(at, o.at_tz.as_deref(), None);
-                format!(
-                    "{:02}.{:02}., {:02}:{:02}",
-                    t.day,
-                    t.month,
-                    t.hour as u32,
-                    ((t.hour % 1.0) * 60.0).round() as u32
-                )
+            .and_then(|at| {
+                use chrono::TimeZone;
+                let zone = crate::core::moments::zone(o.at_tz.as_deref());
+                let local = zone.timestamp_opt(at, 0).single()?;
+                Some(local.format("%Y-%m-%d %H:%M").to_string())
             })
             .unwrap_or_default(),
         // The rung rides on the link, the only place it still exists; every rung, the random one included.
@@ -1039,10 +1036,7 @@ pub(crate) fn render_hit(
             .iter()
             .map(|d| DisagreementRow {
                 other_id: d.other_id.clone(),
-                other_title: d
-                    .other_title
-                    .clone()
-                    .unwrap_or_else(|| "another note".into()),
+                other_title: d.other_name(),
                 day: crate::fmt::fmt_day(d.other_created_at),
                 detail: d.detail.clone(),
             })
@@ -1105,7 +1099,9 @@ fn disambiguate_labels(rows: &mut [QueueRow]) {
 
 async fn queue_fragment(tenant: Tenant) -> UiResult<Response> {
     let mut rows = Vec::new();
-    let corpora = tenant.core.store.list_corpora(10, 0).await?;
+    // Summaries: this fragment is refreshed on every queue event, and a source's whole text
+    // is megabytes it only ever reads the opening of.
+    let corpora = tenant.core.store.list_corpus_summaries(None, 10).await?;
     // Asked once per page (a three-way join on a polled fragment); failure is the empty map.
     let covered = tenant
         .core
@@ -1134,8 +1130,8 @@ async fn queue_fragment(tenant: Tenant) -> UiResult<Response> {
                 .unwrap_or_else(|| "—".into()),
             low_coverage,
             // Until synthesis names it, a capture is called by its opening words; `unnamed` says a name is coming.
-            opening: markdown::snippet(&s.raw_text, 60),
-            label: corpus_label(s.title_hint.clone(), &s.raw_text, &s.origin),
+            opening: markdown::snippet(&s.opening, 60),
+            label: corpus_label(s.title_hint.clone(), &s.opening, &s.origin),
             unnamed: s.title_hint.is_none() && in_flight,
             in_flight,
             settled: matches!(s.status, CorpusStatus::Ready),
@@ -1204,10 +1200,11 @@ pub async fn not_found(
     uri: axum::http::Uri,
 ) -> Response {
     let path = uri.path();
-    let machine = path.starts_with("/api/")
-        || path.starts_with("/assets/")
-        || path == "/mcp"
-        || path.starts_with("/mcp/");
+    // An unrouted API path answers in the API's own shape.
+    if path.starts_with("/api/") {
+        return crate::error::Error::NotFound.into_response();
+    }
+    let machine = path.starts_with("/assets/") || path == "/mcp" || path.starts_with("/mcp/");
     if machine || method != axum::http::Method::GET {
         return (axum::http::StatusCode::NOT_FOUND, "not found").into_response();
     }
@@ -2653,7 +2650,9 @@ mod tests {
         )
         .await;
         assert!(
-            body.contains("Offered because"),
+            ["Pattern ·", "Similar ·", "Tentative ·"]
+                .iter()
+                .any(|term| body.contains(term)),
             "no reason line at all: {body}"
         );
         assert!(body.contains(r#"<div class="muted offer-why">"#), "{body}");
@@ -2679,7 +2678,7 @@ mod tests {
             !body.contains("offer-why"),
             "the card explains nothing: {body}"
         );
-        assert!(!body.contains("Offered because"), "{body}");
+        assert!(!body.contains("Similar ·"), "{body}");
         assert!(
             body.contains(r#"data-rec-rung="random""#),
             "the browser cannot say what it was shown: {body}"
@@ -5691,6 +5690,7 @@ mod tests {
                 created_at: 1_767_139_200,
                 other_id: "b2".into(),
                 other_title: Some("Backup policy".into()),
+                other_opening: "The later backup plan".into(),
                 other_created_at: 1_767_225_600,
                 detail: Some("30 days there, 14 here".into()),
             }],

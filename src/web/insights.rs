@@ -288,16 +288,29 @@ impl SetAsideAction {
 pub(crate) async fn set_aside_rows(tenant: &Tenant) -> Result<(Vec<SetAsideRow>, bool)> {
     let mut superseded = Vec::new();
     // One past the cap, so the page can say it is capped.
-    for c in tenant
+    let hidden = tenant
         .core
         .store
         .superseded_artifacts(TABLE_CAP + 1)
+        .await?;
+    // The winners in one read, not one per row.
+    let winner_ids: Vec<String> = hidden
+        .iter()
+        .filter_map(|c| c.superseded_by.clone())
+        .collect();
+    let winners: std::collections::HashMap<String, crate::store::artifacts::Chunk> = tenant
+        .core
+        .store
+        .artifacts_by_ids(&winner_ids)
         .await?
-    {
+        .into_iter()
+        .map(|c| (c.id.clone(), c))
+        .collect();
+    for c in hidden {
         let winner_id = c.superseded_by.clone().unwrap_or_default();
-        let winner = match tenant.core.store.get_artifact(&winner_id).await {
-            Ok(w) => row_label(&w),
-            Err(_) => crate::web::ui::RowLabel {
+        let winner = match winners.get(&winner_id) {
+            Some(w) => row_label(w),
+            None => crate::web::ui::RowLabel {
                 text: "(deleted)".to_string(),
                 named: false,
             },

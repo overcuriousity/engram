@@ -15,7 +15,8 @@ if [ -z "${SKIP_SOURCE:-}" ]; then
   mkdir -p "$dist/src/.cargo"
   git archive --format=tar HEAD | tar -C "$dist/src" -xf -
   # The printed source replacement points at the build path; inside the archive it is ./vendor.
-  cargo vendor --locked --versioned-dirs "$dist/src/vendor" | sed 's|^directory = .*|directory = "vendor"|' > "$dist/src/.cargo/config.toml"
+  cargo vendor --locked --versioned-dirs --no-delete "$dist/src/vendor" | sed 's|^directory = .*|directory = "vendor"|' > "$dist/src/.cargo/config.toml"
+  test -f "$dist/src/vendor/tokenizer.json" && test -d "$dist/src/vendor/whisper.cpp"
   tar -C "$dist" -czf "$out/engram-$version-src-vendored.tar.gz" --transform "s|^src|engram-$version|" src
 fi
 
@@ -34,7 +35,9 @@ for target in "$@"; do
      CHANGELOG.md LICENSE-MIT LICENSE-APACHE install.sh "$dir/"
   cp "$dist/THIRD-PARTY-LICENSES" "$dir/THIRD-PARTY-LICENSES"
   (cd "$dir" && sha256sum -- * | grep -v ' SHA256SUMS$' > SHA256SUMS)
-  tar -C "$dist" -czf "$out/$name-offline.tar.gz" "$name"
+  # Owned by root in the archive, not by whoever built it.
+  tar -C "$dist" --owner=0 --group=0 --numeric-owner -czf "$out/$name-offline.tar.gz" "$name"
 done
 cp install.sh "$out/install.sh"
-(cd "$out" && sha256sum -- *.tar.gz install.sh > SHA256SUMS)
+# Spelled as the release workflow spells it; `install.sh` reads either.
+(cd "$out" && sha256sum ./*.tar.gz ./install.sh > SHA256SUMS)

@@ -298,6 +298,18 @@ fn unsafe_is_allowed_only_in_the_contained_ffi_modules() {
         found, allowed,
         "allow(unsafe_code) outside the contained FFI"
     );
+    // In the vector store the allowance is one function's, not the file's.
+    let sqlite = fs::read_to_string(root().join("src/vector/sqlite.rs")).unwrap();
+    let allows: Vec<&str> = sqlite.split("allow(unsafe_code)").collect();
+    assert_eq!(allows.len(), 2, "one allowance in src/vector/sqlite.rs");
+    assert!(
+        !allows[0].ends_with("#![")
+            && allows[1]
+                .trim_start_matches(']')
+                .trim_start()
+                .starts_with("fn register()"),
+        "the allowance in src/vector/sqlite.rs is on `register()` alone"
+    );
     let cargo = fs::read_to_string(root().join("Cargo.toml")).unwrap();
     assert!(cargo.contains("unsafe_code = \"deny\""));
 }
@@ -342,6 +354,7 @@ fn runtime_query_lines(src: &str) -> Vec<usize> {
         "query_as::<",
         "query_scalar::<",
         "sqlx::query::<",
+        "sqlx::raw_sql(",
     ];
     src.lines()
         .enumerate()
@@ -520,4 +533,62 @@ fn no_background_judgement_is_made_by_a_chat_model() {
         }
     }
     assert!(left.is_empty(), "{}", left.join("\n"));
+}
+
+fn tracked(path: &str) -> String {
+    fs::read_to_string(root().join(path)).unwrap()
+}
+
+#[test]
+fn a_release_follows_only_a_push_to_this_repository() {
+    let y = tracked(".github/workflows/release.yml");
+    let gate = y
+        .lines()
+        .find(|l| l.trim_start().starts_with("if:") && l.contains("workflow_run.conclusion"))
+        .expect("the version job's gate");
+    for wanted in [
+        "github.event.workflow_run.event == 'push'",
+        "github.event.workflow_run.head_repository.full_name == github.repository",
+    ] {
+        assert!(gate.contains(wanted), "the release gate lacks `{wanted}`");
+    }
+}
+
+#[test]
+fn vendoring_keeps_what_the_archive_already_holds() {
+    for path in [".github/workflows/release.yml", "scripts/bundle.sh"] {
+        for line in tracked(path)
+            .lines()
+            .filter(|l| l.contains("cargo vendor "))
+        {
+            assert!(line.contains("--no-delete"), "{path}: {}", line.trim());
+        }
+    }
+}
+
+#[test]
+fn a_docs_only_release_is_judged_against_the_last_tag() {
+    let y = tracked(".github/workflows/release.yml");
+    assert!(!y.contains("git diff --name-only HEAD^ HEAD"));
+    assert!(y.contains("git describe --tags --abbrev=0"));
+}
+
+#[test]
+fn the_whisper_shim_lets_no_exception_out() {
+    // An exception unwinding out of `extern "C"` into Rust is undefined behaviour, and whisper.cpp
+    // throws from state setup and allocates throughout.
+    let shim = tracked("vendor/whisper.cpp/engram_whisper.cpp");
+    for entry in [
+        "engram_whisper_open(",
+        "engram_whisper_run(",
+        "engram_whisper_close(",
+    ] {
+        let from = shim.find(entry).unwrap_or_else(|| panic!("no {entry}"));
+        let body = &shim[from..];
+        let end = body.find("\n}\n").unwrap_or(body.len());
+        assert!(
+            body[..end].contains("catch (...)"),
+            "{entry} can throw into Rust"
+        );
+    }
 }

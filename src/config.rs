@@ -67,6 +67,11 @@ pub struct CaptureConfig {
     pub image_preview_edge: u32,
     /// Bytes an uploaded PDF may weigh (the upload door's own ceiling); no page cap.
     pub pdf_max_bytes: usize,
+    /// Seconds one PDF's extraction may take before the capture is parked as failed.
+    pub pdf_timeout_secs: u64,
+    /// Whether a fetch may reach loopback, link-local and private addresses. Unset: yes for
+    /// the one operator of local mode, no under OIDC; see `Config::fetch_reaches_private`.
+    pub fetch_private: Option<bool>,
 }
 
 impl Default for CaptureConfig {
@@ -78,6 +83,8 @@ impl Default for CaptureConfig {
             image_max_bytes: 25 * 1024 * 1024,
             image_preview_edge: 2048,
             pdf_max_bytes: 50 * 1024 * 1024,
+            pdf_timeout_secs: 600,
+            fetch_private: None,
         }
     }
 }
@@ -1708,6 +1715,18 @@ pub struct LocalConfig {
     pub password_hash: String,
 }
 
+/// The last segment of every key that holds a secret; see `Config::secrets_in_file`.
+const SECRET_KEYS: &[&str] = &["client_secret", "api_key", "password_hash"];
+
+/// Every key that holds a list, for `Config::split_lists`.
+const LIST_KEYS: &[&str] = &[
+    "server.trusted_proxies",
+    "infer.rerank.apply",
+    "auth.oidc.scopes",
+    "auth.oidc.allowed_subs",
+    "auth.oidc.allowed_groups",
+];
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("config: {0}")]
@@ -1725,19 +1744,26 @@ impl Config {
             builder = builder.add_source(config::File::with_name("config").required(false));
         }
         let raw = builder
-            .add_source(
-                config::Environment::with_prefix("ENGRAM")
-                    .separator("__")
-                    .list_separator(","),
-            )
+            .add_source(config::Environment::with_prefix("ENGRAM").separator("__"))
             .build()?;
+        let raw = Self::split_lists(raw)?;
         let raw = Self::read_secret_files(raw)?;
         Self::refuse_removed_keys(&raw)?;
-        let mut cfg: Config = raw.clone().try_deserialize()?;
+        let mut cfg: Config = match raw.clone().try_deserialize() {
+            Ok(cfg) => cfg,
+            // With no file read, "missing field `server`" names a symptom: say what is missing.
+            Err(e) if path.is_none() && !Self::default_file_exists() => {
+                return Err(ConfigError::Invalid(format!(
+                    "no config file was read ({e}); pass --config PATH or put config.toml in \
+                     the working directory, with config.example.toml as the template"
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        };
         cfg.apply_learn_mode(&raw);
         cfg.normalize();
         cfg.validate()?;
-        cfg.warn_on_file_secrets(path);
+        Self::warn_on_file_secrets(path);
         cfg.warn_on_defaulted_store(&raw);
         cfg.disable_undeclared_reap(&raw);
         cfg.warn_on_inert_settings();
@@ -1748,6 +1774,34 @@ impl Config {
 
     /// `ENGRAM__A__B_FILE=/path` sets `a.b` to that file's contents, and any
     /// string value `file:///path` is replaced by the contents of `/path`.
+    /// Whether `config.<ext>` is in the working directory, in any format the loader reads.
+    fn default_file_exists() -> bool {
+        ["toml", "json", "yaml", "yml", "ini", "ron", "json5"]
+            .iter()
+            .any(|ext| Path::new(&format!("config.{ext}")).exists())
+    }
+
+    /// A variable is one string, so a list set from the environment is comma-separated. Done
+    /// here for the keys that are lists: the `config` crate's `list_separator` acts only with
+    /// `try_parsing`, which would also read a numeric secret as a number.
+    fn split_lists(raw: config::Config) -> Result<config::Config, ConfigError> {
+        let mut builder = config::Config::builder().add_source(raw.clone());
+        for key in LIST_KEYS {
+            // An array from the file is not a string, and is left as it is.
+            let Ok(joined) = raw.get_string(key) else {
+                continue;
+            };
+            let items: Vec<String> = joined
+                .split(',')
+                .map(str::trim)
+                .filter(|i| !i.is_empty())
+                .map(String::from)
+                .collect();
+            builder = builder.set_override(*key, items)?;
+        }
+        Ok(builder.build()?)
+    }
+
     fn read_secret_files(raw: config::Config) -> Result<config::Config, ConfigError> {
         fn read(path: &str, key: &str) -> Result<String, ConfigError> {
             std::fs::read_to_string(path)
@@ -2344,20 +2398,54 @@ impl Config {
         }
     }
 
-    /// A secret in the config file gets committed: warn loudly rather than refuse a working config.
-    fn warn_on_file_secrets(&self, path: Option<&Path>) {
-        let Some(p) = path else { return };
-        let Ok(body) = std::fs::read_to_string(p) else {
+    /// The keys under which the file itself holds a secret, by what the file parses to: a
+    /// commented line is not one, and neither is a `file://` reference to where one is kept.
+    fn secrets_in_file(file: &config::Config) -> Vec<String> {
+        fn walk(prefix: &str, v: &serde_json::Value, out: &mut Vec<String>) {
+            let serde_json::Value::Object(m) = v else {
+                return;
+            };
+            for (k, v) in m {
+                let key = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                match v {
+                    serde_json::Value::String(s)
+                        if SECRET_KEYS.contains(&k.as_str())
+                            && !s.is_empty()
+                            && !s.starts_with("file://") =>
+                    {
+                        out.push(key)
+                    }
+                    other => walk(&key, other, out),
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if let Ok(v) = file.clone().try_deserialize::<serde_json::Value>() {
+            walk("", &v, &mut out);
+        }
+        out.sort();
+        out
+    }
+
+    /// A secret in the config file gets committed: warn loudly rather than refuse a working
+    /// config. The file alone is read again, so a value from the environment is not blamed on it.
+    fn warn_on_file_secrets(path: Option<&Path>) {
+        let source = match path {
+            Some(p) => config::File::from(p).required(false),
+            None => config::File::with_name("config").required(false),
+        };
+        let Ok(file) = config::Config::builder().add_source(source).build() else {
             return;
         };
-        for key in ["client_secret", "api_key", "password_hash"] {
-            if body.contains(key) {
-                tracing::warn!(
-                    key,
-                    file = %p.display(),
-                    "secret found in config file; prefer the ENGRAM__ environment variable"
-                );
-            }
+        for key in Self::secrets_in_file(&file) {
+            tracing::warn!(
+                key,
+                "secret found in the config file; prefer the ENGRAM__ variable, or a file:// path"
+            );
         }
     }
 
@@ -2413,6 +2501,14 @@ impl Config {
     /// A `Config` with every role configured and nothing reachable; not `cfg(test)` because
     /// integration tests compile against the crate.
     #[doc(hidden)]
+    /// The operator's word where given; else open for the one operator of local mode, and
+    /// closed under OIDC, where any signed-in user would read the server's network through it.
+    pub fn fetch_reaches_private(&self) -> bool {
+        self.capture
+            .fetch_private
+            .unwrap_or(self.auth.mode == AuthMode::Local)
+    }
+
     pub fn test_default() -> Config {
         Config {
             evolve: EvolveConfig::default(),
@@ -2640,6 +2736,26 @@ mod tests {
 
     fn env_guard() -> std::sync::MutexGuard<'static, ()> {
         ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn a_fetch_reaches_the_local_network_for_one_operator_and_not_for_several() {
+        let mut cfg = Config::test_default();
+        cfg.auth.mode = AuthMode::Local;
+        assert!(cfg.fetch_reaches_private());
+        cfg.auth.mode = AuthMode::Oidc;
+        assert!(
+            !cfg.fetch_reaches_private(),
+            "any signed-in user reads the server's network"
+        );
+        cfg.capture.fetch_private = Some(true);
+        assert!(
+            cfg.fetch_reaches_private(),
+            "the operator's own word is overruled"
+        );
+        cfg.auth.mode = AuthMode::Local;
+        cfg.capture.fetch_private = Some(false);
+        assert!(!cfg.fetch_reaches_private());
     }
 
     #[test]
@@ -3338,6 +3454,92 @@ mode = "off"
             let cfg = Config::load(Some(&p)).unwrap();
             assert_eq!(cfg.infer.embed.dim, 768);
         });
+    }
+
+    #[test]
+    fn a_secret_is_warned_about_where_the_file_really_holds_one() {
+        let _guard = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let held = |text: &str| {
+            let p = write(&dir, text);
+            let file = config::Config::builder()
+                .add_source(config::File::from(p.as_path()))
+                .build()
+                .unwrap();
+            Config::secrets_in_file(&file)
+        };
+        // The fixture's own local password hash is the one secret it holds.
+        let own = held(MINIMAL);
+        assert_eq!(own, ["auth.local.password_hash"]);
+        assert_eq!(
+            held(&format!("{MINIMAL}\n# api_key = \"sk-commented-out\"\n")),
+            own,
+            "a commented line is not a secret"
+        );
+        let by_reference = MINIMAL.replace(
+            "collection = \"chunks\"",
+            "collection = \"chunks\"\napi_key = \"file:///run/secrets/qdrant\"",
+        );
+        assert_eq!(
+            held(&by_reference),
+            own,
+            "a path to a secret is not the secret"
+        );
+        let literal = MINIMAL.replace(
+            "collection = \"chunks\"",
+            "collection = \"chunks\"\napi_key = \"sk-live\"",
+        );
+        assert_eq!(
+            held(&literal),
+            ["auth.local.password_hash", "vector.api_key"]
+        );
+    }
+
+    #[test]
+    fn starting_with_no_config_file_says_so() {
+        let _guard = env_guard();
+        // The crate root holds `config.example.toml` but no `config.toml`.
+        if Config::default_file_exists() {
+            return;
+        }
+        let err = Config::load(None).unwrap_err().to_string();
+        assert!(err.contains("no config file was read"), "{err}");
+        assert!(err.contains("--config"), "{err}");
+    }
+
+    #[test]
+    fn a_list_set_from_the_environment_is_split_on_commas() {
+        let _guard = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(&dir, MINIMAL);
+        temp_env::with_var(
+            "ENGRAM__SERVER__TRUSTED_PROXIES",
+            Some("10.0.0.1, 10.0.0.2"),
+            || {
+                let cfg = Config::load(Some(&p)).expect("a list in one variable stops start-up");
+                assert_eq!(cfg.server.trusted_proxies, ["10.0.0.1", "10.0.0.2"]);
+            },
+        );
+        // A secret that reads as a number stays the string it was written as.
+        temp_env::with_var("ENGRAM__VECTOR__API_KEY", Some("007,008"), || {
+            let cfg = Config::load(Some(&p)).unwrap();
+            assert_eq!(cfg.vector.api_key.as_deref(), Some("007,008"));
+        });
+    }
+
+    #[test]
+    fn every_list_in_the_config_can_be_set_from_the_environment() {
+        let src = include_str!("config.rs");
+        let fields = src
+            .lines()
+            .filter(|l| l.trim_start().starts_with("pub ") && l.contains(": Vec<"))
+            .filter(|l| !l.contains("&'static"))
+            .count();
+        assert_eq!(
+            fields,
+            LIST_KEYS.len(),
+            "a list field was added without its key in LIST_KEYS, or the other way round"
+        );
     }
 
     #[test]

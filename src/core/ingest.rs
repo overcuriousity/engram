@@ -280,7 +280,7 @@ impl Core {
         note: Option<String>,
         lang: crate::infer::lang::Lang,
     ) -> Result<IngestOutcome> {
-        self.ingest_link(url, title, note, None, lang).await
+        self.ingest_link(url, title, note, None, lang, None).await
     }
 
     /// An unreadable link is stored with what came with it and retried by a `Fetch` unit.
@@ -292,13 +292,16 @@ impl Core {
         note: Option<String>,
         shared: Option<String>,
         lang: crate::infer::lang::Lang,
+        // The viewer's zone, for a date read off whatever the link turns out to be.
+        tz: Option<String>,
     ) -> Result<IngestOutcome> {
         // A scheme nothing reads is not a link that failed; it is not a link.
         crate::core::fetch::ensure_readable(url)?;
         match self.read_link(url).await {
-            Ok(read) => self.ingest_read(url, read, title, note, lang).await,
+            Ok(read) => self.ingest_read(url, read, title, note, lang, tz).await,
             Err(Error::Validation(why)) => {
-                self.hold_link(url, title, note, shared, lang, &why).await
+                self.hold_link(url, title, note, shared, (lang, tz), &why)
+                    .await
             }
             Err(e) => Err(e),
         }
@@ -333,6 +336,7 @@ impl Core {
         title: Option<String>,
         note: Option<String>,
         lang: crate::infer::lang::Lang,
+        tz: Option<String>,
     ) -> Result<IngestOutcome> {
         let source_url = Some(url.to_string());
         match read {
@@ -347,6 +351,7 @@ impl Core {
                         .with_lang(lang)
                         .with_title(title.or(page_title))
                         .with_note(note)
+                        .with_tz(tz)
                         .with_source_url(source_url),
                 )
                 .await
@@ -361,6 +366,7 @@ impl Core {
                         lang,
                     },
                     source_url,
+                    tz,
                 )
                 .await
             }
@@ -374,6 +380,7 @@ impl Core {
                         lang,
                     },
                     source_url,
+                    tz,
                 )
                 .await
             }
@@ -387,7 +394,7 @@ impl Core {
         title: Option<String>,
         note: Option<String>,
         shared: Option<String>,
-        lang: crate::infer::lang::Lang,
+        (lang, tz): (crate::infer::lang::Lang, Option<String>),
         why: &str,
     ) -> Result<IngestOutcome> {
         let shared = shared
@@ -401,6 +408,7 @@ impl Core {
             .with_lang(lang)
             .with_title(title.clone())
             .with_note(note)
+            .with_tz(tz)
             .with_source_url(Some(url.to_string()));
         c.metadata["fetch"] = serde_json::json!({
             "pending": true,
@@ -435,8 +443,16 @@ impl Core {
         let note = src.metadata["note"].as_str().map(str::to_string);
         match read {
             ReadLink::Page { markdown, title } => {
+                // The page may have been captured meanwhile; one source holds it, not two.
+                if let Some(stored) = self.store.find_by_hash(&content_hash(&markdown)).await?
+                    && stored.id != src.id
+                {
+                    self.delete_corpus(&src.id).await?;
+                    tracing::info!(corpus_id = %src.id, stored = %stored.id, url = %url, "a held link was read; its page is already stored");
+                    return Ok(());
+                }
                 let sig = crate::store::shingle::signature(&markdown);
-                self.store.set_read_text(&src.id, &markdown, sig).await?;
+                self.store.set_fetched_text(&src.id, &markdown, sig).await?;
                 if !title_given && let Some(t) = title.as_deref() {
                     self.store.set_title_hint(&src.id, t).await?;
                 }
@@ -449,7 +465,8 @@ impl Core {
             read @ (ReadLink::Pdf(_) | ReadLink::Image(_)) => {
                 let lang = crate::infer::lang::of_corpus(&src.metadata);
                 let title = title_given.then(|| src.title_hint.clone()).flatten();
-                let out = self.ingest_read(&url, read, title, note, lang).await?;
+                let tz = src.metadata["tz"].as_str().map(str::to_string);
+                let out = self.ingest_read(&url, read, title, note, lang, tz).await?;
                 self.delete_corpus(&src.id).await?;
                 tracing::info!(corpus_id = %src.id, now = %out.id, url = %url, "a held link was read into a file capture");
             }
@@ -523,6 +540,7 @@ impl Core {
                 self.ask_the_judged_read_for_a_reminder(&existing.id)
                     .await?;
             }
+            self.bring_back_what_was_thrown_away(&existing).await?;
             self.close_the_gap_this_answered(&existing.id, &c.metadata);
             return Ok(IngestOutcome::existing(&existing));
         }
@@ -681,7 +699,15 @@ impl Core {
                 })
                 .await;
         }
-        if image::guess_format(&bytes).is_ok() {
+        // The three formats read here have magics no prose opens with. The others include
+        // two-letter ones (`BM`, `P1`..`P7`) that begin ordinary sentences, so those are an
+        // image only where the bytes are not text; the image door then names the format.
+        let is_image = match image::guess_format(&bytes) {
+            Ok(f) if crate::core::image::reads(f) => true,
+            Ok(_) => std::str::from_utf8(&bytes).map_or(true, |t| t.contains('\0')),
+            Err(_) => false,
+        };
+        if is_image {
             return self
                 .ingest_image(ImageCapture {
                     bytes,
@@ -719,7 +745,7 @@ impl Core {
     }
 
     pub async fn ingest_pdf(&self, c: PdfCapture) -> Result<IngestOutcome> {
-        self.ingest_pdf_from(c, None).await
+        self.ingest_pdf_from(c, None, None).await
     }
 
     /// The link is provenance on the corpus, as for a fetched page.
@@ -727,6 +753,7 @@ impl Core {
         &self,
         c: PdfCapture,
         source_url: Option<String>,
+        tz: Option<String>,
     ) -> Result<IngestOutcome> {
         let PdfCapture {
             bytes,
@@ -746,6 +773,7 @@ impl Core {
         let hash = content_hash(&bytes);
         if let Some(existing) = self.store.find_by_hash(&hash).await? {
             tracing::info!(corpus_id = %existing.id, "duplicate PDF, returning existing source");
+            self.bring_back_what_was_thrown_away(&existing).await?;
             return Ok(IngestOutcome::existing(&existing));
         }
 
@@ -761,6 +789,9 @@ impl Core {
         // PDFs and images bypass `Capture`, so the `Capture::with_lang` key must be written here
         // too.
         metadata["lang"] = serde_json::json!(lang.tag());
+        if let Some(t) = tz.filter(|t| !t.is_empty()) {
+            metadata["tz"] = serde_json::Value::String(t);
+        }
         let note = clean_note(note);
         if let Some(n) = &note {
             metadata["note"] = serde_json::json!(n);
@@ -803,13 +834,14 @@ impl Core {
     }
 
     pub async fn ingest_image(&self, c: ImageCapture) -> Result<IngestOutcome> {
-        self.ingest_image_from(c, None).await
+        self.ingest_image_from(c, None, None).await
     }
 
     pub async fn ingest_image_from(
         &self,
         c: ImageCapture,
         source_url: Option<String>,
+        tz: Option<String>,
     ) -> Result<IngestOutcome> {
         // No vision role is not a refusal: stored, and `Stage::Describe` waits for the role.
         if self.describer.is_none() {
@@ -833,6 +865,7 @@ impl Core {
         let hash = content_hash(&bytes);
         if let Some(existing) = self.store.find_by_hash(&hash).await? {
             tracing::info!(corpus_id = %existing.id, "duplicate image, returning existing source");
+            self.bring_back_what_was_thrown_away(&existing).await?;
             return Ok(IngestOutcome::existing(&existing));
         }
         // Decoding is synchronous pixel work, so it runs blocking, under a permit taken before it
@@ -861,6 +894,9 @@ impl Core {
         // PDFs and images bypass `Capture`, so the `Capture::with_lang` key must be written here
         // too.
         metadata["lang"] = serde_json::json!(lang.tag());
+        if let Some(t) = tz.filter(|t| !t.is_empty()) {
+            metadata["tz"] = serde_json::Value::String(t);
+        }
         let note = clean_note(note);
         if let Some(n) = &note {
             metadata["note"] = serde_json::Value::String(n.clone());
@@ -951,14 +987,21 @@ impl Core {
                 .await?;
         }
         // Recorded on the lineage, or the unfinished-merge repair re-hides it every tick.
-        if let Some(w) = winner
-            && let Ok(wc) = self.store.get_artifact(&w).await
+        if let Some(w) = &winner
+            && let Ok(wc) = self.store.get_artifact(w).await
             && wc.provenance == crate::store::artifacts::Provenance::Merged
         {
             self.store.mark_source_restored(artifact_id).await?;
         }
         self.reopen_the_pairs_that_were_waiting_on(artifact_id)
             .await;
+        // Its reminders went to the winner when it was hidden; back on a note nobody sees they
+        // would never fire. Best-effort, as the carry was.
+        if let Some(w) = &winner
+            && let Err(e) = self.store.return_moments(w, artifact_id).await
+        {
+            tracing::warn!(artifact_id, winner = %w, error = %e, "could not return its reminders");
+        }
         // `uncovered` only sees active artifacts, so a restored artifact must re-arm its reminder.
         // Best-effort: the restore has committed, and the background sweep re-arms on its own tick.
         if let Err(e) = self.store.rearm_remind().await {
@@ -1429,29 +1472,23 @@ impl Core {
 
     /// What a rerun from `raw_text` has to forget first; shared by re-segment and re-read.
     async fn forget_derived_work(&self, id: &str) -> Result<()> {
-        // Except the note, which no rerun can reproduce; it is re-armed for a new vector here.
+        // Vectors first: an orphaned row is invisible, an orphaned vector is still found.
         self.vectors.delete_by_corpus(id).await?;
-        for c in self.store.artifacts_for_corpus(id).await? {
-            if c.provenance == crate::store::artifacts::Provenance::Note {
-                continue;
-            }
-            self.store.delete_artifact(&c.id).await?;
+        // Artifacts except the note, windows, coverage and the park, with a person's reminders
+        // put aside: `capture_verbatim` hands those back.
+        let held = self.store.forget_derived_rows(id).await?;
+        if held > 0 {
+            tracing::info!(corpus_id = id, held, "reminders put aside for the rerun");
         }
-        self.store.reset_embed_state(id).await?;
         self.store
             .rearm_idle_seq(Stage::Embed, "corpus", id, 0)
             .await?;
-        // Window rows are the segment job's memory; left behind, the rerun segments nothing.
-        self.store.clear_segments(id).await?;
-        // Reconcile reads no coverage as "settle never ran"; a stale value would hide a stuck
-        // rerun.
-        self.store.set_corpus_coverage(id, None).await?;
         // Window units outlive their rows and would carry their attempts into the rerun.
         self.store.delete_window_jobs(id).await?;
         // The title unit is armed once per corpus; an explicit reprocess may try again.
         self.store.delete_job(Stage::Title, id).await?;
-        // Reprocessing a parked capture lifts the park, or real work sits on the review queue.
-        self.store.set_near_dupe(id, None, None).await?;
+        // The earliest owed moment may have been one of those deleted or put aside.
+        self.store.rearm_remind().await?;
         Ok(())
     }
 
@@ -1470,11 +1507,40 @@ impl Core {
         });
     }
 
+    /// "Already stored" has to be true of what a search finds: the same bytes again take their
+    /// artifacts out of Trash, and are read again where the Trash was emptied over them.
+    async fn bring_back_what_was_thrown_away(&self, existing: &Corpus) -> Result<()> {
+        let rows = self.store.artifacts_for_corpus(&existing.id).await?;
+        let own = |c: &&crate::store::artifacts::Chunk| {
+            c.provenance != crate::store::artifacts::Provenance::Note
+        };
+        if rows.iter().filter(own).count() == 0 {
+            if existing.status == CorpusStatus::Ready && !existing.raw_text.trim().is_empty() {
+                tracing::info!(corpus_id = %existing.id, "stored with nothing left of it; reading it again");
+                self.reprocess(&existing.id, Stage::Synthesize).await?;
+            }
+            return Ok(());
+        }
+        if rows
+            .iter()
+            .filter(own)
+            .all(|c| c.status == ArtifactStatus::Trashed)
+        {
+            for c in rows.iter().filter(own) {
+                self.restore_artifact(&c.id).await?;
+            }
+            tracing::info!(corpus_id = %existing.id, "captured again; taken out of Trash");
+        }
+        Ok(())
+    }
+
     async fn ask_the_judged_read_for_a_reminder(&self, corpus_id: &str) -> Result<()> {
         let src = self.store.get_corpus(corpus_id).await?;
         let mut meta = src.metadata.clone();
         let intent = crate::core::moments::Intent::Remind;
         meta["intent"] = serde_json::Value::String(intent.as_str().to_string());
+        // The judged read counts "tomorrow" from this request, not from the first capture.
+        meta["intent_at"] = serde_json::Value::from(self.clock.now());
         crate::core::moments::allow_intent(&mut meta, intent);
         self.store.set_corpus_metadata(corpus_id, &meta).await?;
         let windows = self.store.segments_for_corpus(corpus_id).await?;
@@ -1882,6 +1948,39 @@ mod tests {
         let d = store_drift(&ids(&["a", "b", "c"]), &ids(&["a", "c"]), &ids(&["a"]));
         assert_eq!(d.missing_points, ids(&["c"]));
         assert!(d.orphan_points.is_empty());
+    }
+
+    #[tokio::test]
+    async fn prose_that_opens_like_an_image_header_is_still_prose() {
+        let core = test_core().await;
+        // `BM` is a bitmap's magic and `P1`..`P7` a netpbm's: two bytes that also open a sentence.
+        for text in [
+            "BMW i3: the 12 V battery is under the bonnet.",
+            "P1 incident: the mount failed at boot.",
+        ] {
+            let out = core
+                .ingest_file(
+                    text.as_bytes().to_vec(),
+                    Some("notes.txt".into()),
+                    None,
+                    None,
+                    "web",
+                    Default::default(),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{text:?} was refused: {e}"));
+            let stored = core.store.get_corpus(&out.id).await.unwrap();
+            assert_eq!(stored.raw_text.trim(), text);
+        }
+        // A real bitmap is still named for what it is.
+        let mut bitmap = b"BM".to_vec();
+        bitmap.extend_from_slice(&[0x36, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xfe, 0x80]);
+        let refused = core
+            .ingest_file(bitmap, None, None, None, "web", Default::default())
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert!(refused.to_string().contains("bmp"), "{refused}");
     }
 
     #[tokio::test]
@@ -2534,6 +2633,144 @@ mod tests {
                 .coverage
                 .is_none(),
             "the rerun carried the previous run's coverage, hiding it from the repair sweep"
+        );
+    }
+
+    async fn live_artifact(core: &crate::core::Core, corpus_id: &str) -> String {
+        core.store
+            .artifacts_for_corpus(corpus_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|c| c.in_results())
+            .expect("a live artifact")
+            .id
+    }
+
+    #[tokio::test]
+    async fn reprocessing_keeps_a_reminder_set_by_hand_and_drops_one_it_can_read_again() {
+        use crate::store::moments::{Kind, NewMoment, Source};
+        let core = test_core().await;
+        let out = core
+            .ingest("Renew the passport at the town hall", "web", None)
+            .await
+            .unwrap();
+        crate::jobs::test_support::drain(&core).await;
+        let aid = live_artifact(&core, &out.id).await;
+        let at = core.clock.now() + 30 * 86_400;
+        let set = core
+            .edit_reminder(&aid, at, "Europe/Berlin", None)
+            .await
+            .unwrap();
+        core.store
+            .insert_moment(&NewMoment {
+                artifact_id: aid.clone(),
+                kind: Kind::Due,
+                at: Some(at + 86_400),
+                tz: "Europe/Berlin".into(),
+                rule: None,
+                source: Source::Classified,
+                span: None,
+                series_id: None,
+            })
+            .await
+            .unwrap();
+
+        core.reprocess(&out.id, Stage::Synthesize).await.unwrap();
+        crate::jobs::test_support::drain(&core).await;
+
+        let open = core.store.open_due(0, i64::MAX).await.unwrap();
+        assert_eq!(open.len(), 1, "the hand-set reminder alone: {open:?}");
+        assert_eq!(open[0].moment.id, set, "the same row, not a copy");
+        assert_eq!(open[0].moment.at, Some(at));
+        assert_eq!(open[0].moment.source, Source::Set);
+        assert_ne!(open[0].moment.artifact_id, aid, "on the rerun's artifact");
+        assert_eq!(
+            open[0].moment.artifact_id,
+            live_artifact(&core, &out.id).await
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reprocess_that_fails_half_way_deletes_nothing() {
+        let core = test_core().await;
+        let out = core
+            .ingest("Renew the passport at the town hall", "web", None)
+            .await
+            .unwrap();
+        crate::jobs::test_support::drain(&core).await;
+        let aid = live_artifact(&core, &out.id).await;
+        let at = core.clock.now() + 30 * 86_400;
+        let set = core
+            .edit_reminder(&aid, at, "Europe/Berlin", None)
+            .await
+            .unwrap();
+        // runtime: a trigger that exists only in this test.
+        sqlx::query(
+            "CREATE TRIGGER no_forgetting BEFORE DELETE ON segments
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .execute(&core.store.pool)
+        .await
+        .unwrap();
+
+        assert!(core.reprocess(&out.id, Stage::Synthesize).await.is_err());
+        assert!(
+            core.store.get_artifact(&aid).await.is_ok(),
+            "the artifact went although its windows could not be cleared"
+        );
+        let m = core.store.moment(&set).await.unwrap();
+        assert!(m.is_some(), "and its reminder with it");
+    }
+
+    #[tokio::test]
+    async fn capturing_text_that_sits_in_trash_takes_it_out_again() {
+        let core = test_core().await;
+        let text = "The spare key is with the neighbour at number nine";
+        let out = core.ingest(text, "web", None).await.unwrap();
+        crate::jobs::test_support::drain(&core).await;
+        // Every row, as a trashed artifact frees the passage it replaced.
+        for c in core.store.artifacts_for_corpus(&out.id).await.unwrap() {
+            core.trash_artifact(&c.id).await.unwrap();
+        }
+        let held = core.store.artifacts_for_corpus(&out.id).await.unwrap();
+        assert!(held.iter().all(|c| !c.in_results()), "{held:?}");
+
+        let again = core.ingest(text, "web", None).await.unwrap();
+        assert!(again.duplicate);
+        assert_eq!(again.id, out.id);
+        let held = core.store.artifacts_for_corpus(&out.id).await.unwrap();
+        assert!(
+            held.iter().any(|c| c.in_results()),
+            "told it is already stored, and nothing of it can be found: {held:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn capturing_text_whose_artifacts_were_purged_reads_it_again() {
+        let core = test_core().await;
+        let text = "The spare key is with the neighbour at number nine";
+        let out = core.ingest(text, "web", None).await.unwrap();
+        crate::jobs::test_support::drain(&core).await;
+        for c in core.store.artifacts_for_corpus(&out.id).await.unwrap() {
+            core.trash_artifact(&c.id).await.unwrap();
+        }
+        core.purge_trash(-1).await.unwrap();
+        assert!(
+            core.store
+                .artifacts_for_corpus(&out.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let again = core.ingest(text, "web", None).await.unwrap();
+        assert!(again.duplicate);
+        crate::jobs::test_support::drain(&core).await;
+        let held = core.store.artifacts_for_corpus(&out.id).await.unwrap();
+        assert!(
+            held.iter().any(|c| c.in_results()),
+            "already stored, with nothing left of it: {held:?}"
         );
     }
 

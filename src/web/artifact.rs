@@ -343,18 +343,18 @@ pub(crate) async fn about(
             None
         })
         // The effective instant, as `due_for` and `open_due` read it, so a snoozed row agrees across the screen.
-        .and_then(|m| m.snoozed_until.or(m.at))
+        .and_then(|m| m.effective())
         .map(ago_or_ahead);
     let tag = match core.store.integration_of(&c.id).await? {
         Some(i) => Some(match i.tag {
             crate::store::integrations::Tag::Novel => {
-                "When it arrived, nothing in the base was near it.".to_string()
+                "Novel on arrival · nothing near it".to_string()
             }
             crate::store::integrations::Tag::Known => format!(
-                "When it arrived, the base already held something like it{}.",
+                "Known on arrival{}",
                 i.nearest_id
                     .as_deref()
-                    .map(|n| format!(" ({})", crate::web::insights::short(n)))
+                    .map(|n| format!(" · near {}", crate::web::insights::short(n)))
                     .unwrap_or_default()
             ),
         }),
@@ -587,6 +587,11 @@ async fn put_artifact(
     if f.text.trim().is_empty() {
         return Err(Error::Validation("chunk text is empty".into()).into());
     }
+    // As the API's edit: nothing in Trash is rewritten.
+    let held = tenant.core.store.get_artifact(&cid).await?;
+    if held.status == crate::store::artifacts::ArtifactStatus::Trashed {
+        return Err(Error::NotFound.into());
+    }
     tenant
         .core
         .store
@@ -804,6 +809,19 @@ mod tests {
         assert_eq!(
             core.store.get_artifact(&id).await.unwrap().status,
             crate::store::artifacts::ArtifactStatus::Trashed
+        );
+        let page = get_body(&app, &cookie, &format!("/ui/artifacts/{id}")).await;
+        assert!(
+            page.contains("In Trash"),
+            "shown as if it were live: {page}"
+        );
+        assert!(
+            page.contains(&format!("hx-post=\"/ui/artifacts/{id}/restore\"")),
+            "{page}"
+        );
+        assert!(
+            !page.contains(&format!("/ui/artifacts/{id}/delete")),
+            "a deleted artifact still offers Delete: {page}"
         );
         let trash = get_body(&app, &cookie, "/ui/trash").await;
         assert!(

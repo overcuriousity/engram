@@ -267,6 +267,17 @@ async fn capture_submit(
 ) -> UiResult<Response> {
     // The account setting, or `Accept-Language` on automatic.
     let lang = crate::web::state::capture_lang(&tenant, &headers).await;
+    // A box holding one link is a link, as `POST /api/v1/capture` reads it: the page is fetched,
+    // not its address stored.
+    let from_ask = f.from_ask.as_deref().is_some_and(|s| !s.is_empty());
+    if !from_ask && let Some(url) = crate::core::fetch::only_a_url(&f.text) {
+        let tz = viewer_zone(f.tz.as_deref());
+        let out = tenant
+            .core
+            .ingest_link(&url, None, None, None, lang, tz)
+            .await?;
+        return Ok(captured(out));
+    }
     // A kept answer is an ordinary paste with an `ask` origin and metadata.
     // The two travel together: if the ask row is gone, it falls back to a plain paste.
     let capture = match f.from_ask.as_deref().filter(|s| !s.is_empty()) {
@@ -314,7 +325,11 @@ async fn capture_submit(
                 .with_tz(viewer_zone(f.tz.as_deref())),
         )
         .await?;
-    Ok(HtmlTemplate(CapturedTemplate {
+    Ok(captured(out))
+}
+
+fn captured(out: crate::core::ingest::IngestOutcome) -> Response {
+    HtmlTemplate(CapturedTemplate {
         id: out.id,
         duplicate: out.duplicate,
         near_dupe_percent: out
@@ -324,7 +339,7 @@ async fn capture_submit(
             .unwrap_or(0),
         near_dupe_of: out.near_duplicate.map(|n| n.corpus_id),
     })
-    .into_response())
+    .into_response()
 }
 
 /// An unknown name is dropped, not refused: nobody typed this field, and a 400 would lose the capture.
@@ -507,6 +522,17 @@ async fn ask_submit(
     Ok(axum::Json(serde_json::json!({ "id": handoff })).into_response())
 }
 
+/// What the error frame says: the page shows it as text, so a store or parse failure is
+/// withheld and written to the log instead.
+fn stream_error(e: &Error) -> String {
+    if e.status().is_server_error() {
+        tracing::error!(error = %e, stream = "ask", "stream failed");
+    } else {
+        tracing::debug!(error = %e, stream = "ask", "stream rejected");
+    }
+    e.client_message()
+}
+
 /// Takes an `Identity`: an unauthenticated inference endpoint would be a free-inference hole.
 /// Leaving before `Done` records nothing: the id reaches the page only there.
 async fn ask_stream(
@@ -533,14 +559,16 @@ async fn ask_stream(
             yield match ev {
                 Ok(e) => sse_event(e),
                 // Terminal: the `try_stream!` producer ends at its first error.
-                Err(e) => Ok(SseEvent::default().event("error").data(e.to_string())),
+                Err(e) => Ok(SseEvent::default().event("error").data(stream_error(&e))),
             };
         }
     };
     // Kept alive: a slow model outlasts a proxy's idle timeout.
-    Ok(Sse::new(events)
-        .keep_alive(KeepAlive::default())
-        .into_response())
+    Ok(crate::web::live::unbuffered(
+        Sse::new(events)
+            .keep_alive(KeepAlive::default())
+            .into_response(),
+    ))
 }
 
 /// JSON for every payload: SSE frames data by line, so newlines would not survive.
@@ -932,6 +960,20 @@ async fn ask_door(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ask_streams_error_frame_withholds_what_the_store_said() {
+        let e = crate::error::Error::Store("no such table: sources".into());
+        let said = stream_error(&e);
+        assert!(!said.contains("sources"), "{said}");
+        assert!(said.contains("internal error"), "{said}");
+        let asked = crate::error::Error::Validation("q is empty".into());
+        let said = stream_error(&asked);
+        assert!(
+            said.contains("q is empty"),
+            "a refusal is still explained: {said}"
+        );
+    }
     use crate::web::test_support::{app_with_cookie, body_of, get_body};
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
@@ -1767,6 +1809,7 @@ mod tests {
                 created_at: 1_767_139_200,
                 other_id: "b2".into(),
                 other_title: Some("Retention, revised".into()),
+                other_opening: String::new(),
                 other_created_at: 1_767_225_600,
                 detail: Some("30 days there, 14 here".into()),
             }],
@@ -1926,6 +1969,18 @@ mod tests {
             f.contains("textContent"),
             "an error string is the one payload here that went through no renderer"
         );
+        assert!(
+            !f.contains("!target.id"),
+            "a target without an id fails silently: {f}"
+        );
+        let wipe = f
+            .split_once("target.textContent = ''")
+            .expect("the rail is no longer emptied")
+            .0;
+        assert!(
+            wipe.trim_end().ends_with("if (target.id === 'results') {"),
+            "a failed save wipes the card it was typed into: {f}"
+        );
         let r = js
             .split_once("function reasonOf(")
             .expect("the driver has no reasonOf()")
@@ -1933,6 +1988,21 @@ mod tests {
         let r = &r[..r.find("\n  }\n").expect("reasonOf() ends")];
         assert!(r.contains("JSON.parse(xhr.responseText).error"), "{r}");
         assert!(r.contains("[data-error-detail]"), "{r}");
+    }
+
+    #[test]
+    fn the_rails_keys_stay_out_of_a_dropdown() {
+        let js = crate::web::assets::Assets::get("app.js").expect("app.js is embedded");
+        let js = String::from_utf8(js.data.into_owned()).unwrap();
+        let f = js
+            .split_once("function typing() {")
+            .expect("the driver has no typing()")
+            .1;
+        let f = &f[..f.find("\n  }\n").expect("typing() ends")];
+        assert!(
+            f.contains("'SELECT'") && f.contains(".oc-menu-wrap"),
+            "an arrow in a dropdown also moves the rail: {f}"
+        );
     }
 
     #[tokio::test]
@@ -2356,6 +2426,53 @@ mod tests {
             receipt < pane,
             "the receipt is above the pane, not inside it: {html}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_link_pasted_into_the_box_is_read_not_stored_as_its_address() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let page = format!(
+            "<html><head><title>Fair</title></head><body><article><h1>Fair</h1>{}</article></body></html>",
+            "<p>The book fair opens on the fourth of September at nine in the morning.</p>"
+                .repeat(6)
+        );
+        Mock::given(method("GET"))
+            .and(path("/fair"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(page, "text/html"))
+            .mount(&server)
+            .await;
+        let core = crate::core::test_support::test_core().await;
+        let (app, cookie) = app_with_cookie(core.clone()).await;
+        let link = format!("{}/fair", server.uri());
+        let body = format!(
+            "text={}&tz=Europe%2FBerlin",
+            link.replace(':', "%3A").replace('/', "%2F")
+        );
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/ui/capture")
+                    .header("cookie", &cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(res.status().is_success(), "{}", res.status());
+        let stored = core.store.list_corpora(10, 0).await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].origin, crate::core::ingest::ORIGIN_FETCH);
+        assert_eq!(stored[0].source_url.as_deref(), Some(link.as_str()));
+        assert!(
+            stored[0].raw_text.contains("book fair opens"),
+            "the address was kept as the text: {}",
+            stored[0].raw_text
+        );
+        assert_eq!(stored[0].metadata["tz"], "Europe/Berlin");
     }
 
     #[tokio::test]

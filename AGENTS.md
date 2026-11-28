@@ -25,11 +25,13 @@ https://github.com/overcuriousity/overcuriousity-dev-manifest/tree/v2026.11.1/ma
 
 - `cargo test` and `cargo test --features contained --lib`
 - `cargo clippy --all-targets -- -D warnings` and `cargo clippy --all-targets --features contained -- -D warnings`
-- `cargo deny check`
+- `cargo deny check -W unmaintained` (CI's gate; plain `cargo deny check` is red on the two chrono notices, which CI only reports)
 - after changing a query or a schema: `cargo run -- --dev-schema target/sqlx-prepare.db`, then `DATABASE_URL=sqlite://target/sqlx-prepare.db cargo sqlx prepare -- --all-targets --features contained`; commit `.sqlx/`
+- after the root `Cargo.lock` changes and before an Android build with the core: `sh scripts/sync-android-lock.sh`
 - `oc-check .` on a source checkout (a build writes `assets/app.css`, which holds the tokens; delete it first)
-- `node --test assets/js/*.test.mjs`
-- `cargo test --lib -- --ignored` and `cargo test --test browser_ask -- --ignored` with `ENGRAM_CHROME` set (layout at 390–2560 px)
+- `node --test assets/js/*.test.mjs extension/tests/*.test.mjs`
+- `cargo test --lib -- --ignored --skip vector::qdrant::tests::live` and `cargo test --test browser_ask -- --ignored` and `cargo test --test browser_decide -- --ignored` with `ENGRAM_CHROME` set (layout at 390–2560 px)
+- `cargo test --test integration_qdrant -- --ignored` and `cargo test --lib -- --ignored vector::qdrant::tests::live` with a Qdrant at `ENGRAM_TEST_QDRANT`
 - `sh scripts/test-install.sh` after `cargo build`; `shellcheck install.sh build-lowmem.sh extension/pack.sh scripts/*.sh`
 
 ## Deviations from the manifest
@@ -45,6 +47,7 @@ https://github.com/overcuriousity/overcuriousity-dev-manifest/tree/v2026.11.1/ma
 | `oc-kit` dependency | ported into engram's own modules | owner's decision; `oc-check` is a dev-dependency only |
 | musl for both targets | aarch64 is `aarch64-unknown-linux-gnu` | bundled SQLite and the C dependencies were not tried under cargo-zigbuild |
 | no decorative motion | the vector background (`[ui.background]`) stays | owner's decision; it passes the CSP and contrast rules and is static under `prefers-reduced-motion` |
+| destructive actions offer Undo or a typed-name confirmation | a source with no name is deleted from a plain dialog that shows its opening | owner's decision; its only label is the first words of its text, which is not a thing to type |
 | from 150rem a third region (22rem) | none in the workspace: what is due stays under the box at every width | owner's decision |
 | deployment keys top level, app settings under `[app]` | `public_url`, `trusted_proxies`, `allow_plain_http` under `[server]`; existing sections stay | restructuring breaks live configs; **to be streamlined later** (ROADMAP) |
 | origin check on every state-changing request | a bearer request without a cookie skips it | the extension posts from its own origin; not verified in a browser here |

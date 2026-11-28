@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO served (subject, turn)\n             VALUES (?, (SELECT COALESCE(MAX(turn), 0) + 1 FROM served))\n             ON CONFLICT(subject) DO UPDATE SET turn = excluded.turn",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "123240c7670a9318c7484307aa3cb3bf10a6a13046edfd7fc8abf7e795baadc3"
+}

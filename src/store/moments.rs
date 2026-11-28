@@ -87,6 +87,21 @@ pub struct Moment {
     pub created_at: i64,
 }
 
+impl Moment {
+    /// The later of the due time and a snooze: a snooze hides a row and never brings it forward.
+    pub fn effective(&self) -> Option<i64> {
+        match (self.snoozed_until, self.at) {
+            (Some(s), Some(at)) => Some(s.max(at)),
+            (s, at) => s.or(at),
+        }
+    }
+
+    /// Whether a snooze past the due time governs, which leaves one rung: the snooze's end.
+    pub fn postponed(&self) -> bool {
+        matches!((self.snoozed_until, self.at), (Some(s), Some(at)) if s > at)
+    }
+}
+
 pub struct NewMoment {
     pub artifact_id: String,
     pub kind: Kind,
@@ -216,9 +231,9 @@ fn row_of(r: DueSql) -> Result<DueRow> {
     })
 }
 
-/// An elapsed snooze is the row's time, which is why ladder reads coalesce it over `at`.
+/// A snooze past the due time is the row's time; one ending before it leaves the due time alone.
 fn eff_at(r: &DueRow) -> i64 {
-    r.moment.snoozed_until.or(r.moment.at).unwrap_or(0)
+    r.moment.effective().unwrap_or(0)
 }
 
 impl Store {
@@ -267,6 +282,14 @@ impl Store {
     /// Fills `series_id` (own id for a head with a rule) and `origin_corpus_id`, which
     /// `carry_moments` would make underivable. For a merge, the lineage's note if it names one.
     pub async fn insert_moment(&self, m: &NewMoment) -> Result<String> {
+        let mut conn = self.pool.acquire().await?;
+        insert_moment_on(&mut conn, m).await
+    }
+}
+
+/// On a connection, so `complete_and_arm` writes the successor inside its own transaction.
+async fn insert_moment_on(conn: &mut sqlx::SqliteConnection, m: &NewMoment) -> Result<String> {
+    {
         let id = new_id();
         let series: Option<String> = match (&m.series_id, &m.rule) {
             (Some(s), _) => Some(s.clone()),
@@ -277,7 +300,7 @@ impl Store {
             "SELECT corpus_id FROM artifacts WHERE id = ?",
             &m.artifact_id
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *conn)
         .await?
         .flatten()
         {
@@ -291,7 +314,7 @@ impl Store {
                       LIMIT 2"#,
                     &m.artifact_id
                 )
-                .fetch_all(&self.pool)
+                .fetch_all(&mut *conn)
                 .await?;
                 match roots.len() {
                     1 => roots.into_iter().next(),
@@ -315,11 +338,13 @@ impl Store {
             &corpus,
             crate::store::now()
         )
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         Ok(id)
     }
+}
 
+impl Store {
     /// `IS`, not `=`, so an undated reminder matches. `moved_from` stops a re-read restoring a
     /// corrected date; `moved_at` covers the undated probe of a row moved off no instant.
     pub async fn has_moment_at(
@@ -351,6 +376,27 @@ impl Store {
         if loser == winner {
             return Ok(0);
         }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // The step is written down first, by the same test the move uses: `return_moments`
+        // reads it to undo exactly this.
+        sqlx::query!(
+            "INSERT INTO moment_carries (moment_id, from_id, to_id, at)
+             SELECT m.id, ?, ?, ? FROM moments m
+              WHERE m.artifact_id = ? AND m.done_at IS NULL
+                AND NOT EXISTS (SELECT 1 FROM moments w
+                                 WHERE w.artifact_id = ?
+                                   AND w.kind = m.kind
+                                   AND w.at IS m.at
+                                   AND w.rule IS m.rule
+                                   AND w.done_at IS NULL)",
+            loser,
+            winner,
+            super::now(),
+            loser,
+            winner
+        )
+        .execute(&mut *tx)
+        .await?;
         let res = sqlx::query!(
             "UPDATE moments SET artifact_id = ?
               WHERE artifact_id = ? AND done_at IS NULL
@@ -364,8 +410,126 @@ impl Store {
             loser,
             winner
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
+        Ok(res.rows_affected())
+    }
+
+    /// One transaction, so a reprocess that fails half way has deleted nothing. Rows with a
+    /// history, or that no reading makes again, go to `held_moments`; the cascade takes the rest.
+    pub async fn forget_derived_rows(&self, corpus_id: &str) -> Result<u64> {
+        let now = super::now();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let held = sqlx::query!(
+            "INSERT INTO held_moments (id, corpus_id, kind, at, until, tz, rule, source, span,
+                                       done_at, snoozed_until, notified_at, moved_from, moved_at,
+                                       series_id, origin_corpus_id, created_at)
+             SELECT m.id, a.corpus_id, m.kind, m.at, m.until, m.tz, m.rule, m.source, m.span,
+                    m.done_at, m.snoozed_until, m.notified_at, m.moved_from, m.moved_at,
+                    m.series_id, m.origin_corpus_id, m.created_at
+               FROM moments m JOIN artifacts a ON a.id = m.artifact_id
+              WHERE a.corpus_id = ? AND a.provenance != 'note'
+                AND (m.source IN ('set', 'armed') OR m.done_at IS NOT NULL
+                     OR m.notified_at IS NOT NULL OR m.snoozed_until IS NOT NULL
+                     OR m.moved_at IS NOT NULL)",
+            corpus_id
+        )
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        sqlx::query!(
+            "DELETE FROM artifacts WHERE corpus_id = ? AND provenance != 'note'",
+            corpus_id
+        )
+        .execute(&mut *tx)
+        .await?;
+        // What is left is the note, which a rerun cannot reproduce and which needs a new vector.
+        sqlx::query!(
+            "UPDATE artifacts
+                SET embed_state = 'pending', embed_model = NULL, embed_rev = embed_rev + 1
+              WHERE corpus_id = ?",
+            corpus_id
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query!("DELETE FROM segments WHERE corpus_id = ?", corpus_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query!(
+            "UPDATE corpora
+                SET coverage = NULL, near_dupe_of = NULL, near_dupe_score = NULL, updated_at = ?
+              WHERE id = ?",
+            now,
+            corpus_id
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(held)
+    }
+
+    /// Hands back what `forget_derived_rows` put aside, onto the corpus's first live artifact.
+    /// With none to hang them on they stay held, for the next rerun.
+    pub async fn return_held_moments(&self, corpus_id: &str) -> Result<u64> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let anchor: Option<String> = sqlx::query_scalar!(
+            r#"SELECT id AS "id!" FROM artifacts
+                WHERE corpus_id = ? AND provenance != 'note'
+                  AND status = 'active' AND superseded_by IS NULL
+                ORDER BY segment_idx, ordinal LIMIT 1"#,
+            corpus_id
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(anchor) = anchor else {
+            return Ok(0);
+        };
+        let n = sqlx::query!(
+            "INSERT INTO moments (id, artifact_id, kind, at, until, tz, rule, source, span,
+                                  done_at, snoozed_until, notified_at, moved_from, moved_at,
+                                  series_id, origin_corpus_id, created_at)
+             SELECT id, ?, kind, at, until, tz, rule, source, span,
+                    done_at, snoozed_until, notified_at, moved_from, moved_at,
+                    series_id, origin_corpus_id, created_at
+               FROM held_moments WHERE corpus_id = ?",
+            anchor,
+            corpus_id
+        )
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        sqlx::query!("DELETE FROM held_moments WHERE corpus_id = ?", corpus_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(n)
+    }
+
+    /// Undoes one `carry_moments(loser, winner)`: what it moved goes back, done or not, and
+    /// the winner's own rows stay. A row that has since moved on is left where it is.
+    pub async fn return_moments(&self, winner: &str, loser: &str) -> Result<u64> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let res = sqlx::query!(
+            "UPDATE moments SET artifact_id = ?
+              WHERE artifact_id = ?
+                AND id IN (SELECT moment_id FROM moment_carries
+                            WHERE to_id = ? AND from_id = ?)",
+            loser,
+            winner,
+            winner,
+            loser
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query!(
+            "DELETE FROM moment_carries WHERE to_id = ? AND from_id = ?",
+            winner,
+            loser
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         Ok(res.rows_affected())
     }
 
@@ -480,6 +644,13 @@ impl Store {
     /// Also adopts the earlier rows of the same rule, so a `COUNT` spanning pre-column rows
     /// counts them. Safe to call on a row that already has a series.
     pub async fn adopt_into_own_series(&self, id: &str) -> Result<()> {
+        let mut conn = self.pool.acquire().await?;
+        adopt_into_own_series_on(&mut conn, id).await
+    }
+}
+
+async fn adopt_into_own_series_on(conn: &mut sqlx::SqliteConnection, id: &str) -> Result<()> {
+    {
         sqlx::query!(
             "UPDATE moments SET series_id = ?
               WHERE series_id IS NULL
@@ -494,11 +665,13 @@ impl Store {
             id,
             id
         )
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         Ok(())
     }
+}
 
+impl Store {
     /// Immune to supersession: `carry_moments` moves only the open row, so per-artifact counts
     /// would re-arm past `COUNT`.
     pub async fn occurrences_in_series(&self, series_id: &str) -> Result<i64> {
@@ -545,7 +718,7 @@ impl Store {
         Ok(sqlx::query_as!(
             MomentRow,
             "SELECT * FROM moments WHERE artifact_id = ? AND kind = 'due' AND done_at IS NULL
-             ORDER BY COALESCE(snoozed_until, at) IS NULL, COALESCE(snoozed_until, at) LIMIT 1",
+             ORDER BY MAX(at, COALESCE(snoozed_until, at)) IS NULL, MAX(at, COALESCE(snoozed_until, at)) LIMIT 1",
             artifact_id
         )
         .fetch_optional(&self.pool)
@@ -604,9 +777,9 @@ impl Store {
     DueSql,
     r#"SELECT m.id AS "id?", m.artifact_id AS "artifact_id!", m.kind AS "kind!", m.at AS "at?", m.until AS "until?", m.tz AS "tz!", m.rule AS "rule?", m.source AS "source!", m.span AS "span?", m.done_at AS "done_at?", m.snoozed_until AS "snoozed_until?", m.notified_at AS "notified_at?", m.moved_from AS "moved_from?", m.moved_at AS "moved_at?", m.series_id AS "series_id?", m.origin_corpus_id AS "origin_corpus_id?", m.created_at AS "created_at!", a.title AS "title?", a.text AS "text!", a.provenance AS "provenance!" FROM moments m JOIN artifacts a ON a.id = m.artifact_id WHERE m.kind = 'due' AND m.done_at IS NULL AND a.status = 'active'
                AND (m.at IS NULL
-                    OR (COALESCE(m.snoozed_until, m.at) < ?
+                    OR (MAX(m.at, COALESCE(m.snoozed_until, m.at)) < ?
                         AND (m.snoozed_until IS NULL OR m.snoozed_until <= ?)))
-             ORDER BY m.at IS NULL, COALESCE(m.snoozed_until, m.at), m.created_at"#,
+             ORDER BY m.at IS NULL, MAX(m.at, COALESCE(m.snoozed_until, m.at)), m.created_at"#,
             to,
             now
         ).fetch_all(&self.pool)
@@ -629,9 +802,9 @@ impl Store {
         // runtime: one placeholder per item in the IN list.
         let mut q = sqlx::query(sqlx::AssertSqlSafe(format!(
             // The effective instant, for the horizon too; see `eff_at`.
-            "SELECT artifact_id, MIN(COALESCE(snoozed_until, at)) AS at FROM moments
+            "SELECT artifact_id, MIN(MAX(at, COALESCE(snoozed_until, at))) AS at FROM moments
              WHERE kind = 'due' AND done_at IS NULL AND at IS NOT NULL
-               AND COALESCE(snoozed_until, at) < ?
+               AND MAX(at, COALESCE(snoozed_until, at)) < ?
                AND (snoozed_until IS NULL OR snoozed_until <= ?) AND artifact_id IN ({marks})
              GROUP BY artifact_id"
         )))
@@ -683,6 +856,44 @@ impl Store {
         .await?
         .rows_affected()
             > 0)
+    }
+
+    /// One transaction: the claim, the series adoption and the successor stand or fall
+    /// together. `next` is not written where a row already sits on its instant.
+    pub async fn complete_and_arm(
+        &self,
+        id: &str,
+        at: i64,
+        next: Option<&NewMoment>,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let claimed = sqlx::query!(
+            "UPDATE moments SET done_at = ? WHERE id = ? AND done_at IS NULL",
+            at,
+            id
+        )
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if claimed == 0 {
+            return Ok(false);
+        }
+        if let Some(n) = next {
+            let parked: i64 = sqlx::query_scalar!(
+                "SELECT COUNT(*) FROM moments WHERE artifact_id = ? AND kind = ? AND at IS ?",
+                &n.artifact_id,
+                n.kind.as_str(),
+                n.at
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            if parked == 0 {
+                adopt_into_own_series_on(&mut tx, id).await?;
+                insert_moment_on(&mut tx, n).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     pub async fn undo_done(&self, id: &str) -> Result<()> {
@@ -810,7 +1021,7 @@ impl Store {
             .filter(|r| {
                 crate::jobs::remind::owed_lead(
                     eff_at(r),
-                    r.moment.snoozed_until.is_some(),
+                    r.moment.postponed(),
                     r.moment.notified_at,
                     r.moment.created_at,
                     now,
@@ -826,8 +1037,8 @@ impl Store {
     DueSql,
     r#"SELECT m.id AS "id?", m.artifact_id AS "artifact_id!", m.kind AS "kind!", m.at AS "at?", m.until AS "until?", m.tz AS "tz!", m.rule AS "rule?", m.source AS "source!", m.span AS "span?", m.done_at AS "done_at?", m.snoozed_until AS "snoozed_until?", m.notified_at AS "notified_at?", m.moved_from AS "moved_from?", m.moved_at AS "moved_at?", m.series_id AS "series_id?", m.origin_corpus_id AS "origin_corpus_id?", m.created_at AS "created_at!", a.title AS "title?", a.text AS "text!", a.provenance AS "provenance!" FROM moments m JOIN artifacts a ON a.id = m.artifact_id WHERE m.kind = 'due' AND m.done_at IS NULL AND m.at IS NOT NULL
                AND a.status = 'active'
-               AND (m.notified_at IS NULL OR m.notified_at < COALESCE(m.snoozed_until, m.at))
-             ORDER BY COALESCE(m.snoozed_until, m.at)"#
+               AND (m.notified_at IS NULL OR m.notified_at < MAX(m.at, COALESCE(m.snoozed_until, m.at)))
+             ORDER BY MAX(m.at, COALESCE(m.snoozed_until, m.at))"#
         ).fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(row_of).collect()
@@ -882,7 +1093,7 @@ impl Store {
             .filter_map(|r| {
                 crate::jobs::remind::next_lead_at(
                     eff_at(r),
-                    r.moment.snoozed_until.is_some(),
+                    r.moment.postponed(),
                     r.moment.notified_at,
                     r.moment.created_at,
                 )
@@ -1186,6 +1397,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_carried_reminder_goes_back_when_what_carried_it_is_undone() {
+        let (s, aid) = store_with_artifact().await;
+        let first = other_artifact(&s, "the first merge").await;
+        let second = other_artifact(&s, "the merge of the merge").await;
+        let own = s
+            .insert_moment(&NewMoment {
+                artifact_id: aid.clone(),
+                kind: Kind::Due,
+                at: Some(1_000),
+                tz: "Europe/Berlin".into(),
+                rule: None,
+                source: Source::Set,
+                span: None,
+                series_id: None,
+            })
+            .await
+            .unwrap();
+        // The winner's own reminder must stay where it is, whatever is undone.
+        let theirs = s
+            .insert_moment(&NewMoment {
+                artifact_id: second.clone(),
+                kind: Kind::Due,
+                at: Some(9_000),
+                tz: "Europe/Berlin".into(),
+                rule: None,
+                source: Source::Set,
+                span: None,
+                series_id: None,
+            })
+            .await
+            .unwrap();
+        s.carry_moments(&aid, &first).await.unwrap();
+        s.carry_moments(&first, &second).await.unwrap();
+        let on = |id: String| {
+            let s = s.clone();
+            async move {
+                sqlx::query_scalar!("SELECT artifact_id FROM moments WHERE id = ?", id)
+                    .fetch_one(&s.pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(on(own.clone()).await, second);
+
+        // Undone in the order it was done: one step back each time.
+        assert_eq!(s.return_moments(&second, &first).await.unwrap(), 1);
+        assert_eq!(on(own.clone()).await, first);
+        assert_eq!(on(theirs.clone()).await, second);
+        assert_eq!(s.return_moments(&first, &aid).await.unwrap(), 1);
+        assert_eq!(
+            on(own).await,
+            aid,
+            "the reminder stays on a note nobody sees"
+        );
+        assert_eq!(
+            s.return_moments(&first, &aid).await.unwrap(),
+            0,
+            "nothing left to return"
+        );
+    }
+
+    #[tokio::test]
     async fn a_done_row_on_the_winner_at_the_same_instant_does_not_block_the_carry() {
         let (s, aid) = store_with_artifact().await;
         let winner = other_artifact(&s, "the promoted rewrite").await;
@@ -1272,46 +1545,72 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_reminder_snoozed_into_the_horizon_from_beyond_it_is_on_the_band() {
+    async fn a_snooze_ending_before_the_due_time_only_hides_the_row() {
         let (s, aid) = store_with_artifact().await;
         let now = 1_000_000;
-        let horizon = now + 48 * 3_600;
-        let id = s
-            .insert_moment(&NewMoment {
-                artifact_id: aid.clone(),
-                kind: Kind::Due,
-                at: Some(now + 3 * 86_400),
-                tz: "Europe/Berlin".into(),
-                rule: None,
-                source: Source::Classified,
-                span: None,
-                series_id: None,
-            })
-            .await
-            .unwrap();
-        assert!(
-            s.open_due(now, horizon).await.unwrap().is_empty(),
-            "three days out is past the horizon, as it should be"
-        );
-
+        let at = now + 3 * 86_400;
+        let id = s.insert_moment(&due(&aid, Some(at))).await.unwrap();
         s.snooze(&id, now + 3_600).await.unwrap();
-        assert!(
-            s.open_due(now, horizon).await.unwrap().is_empty(),
-            "and a snooze that has not elapsed is still put aside"
-        );
 
         let after = now + 2 * 3_600;
-        let rows = s.open_due(after, after + 48 * 3_600).await.unwrap();
-        assert_eq!(rows.len(), 1, "the hour passed; it is due now");
-        assert_eq!(rows[0].moment.id, id);
+        assert!(
+            s.open_due(after, after + 48 * 3_600)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the snooze ended, and the due time is still past the horizon"
+        );
         let lift = s
             .due_for(std::slice::from_ref(&aid), after, after + 48 * 3_600)
             .await
             .unwrap();
+        assert!(lift.is_empty(), "no badge either: {lift:?}");
+
+        let near = at - 47 * 3_600;
+        let rows = s.open_due(near, near + 48 * 3_600).await.unwrap();
+        assert_eq!(rows.len(), 1, "inside the horizon of its own due time");
+        assert_eq!(rows[0].moment.id, id);
+        let lift = s
+            .due_for(std::slice::from_ref(&aid), near, near + 48 * 3_600)
+            .await
+            .unwrap();
         assert_eq!(
             lift.get(&aid).copied(),
-            Some(now + 3_600),
-            "and the badge reads the instant it was snoozed to"
+            Some(at),
+            "and the badge counts to the due time, not to the snooze"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_snooze_ending_before_the_due_time_keeps_every_push() {
+        use crate::jobs::remind::LEADS;
+        let (s, aid) = store_with_artifact().await;
+        let at = 10_000_000;
+        let id = s.insert_moment(&due(&aid, Some(at))).await.unwrap();
+        existed_since(&s, &id, 0).await;
+        s.mark_notified(std::slice::from_ref(&id), at - LEADS[0])
+            .await
+            .unwrap();
+
+        let until = at - LEADS[0] + 3_600;
+        s.snooze(&id, until).await.unwrap();
+        assert_eq!(
+            s.next_notify_at().await.unwrap(),
+            Some(at - LEADS[1]),
+            "the next rung stands where it stood"
+        );
+        assert!(
+            s.due_owed(until).await.unwrap().is_empty(),
+            "the end of the snooze is not a push"
+        );
+        assert_eq!(s.due_owed(at - LEADS[1]).await.unwrap().len(), 1);
+        s.mark_notified(std::slice::from_ref(&id), at - LEADS[1])
+            .await
+            .unwrap();
+        assert_eq!(
+            s.due_owed(at).await.unwrap().len(),
+            1,
+            "and the moment itself is still said"
         );
     }
 
@@ -1625,7 +1924,7 @@ mod tests {
 
     #[tokio::test]
     async fn open_due_for_artifact_reads_a_snooze_as_the_rows_own_instant() {
-        // The pane renders `snoozed_until.or(at)`, so ordering must use the same instant.
+        // The pane renders `effective()`, so ordering must use the same instant.
         let (s, aid) = store_with_artifact().await;
         let monday = s.insert_moment(&due(&aid, Some(1_000))).await.unwrap();
         let wednesday = s.insert_moment(&due(&aid, Some(3_000))).await.unwrap();

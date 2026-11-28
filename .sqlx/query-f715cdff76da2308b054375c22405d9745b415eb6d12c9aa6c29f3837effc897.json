@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE corpora\n                SET coverage = NULL, near_dupe_of = NULL, near_dupe_score = NULL, updated_at = ?\n              WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "f715cdff76da2308b054375c22405d9745b415eb6d12c9aa6c29f3837effc897"
+}

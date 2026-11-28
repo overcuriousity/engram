@@ -12,7 +12,7 @@ dependencyResolutionManagement {
         if (providers.gradleProperty("engram.native").isPresent) {
             val metadata = providers.exec {
                 workingDir = file("native")
-                commandLine("cargo", "+stable", "metadata", "--format-version", "1", "--filter-platform", "aarch64-linux-android")
+                commandLine("cargo", "+stable", "metadata", "--locked", "--format-version", "1", "--filter-platform", "aarch64-linux-android")
             }.standardOutput.asText.get()
             @Suppress("UNCHECKED_CAST")
             val packages = (groovy.json.JsonSlurper().parseText(metadata) as Map<String, Any>)["packages"] as List<Map<String, Any>>

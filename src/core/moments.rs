@@ -479,7 +479,21 @@ pub fn next_after(rule: &str, at: i64, tz: Tz) -> Option<i64> {
 /// Takes the wall-clock from `anchor`, so a time rolled out of a DST gap does not become the new
 /// time. See `Store::series_anchor`; `None` reads it off `at`.
 pub fn next_after_anchored(rule: &str, at: i64, tz: Tz, anchor: Option<i64>) -> Option<i64> {
-    let r = parse_rule(rule).ok()?;
+    occurrence_after(&parse_rule(rule).ok()?, at, tz, anchor)
+}
+
+/// A rule in the subset can still have no occurrence after `at`: every seventh day from a
+/// Wednesday, narrowed to Tuesdays. `UNTIL` is set aside, as a rule that has run out is sound.
+pub fn validate_rule_from(rule: &str, at: i64, tz: Tz) -> Result<(), String> {
+    let mut r = parse_rule(rule)?;
+    r.until = None;
+    match occurrence_after(&r, at, tz, None) {
+        Some(_) => Ok(()),
+        None => Err(format!("{rule} has no occurrence after its first date")),
+    }
+}
+
+fn occurrence_after(r: &Rule, at: i64, tz: Tz, anchor: Option<i64>) -> Option<i64> {
     let start = tz.timestamp_opt(at, 0).single()?;
     let time = anchor
         .and_then(|a| tz.timestamp_opt(a, 0).single())
@@ -550,6 +564,22 @@ pub fn next_after_anchored(rule: &str, at: i64, tz: Tz, anchor: Option<i64>) -> 
     None
 }
 
+/// The first occurrence after both `at` and `after`: a reminder ticked late is next due ahead of
+/// the tick, with the rule's phase kept. Occurrences passed over are not rows, so not `COUNT`ed.
+pub fn next_after_both(
+    rule: &str,
+    at: i64,
+    tz: Tz,
+    anchor: Option<i64>,
+    after: i64,
+) -> Option<i64> {
+    let mut next = next_after_anchored(rule, at, tz, anchor)?;
+    while next <= after {
+        next = next_after_anchored(rule, next, tz, anchor)?;
+    }
+    Some(next)
+}
+
 impl crate::core::Core {
     /// `None` for a row from before `series_id`; a store error only costs the unanchored reading.
     async fn series_anchor_of(&self, m: &crate::store::moments::Moment) -> Option<i64> {
@@ -562,65 +592,54 @@ impl crate::core::Core {
 
     pub async fn complete_moment(&self, id: &str) -> crate::error::Result<bool> {
         let now = self.clock.now();
-        if let Some(m) = self.store.moment(id).await?
-            // The claim and the gate: everything below must run once per completion.
-            && self.store.mark_done(id, now).await?
+        let Some(m) = self.store.moment(id).await? else {
+            return Ok(false);
+        };
+        // Read before the claim and written with it: `complete_and_arm` is the gate, so a second
+        // press arms nothing. A bounded recurrence is bounded by its rows, this one included.
+        let mut next = None;
+        if let (Some(rule), Some(at)) = (m.rule.as_deref(), m.at)
+            && !self
+                .store
+                .rule_is_exhausted(&m.artifact_id, rule, m.series_id.as_deref())
+                .await?
+            && let Some(at) = next_after_both(
+                rule,
+                at,
+                zone(Some(&m.tz)),
+                self.series_anchor_of(&m).await,
+                now,
+            )
         {
-            // A bounded recurrence is bounded by its rows, the just-completed one included.
-            if let (Some(rule), Some(at)) = (m.rule.as_deref(), m.at)
-                && !self
-                    .store
-                    .rule_is_exhausted(&m.artifact_id, rule, m.series_id.as_deref())
-                    .await?
-                // Anchored, as `uncomplete_moment` is, so both look for the same successor instant.
-                && let Some(next) = next_after_anchored(
-                    rule,
-                    at,
-                    zone(Some(&m.tz)),
-                    self.series_anchor_of(&m).await,
-                )
-                // Not `has_moment_at`, which also answers yes for a row's `moved_from`; arming
-                // needs a parked row.
-                && !self
-                    .store
-                    .moment_parked_at(&m.artifact_id, crate::store::moments::Kind::Due, Some(next))
-                    .await?
-            {
-                // Adopt its own id as series head, or `rule_is_exhausted` would count the successor
-                // alone.
-                if m.series_id.is_none() {
-                    self.store.adopt_into_own_series(&m.id).await?;
-                }
-                self.store
-                    .insert_moment(&crate::store::moments::NewMoment {
-                        artifact_id: m.artifact_id,
-                        kind: crate::store::moments::Kind::Due,
-                        at: Some(next),
-                        tz: m.tz,
-                        rule: m.rule.clone(),
-                        // Not the parent's `cue`: a re-read would take a `cue` row for its own and
-                        // delete it. See `Source::Armed`.
-                        source: crate::store::moments::Source::Armed,
-                        span: m.span,
-                        // A NULL series is a pre-migration row, which is the head; `None` would
-                        // restart the `COUNT`.
-                        series_id: m.series_id.clone().or_else(|| Some(m.id.clone())),
-                    })
-                    .await?;
-            }
-            // Warn and carry on: `mark_done` has committed, and failing here would block the
-            // retirement for good.
-            if let Err(e) = self.store.rearm_remind().await {
-                tracing::warn!(error = %e, moment_id = id, "could not re-arm Remind after a completion");
-            }
-            // Last, after the successor is armed: "no open reminder remains" is about the state
-            // this leaves.
-            if let Err(e) = self.retire_the_note_if_nothing_is_owed_on_it(id, now).await {
-                tracing::warn!(error = %e, moment_id = id, "could not retire the note behind a completed reminder");
-            }
-            return Ok(true);
+            next = Some(crate::store::moments::NewMoment {
+                artifact_id: m.artifact_id.clone(),
+                kind: crate::store::moments::Kind::Due,
+                at: Some(at),
+                tz: m.tz.clone(),
+                rule: m.rule.clone(),
+                // Not the parent's `cue`: a re-read would take a `cue` row for its own and delete
+                // it. See `Source::Armed`.
+                source: crate::store::moments::Source::Armed,
+                span: m.span.clone(),
+                // A NULL series is a pre-migration row, which is the head; `None` would restart
+                // the `COUNT`.
+                series_id: m.series_id.clone().or_else(|| Some(m.id.clone())),
+            });
         }
-        Ok(false)
+        if !self.store.complete_and_arm(id, now, next.as_ref()).await? {
+            return Ok(false);
+        }
+        // Warn and carry on: the completion has committed, and failing here would block the
+        // retirement for good.
+        if let Err(e) = self.store.rearm_remind().await {
+            tracing::warn!(error = %e, moment_id = id, "could not re-arm Remind after a completion");
+        }
+        // Last, after the successor is armed: "no open reminder remains" is about the state this
+        // leaves.
+        if let Err(e) = self.retire_the_note_if_nothing_is_owed_on_it(id, now).await {
+            tracing::warn!(error = %e, moment_id = id, "could not retire the note behind a completed reminder");
+        }
+        Ok(true)
     }
 
     /// Lifted out so `complete_moment` can run it best-effort.
@@ -644,11 +663,15 @@ impl crate::core::Core {
         let Some(m) = self.store.moment(id).await? else {
             return Ok(());
         };
-        // While the row is still done, `next_after` from its `at` is the instant the successor was
-        // given.
+        // While the row is still done, its `done_at` is the instant the successor was placed after.
         if let (Some(rule), Some(at)) = (m.rule.as_deref(), m.at)
-            && let Some(next) =
-                next_after_anchored(rule, at, zone(Some(&m.tz)), self.series_anchor_of(&m).await)
+            && let Some(next) = next_after_both(
+                rule,
+                at,
+                zone(Some(&m.tz)),
+                self.series_anchor_of(&m).await,
+                m.done_at.unwrap_or(at),
+            )
         {
             self.store
                 .delete_armed_occurrence(&m.artifact_id, rule, next)
@@ -673,7 +696,7 @@ impl crate::core::Core {
         rule: Option<&str>,
     ) -> crate::error::Result<String> {
         if let Some(r) = rule {
-            validate_rule(r).map_err(crate::error::Error::Validation)?;
+            validate_rule_from(r, at, zone(Some(tz))).map_err(crate::error::Error::Validation)?;
         }
         let art = self.store.get_artifact(artifact_id).await?;
         let id = match self.store.open_due_for_artifact(artifact_id).await? {
@@ -1058,7 +1081,7 @@ mod tests {
     #[tokio::test]
     async fn a_recurrence_moved_off_its_next_occurrence_still_arms_one() {
         use crate::store::moments::{Kind, NewMoment, Source};
-        let core = crate::core::test_support::test_core().await;
+        let mut core = crate::core::test_support::test_core().await;
         let out = core
             .ingest_capture(crate::core::ingest::Capture::new("Take the tablets", "ui"))
             .await
@@ -1098,6 +1121,7 @@ mod tests {
             .await
             .unwrap();
 
+        core.clock = crate::core::context::Clock::Fixed(tue + 60);
         assert!(core.complete_moment(&id).await.unwrap());
         let open = core.store.open_due(0, i64::MAX).await.unwrap();
         assert_eq!(open.len(), 1, "the next occurrence is armed: {open:?}");
@@ -1108,7 +1132,7 @@ mod tests {
     #[tokio::test]
     async fn a_recurrence_does_not_arm_an_occurrence_that_is_already_there() {
         use crate::store::moments::{Kind, NewMoment, Source};
-        let core = crate::core::test_support::test_core().await;
+        let mut core = crate::core::test_support::test_core().await;
         let out = core
             .ingest_capture(crate::core::ingest::Capture::new("Water the plants", "ui"))
             .await
@@ -1142,10 +1166,148 @@ mod tests {
         };
         let first = core.store.insert_moment(&row(day(2))).await.unwrap();
         core.store.insert_moment(&row(day(3))).await.unwrap();
+        core.clock = crate::core::context::Clock::Fixed(day(2) + 60);
         assert!(core.complete_moment(&first).await.unwrap());
         let open = core.store.open_due(0, i64::MAX).await.unwrap();
         assert_eq!(open.len(), 1, "no second row on the same instant: {open:?}");
         assert_eq!(open[0].moment.at, Some(day(3)));
+    }
+
+    async fn daily_from(core: &crate::core::Core, text: &str, at: i64) -> String {
+        use crate::store::moments::{Kind, NewMoment, Source};
+        let out = core
+            .ingest_capture(crate::core::ingest::Capture::new(text, "ui"))
+            .await
+            .unwrap();
+        crate::jobs::test_support::drain(core).await;
+        let aid = core
+            .store
+            .artifacts_for_corpus(&out.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|c| c.in_results())
+            .expect("a live artifact")
+            .id;
+        core.store
+            .insert_moment(&NewMoment {
+                artifact_id: aid,
+                kind: Kind::Due,
+                at: Some(at),
+                tz: "Europe/Berlin".into(),
+                rule: Some("FREQ=DAILY".into()),
+                source: Source::Cue,
+                span: None,
+                series_id: None,
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_recurrence_ticked_late_is_next_due_after_now() {
+        let mut core = crate::core::test_support::test_core().await;
+        let day = |d, h| {
+            berlin()
+                .with_ymd_and_hms(2026, 9, d, h, 0, 0)
+                .unwrap()
+                .timestamp()
+        };
+        let id = daily_from(&core, "Take the tablets", day(2, 9)).await;
+        core.clock = crate::core::context::Clock::Fixed(day(5, 12));
+
+        assert!(core.complete_moment(&id).await.unwrap());
+        let open = core.store.open_due(0, i64::MAX).await.unwrap();
+        assert_eq!(open.len(), 1, "one successor: {open:?}");
+        assert_eq!(
+            open[0].moment.at,
+            Some(day(6, 9)),
+            "the next nine o'clock after the tick, not three overdue days"
+        );
+
+        core.uncomplete_moment(&id).await.unwrap();
+        let open = core.store.open_due(0, i64::MAX).await.unwrap();
+        assert_eq!(
+            open.len(),
+            1,
+            "the undo takes that successor back: {open:?}"
+        );
+        assert_eq!(open[0].moment.id, id);
+    }
+
+    #[tokio::test]
+    async fn a_completion_that_cannot_arm_its_successor_is_not_a_completion() {
+        let mut core = crate::core::test_support::test_core().await;
+        let at = berlin()
+            .with_ymd_and_hms(2026, 9, 2, 9, 0, 0)
+            .unwrap()
+            .timestamp();
+        let id = daily_from(&core, "Water the plants", at).await;
+        core.clock = crate::core::context::Clock::Fixed(at + 60);
+        // runtime: a trigger that exists only in this test.
+        sqlx::query(
+            "CREATE TRIGGER no_successor BEFORE INSERT ON moments WHEN NEW.source = 'armed'
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .execute(&core.store.pool)
+        .await
+        .unwrap();
+
+        assert!(core.complete_moment(&id).await.is_err());
+        let m = core.store.moment(&id).await.unwrap().unwrap();
+        assert_eq!(
+            m.done_at, None,
+            "ticked off without a successor, the series would end silently"
+        );
+    }
+
+    #[test]
+    fn a_rule_with_no_occurrence_after_its_date_is_refused() {
+        let wed = berlin()
+            .with_ymd_and_hms(2026, 9, 2, 9, 0, 0)
+            .unwrap()
+            .timestamp();
+        let z = berlin();
+        assert!(
+            validate_rule_from("FREQ=DAILY;INTERVAL=7;BYDAY=TU", wed, z).is_err(),
+            "every seventh day from a Wednesday is never a Tuesday"
+        );
+        assert!(validate_rule_from("FREQ=DAILY;INTERVAL=7;BYDAY=WE", wed, z).is_ok());
+        assert!(validate_rule_from("FREQ=YEARLY;BYMONTHDAY=31", wed, z).is_err());
+        assert!(
+            validate_rule_from("FREQ=DAILY;UNTIL=20200101", wed, z).is_ok(),
+            "a rule that has run out is not malformed"
+        );
+        assert!(validate_rule_from("FREQ=HOURLY", wed, z).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_hand_set_rule_that_never_recurs_from_its_date_is_refused() {
+        let core = crate::core::test_support::test_core().await;
+        let wed = berlin()
+            .with_ymd_and_hms(2027, 9, 1, 9, 0, 0)
+            .unwrap()
+            .timestamp();
+        let id = daily_from(&core, "Put the bins out", wed).await;
+        let aid = core.store.moment(&id).await.unwrap().unwrap().artifact_id;
+        let refused = core
+            .edit_reminder(
+                &aid,
+                wed,
+                "Europe/Berlin",
+                Some("FREQ=DAILY;INTERVAL=7;BYDAY=TU"),
+            )
+            .await;
+        assert!(
+            refused.is_err(),
+            "stored, it would fire once and never again"
+        );
+        let m = core.store.moment(&id).await.unwrap().unwrap();
+        assert_eq!(
+            m.rule.as_deref(),
+            Some("FREQ=DAILY"),
+            "the row is untouched"
+        );
     }
 
     #[test]

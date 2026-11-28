@@ -1,4 +1,4 @@
-//! Backup, check and restore of control, tenant databases and vectors (docs/superpowers/specs/2026-10-17-backup-restore-design.md).
+//! Backup, check and restore of control, tenant databases and vectors.
 //! `control.db` holds sessions and the VAPID key, so every directory is `0700` and every file `0600` before its first byte.
 
 pub mod generations;

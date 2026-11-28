@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO held_moments (id, corpus_id, kind, at, until, tz, rule, source, span,\n                                       done_at, snoozed_until, notified_at, moved_from, moved_at,\n                                       series_id, origin_corpus_id, created_at)\n             SELECT m.id, a.corpus_id, m.kind, m.at, m.until, m.tz, m.rule, m.source, m.span,\n                    m.done_at, m.snoozed_until, m.notified_at, m.moved_from, m.moved_at,\n                    m.series_id, m.origin_corpus_id, m.created_at\n               FROM moments m JOIN artifacts a ON a.id = m.artifact_id\n              WHERE a.corpus_id = ? AND a.provenance != 'note'\n                AND (m.source IN ('set', 'armed') OR m.done_at IS NOT NULL\n                     OR m.notified_at IS NOT NULL OR m.snoozed_until IS NOT NULL\n                     OR m.moved_at IS NOT NULL)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "e4af38cb20a0dc9b7953f10c08b17d266bdb4fccb061b82cfa716f4346bdf4ca"
+}

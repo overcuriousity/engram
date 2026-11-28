@@ -70,6 +70,20 @@ impl Control {
         Ok(control)
     }
 
+    /// For a command that only looks: no migration, no `ensure_instance`, and SQLite itself
+    /// refuses a write. A base older than this build then fails its queries by name.
+    pub async fn open_read_only(path: &str) -> Result<Control> {
+        let opts = SqliteConnectOptions::from_str(&format!("sqlite://{path}"))
+            .map_err(|e| crate::error::Error::Store(e.to_string()))?
+            .read_only(true)
+            .busy_timeout(std::time::Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect_with(opts)
+            .await?;
+        Ok(Control { pool })
+    }
+
     /// One connection: every `sqlite::memory:` connection is a separate database.
     pub async fn memory() -> Result<Control> {
         let opts = SqliteConnectOptions::from_str("sqlite::memory:")
@@ -193,6 +207,7 @@ impl Control {
             .execute(&self.pool)
             .await?;
 
+        // runtime: the schema is one script of many statements, applied whole.
         sqlx::raw_sql(SCHEMA)
             .execute(&self.pool)
             .await
@@ -388,7 +403,7 @@ impl Control {
         Ok(())
     }
 
-    /// One transaction, credentials first, identity last. `sessions` and `api_tokens` have no
+    /// One transaction, credentials first, identity last. `sessions`, `api_tokens` and `pair_grants` have no
     /// foreign key to `users`, and a live token would re-provision the deleted account.
     pub async fn delete_user(&self, subject: &str) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
@@ -397,6 +412,10 @@ impl Control {
             .execute(&mut *tx)
             .await?;
         sqlx::query!("DELETE FROM api_tokens WHERE subject = ?", subject)
+            .execute(&mut *tx)
+            .await?;
+        // An unclaimed code mints a token on claim, which would provision the account again.
+        sqlx::query!("DELETE FROM pair_grants WHERE subject = ?", subject)
             .execute(&mut *tx)
             .await?;
         let gone = sqlx::query!("DELETE FROM users WHERE subject = ?", subject)
@@ -479,6 +498,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deleting_a_user_takes_their_unclaimed_pairing_codes_too() {
+        let c = Control::memory().await.unwrap();
+        c.provision("sub-a", None).await.unwrap();
+        let code = crate::auth::grants::mint(&c, "sub-a").await.unwrap();
+
+        assert!(c.delete_user("sub-a").await.unwrap());
+
+        let left = sqlx::query_scalar!("SELECT COUNT(*) FROM pair_grants")
+            .fetch_one(&c.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            left, 0,
+            "a code claimed now would bring the account back: {code}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_refused_migration_must_not_have_dropped_a_column() {
         let opts = SqliteConnectOptions::from_str("sqlite::memory:")
             .unwrap()
@@ -490,6 +527,7 @@ mod tests {
             .unwrap();
         // An older `users`: it still has `last_seen_at`, which this schema
         // drops, and it does not have `slug`, which this schema refuses over.
+        // runtime: an older schema, written out by hand for this test.
         sqlx::raw_sql(
             "CREATE TABLE users (
                subject TEXT PRIMARY KEY, email TEXT,
@@ -637,6 +675,7 @@ mod tests {
     async fn a_control_database_older_than_the_schema_refuses_at_boot() {
         let pool = empty_pool().await;
         // `users` from before the slug was stored.
+        // runtime: an older schema, written out by hand for this test.
         sqlx::raw_sql(
             "CREATE TABLE users (
                subject TEXT PRIMARY KEY, email TEXT,
@@ -688,6 +727,7 @@ mod tests {
     #[tokio::test]
     async fn a_users_table_without_notify_gains_the_column() {
         let pool = empty_pool().await;
+        // runtime: an older schema, written out by hand for this test.
         sqlx::raw_sql(
             "CREATE TABLE users (
                subject TEXT PRIMARY KEY, email TEXT, slug TEXT NOT NULL UNIQUE,
@@ -706,6 +746,7 @@ mod tests {
     #[tokio::test]
     async fn a_control_database_still_holding_the_dropped_columns_loses_them() {
         let pool = empty_pool().await;
+        // runtime: an older schema, written out by hand for this test.
         sqlx::raw_sql(
             "CREATE TABLE users (
                subject TEXT PRIMARY KEY, email TEXT, slug TEXT NOT NULL UNIQUE,
@@ -747,6 +788,7 @@ mod tests {
     #[tokio::test]
     async fn a_queue_from_before_the_backoff_counter_gains_the_column() {
         let pool = empty_pool().await;
+        // runtime: an older schema, written out by hand for this test.
         sqlx::raw_sql(
             "CREATE TABLE users (
                subject TEXT PRIMARY KEY, email TEXT, slug TEXT NOT NULL UNIQUE,
@@ -796,10 +838,12 @@ mod tests {
             .filename(&path)
             .create_if_missing(true);
         let pool = sqlx::SqlitePool::connect_with(opts).await.unwrap();
+        // runtime: an older schema, written out by hand for this test.
         sqlx::raw_sql(PRE_CONFORMANCE_SCHEMA)
             .execute(&pool)
             .await
             .unwrap();
+        // runtime: an older schema, written out by hand for this test.
         sqlx::raw_sql(
             "INSERT INTO users (subject, email, slug, created_at) VALUES ('sub-1', 'a@example.org', 'slug1', 1);
              INSERT INTO api_tokens (id, name, token_hash, subject, created_at) VALUES ('t1', 'laptop', '$argon2id$x', 'sub-1', 1);

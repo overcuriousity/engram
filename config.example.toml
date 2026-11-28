@@ -39,6 +39,8 @@ recency_weight = 0.05
 recency_half_life_days = 180
 # Extra score for an artifact tagged `pinned`.
 pinned_boost = 0.15
+# Cosine below which a result is marked a loose match. A floor: each base measures its own line.
+weak_below = 0.35
 # Results one source may contribute; 0 is unlimited. The idle pass may move this.
 per_source_cap = 3
 # Over-fetch factor when the cap or the reranker narrows the list.
@@ -118,15 +120,15 @@ tier = "deep"
 # max_output_tokens = 4096
 # timeout_secs = 900
 # reasoning_effort = "none"
-# One bounded round of extra searches for subjects the excerpts miss.
-# plan = false
+# One bounded round of extra searches for subjects the excerpts miss; false switches it off.
+# plan = true
 # Tier for that planning call.
 # plan_tier = "efficient"
 
 # The decision model: Decide and background judgement run on it. Required.
 # Point it at a System One server (a small, fast, non-thinking model).
 [infer.decide]
-base_url = "http://localhost:8080/v1"
+base_url = "http://localhost:8000/v1"
 model = "clef-flash:9b-q8_0-8192"
 # The server's real window per request, in tokens (at least 1024).
 context_tokens = 8192
@@ -230,8 +232,9 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$REPLACE_ME$REPLACE_ME"
 # scopes = ["openid", "profile", "email"]
 # Lets any subject the provider admits create a base here.
 # open_registration = false
+# Read on every request: a subject taken off is out at once, sessions and tokens included.
 # allowed_subs = ["sub-abc123"]
-# Needs the provider to send a `groups` claim.
+# Needs the provider to send a `groups` claim. Checked at login only.
 # allowed_groups = ["engram-users"]
 
 [consolidate]
@@ -253,6 +256,10 @@ interval_hours = 24
 # max_dedupe_per_tick = 0 turns judging off.
 dedupe_interval_mins = 15
 max_dedupe_per_tick = 20
+# An active artifact unverified for this many days, and found at most stale_max_hits times
+# since, is listed as possibly out of date. Never part of ranking.
+stale_after_days = 365
+stale_max_hits = 0
 
 [feedback]
 # Candidates stored per recorded search.
@@ -397,10 +404,15 @@ idle_secs = 1800
 fetch_timeout_secs = 30
 # Bytes read from a fetched URL.
 fetch_max_bytes = 8388608
+# Whether a fetched link may point at loopback, link-local or private addresses.
+# Unset: yes in local mode, no under OIDC.
+# fetch_private = false
 # Extractions shorter than this are refused as a login wall or banner.
 min_extracted_chars = 200
 image_max_bytes = 26214400
 pdf_max_bytes = 52428800
+# Seconds one PDF may take to extract; past that it is parked as failed, to be re-extracted by hand.
+pdf_timeout_secs = 600
 # Longest edge of the preview; the original is stored untouched.
 image_preview_edge = 2048
 

@@ -135,7 +135,7 @@ pub fn format_search_results(
 fn disagreement_line(d: &crate::store::pairs::Disagreement) -> String {
     format!(
         "Disagrees with \"{}\" ({}){}",
-        d.other_title.as_deref().unwrap_or("another note"),
+        d.other_name(),
         crate::fmt::fmt_day(d.other_created_at),
         d.detail
             .as_deref()
@@ -276,6 +276,17 @@ enum CoreSource {
     /// Single-base tests only. Boxed: larger and rarer.
     Fixed(Box<Core>),
     Tenant(std::sync::Arc<crate::tenants::Tenants>, String),
+}
+
+/// A tool's failure as the caller may read it: logged in full here, since a tool result is
+/// not an HTTP response and nothing else writes it down.
+fn failed(what: &str, e: &Error) -> String {
+    if e.status().is_server_error() {
+        tracing::error!(error = %e, tool = what, "MCP tool failed");
+    } else {
+        tracing::debug!(error = %e, tool = what, "MCP tool refused");
+    }
+    format!("{what} failed: {}", e.client_message())
 }
 
 impl CoreSource {
@@ -457,7 +468,7 @@ impl PkdbTools {
     async fn ingest(&self, Parameters(p): Parameters<IngestParams>) -> String {
         let core = match self.source.core().await {
             Ok(c) => c,
-            Err(e) => return format!("Ingest failed: {e}"),
+            Err(e) => return failed("Ingest", &e),
         };
         let supplied = [p.text.is_some(), p.url.is_some(), p.file_base64.is_some()]
             .iter()
@@ -471,11 +482,11 @@ impl PkdbTools {
         if p.text.is_none()
             && let Err(e) = crate::web::api::refuse_time_fields(p.intent.as_deref())
         {
-            return format!("Ingest failed: {e}");
+            return failed("Ingest", &e);
         }
         let time = match crate::web::api::capture_time(p.tz, p.intent) {
             Ok(t) => t,
-            Err(e) => return format!("Ingest failed: {e}"),
+            Err(e) => return failed("Ingest", &e),
         };
         let lang = self.source.lang(&core).await;
         let outcome = if let Some(text) = p.text {
@@ -490,7 +501,10 @@ impl PkdbTools {
             .await
         } else if let Some(raw) = p.url {
             match url::Url::parse(&raw) {
-                Ok(u) => core.ingest_url(&u, p.title, p.note, lang).await,
+                Ok(u) => {
+                    core.ingest_link(&u, p.title, p.note, None, lang, time.tz)
+                        .await
+                }
                 Err(e) => Err(Error::Validation(format!("url: {e}"))),
             }
         } else {
@@ -540,7 +554,7 @@ impl PkdbTools {
                     o.id
                 ),
             },
-            Err(e) => format!("Ingest failed: {e}"),
+            Err(e) => failed("Ingest", &e),
         }
     }
 
@@ -554,7 +568,7 @@ impl PkdbTools {
     async fn read(&self, Parameters(p): Parameters<ReadParams>) -> String {
         let core = match self.source.core().await {
             Ok(c) => c,
-            Err(e) => return format!("Read failed: {e}"),
+            Err(e) => return failed("Read", &e),
         };
         let (head, body) = match core.store.get_corpus(&p.id).await {
             Ok(c) => (corpus_head(&c), c.raw_text),
@@ -563,7 +577,7 @@ impl PkdbTools {
                 Ok(a) => match &a.corpus_id {
                     Some(cid) => match core.store.get_corpus(cid).await {
                         Ok(c) => (corpus_head(&c), c.raw_text),
-                        Err(e) => return format!("Read failed: {e}"),
+                        Err(e) => return failed("Read", &e),
                     },
                     None => (
                         format!(
@@ -579,9 +593,9 @@ impl PkdbTools {
                 Err(Error::NotFound) => {
                     return format!("Nothing stored under `{}`.", p.id);
                 }
-                Err(e) => return format!("Read failed: {e}"),
+                Err(e) => return failed("Read", &e),
             },
-            Err(e) => return format!("Read failed: {e}"),
+            Err(e) => return failed("Read", &e),
         };
         format!(
             "{head}\n\n{}",
@@ -599,13 +613,13 @@ impl PkdbTools {
     async fn due(&self, Parameters(p): Parameters<DueParams>) -> String {
         let core = match self.source.core().await {
             Ok(c) => c,
-            Err(e) => return format!("Due failed: {e}"),
+            Err(e) => return failed("Due", &e),
         };
         let now = core.clock.now();
         let horizon = due_horizon(now, p.horizon_hours.unwrap_or(core.time.horizon_hours));
         match core.store.open_due(now, horizon).await {
             Ok(rows) => format_due(&rows, now),
-            Err(e) => format!("Due failed: {e}"),
+            Err(e) => failed("Due", &e),
         }
     }
 
@@ -629,7 +643,7 @@ impl PkdbTools {
         };
         let core = match self.source.core().await {
             Ok(c) => c,
-            Err(e) => return format!("Search failed: {e}"),
+            Err(e) => return failed("Search", &e),
         };
         // The cap `Core::search` applies, so an explanation cannot change what the door returns.
         let cap = core
@@ -643,7 +657,7 @@ impl PkdbTools {
             .await
         {
             Ok((r, outcome)) => format_search_results(&r, explain.then_some(&outcome.explanation)),
-            Err(e) => format!("Search failed: {e}"),
+            Err(e) => failed("Search", &e),
         }
     }
 
@@ -655,7 +669,7 @@ impl PkdbTools {
     async fn ask(&self, Parameters(p): Parameters<AskParams>) -> String {
         let core = match self.source.core().await {
             Ok(c) => c,
-            Err(e) => return format!("Ask failed: {e}"),
+            Err(e) => return failed("Ask", &e),
         };
         match core
             .ask(
@@ -670,7 +684,7 @@ impl PkdbTools {
             .await
         {
             Ok(a) => format_answer(&a),
-            Err(e) => format!("Ask failed: {e}"),
+            Err(e) => failed("Ask", &e),
         }
     }
     #[tool(
@@ -706,7 +720,7 @@ impl PkdbTools {
         };
         let core = match self.source.core().await {
             Ok(c) => c,
-            Err(e) => return format!("Decide failed: {e}"),
+            Err(e) => return failed("Decide", &e),
         };
         // See `Core::decides`: only the contained build, whose decider stands for nothing.
         if !core.decides() {
@@ -714,7 +728,7 @@ impl PkdbTools {
         }
         match core.decide(&req, crate::store::feedback::Door::Mcp).await {
             Ok(d) => format_decision(&d),
-            Err(e) => format!("Decide failed: {e}"),
+            Err(e) => failed("Decide", &e),
         }
     }
 }
@@ -754,7 +768,7 @@ fn format_answer(a: &crate::core::ask::AskResponse) -> String {
             .unwrap_or("a note");
         out.push_str(&format!(
             "\n\n_Your notes disagree: \"{this}\" and \"{}\" ({}){}._",
-            d.other_title.as_deref().unwrap_or("another note"),
+            d.other_name(),
             crate::fmt::fmt_day(d.other_created_at),
             d.detail
                 .as_deref()
@@ -1043,6 +1057,20 @@ pub fn mcp_router(state: AppState) -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tool_failure_withholds_what_the_store_said() {
+        let e = crate::error::Error::Store("no such table: sources".into());
+        let said = failed("Search", &e);
+        assert!(!said.contains("sources"), "{said}");
+        assert!(said.contains("internal error"), "{said}");
+        let asked = crate::error::Error::Validation("q is empty".into());
+        let said = failed("Search", &asked);
+        assert!(
+            said.contains("q is empty"),
+            "a refusal is still explained: {said}"
+        );
+    }
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
@@ -1144,6 +1172,7 @@ mod tests {
             created_at: 1_772_280_000,
             other_id: other.into(),
             other_title: Some("Backup schedule (2025)".into()),
+            other_opening: String::new(),
             // Midday UTC, so the day reads the same in any zone.
             other_created_at: 1_772_366_400,
             detail: Some("one says nightly, the other weekly".into()),
@@ -1166,7 +1195,18 @@ mod tests {
         let mut h = search_hit(Some("Backup schedule"), "Backups run nightly.");
         let mut d = disagreement("a", "b");
         d.other_title = None;
+        d.other_opening = "Backups run weekly on Sunday night at two".into();
         d.detail = None;
+        h.disagrees_with = vec![d.clone()];
+        let out = format_search_results(&[h.clone()], None);
+        assert!(
+            out.contains(&format!(
+                "Disagrees with \"Backups run weekly on Sunday night…\" ({day})\n"
+            )),
+            "a note with no title is named by its own words: {out}"
+        );
+        // A row saved before the opening was kept has neither.
+        d.other_opening = String::new();
         h.disagrees_with = vec![d];
         let out = format_search_results(&[h], None);
         assert!(

@@ -27,6 +27,11 @@ class Downloader(private val dir: File, private val client: OkHttpClient) {
         installed(model)?.let { return@withContext it }
         dir.mkdirs()
         val part = part(model)
+        // More than the model is not a prefix of it.
+        if (part.length() > model.bytes) part.delete()
+        // Everything arrived and the check never ran: asking for bytes past the end is a 416,
+        // which used to throw the whole file away. What is here is verified instead.
+        if (part.length() == model.bytes) return@withContext settle(model, part)
         val have = part.length()
         val req = Request.Builder().url(model.url).apply { if (have > 0) header("Range", "bytes=$have-") }.build()
         client.newCall(req).execute().use { res ->
@@ -51,13 +56,18 @@ class Downloader(private val dir: File, private val client: OkHttpClient) {
                 }
             }
         }
+        settle(model, part)
+    }
+
+    /** The name without `.part`, given only to bytes that hash to the manifest's. */
+    private fun settle(model: Model, part: File): File {
         if (sha256(part) != model.sha256) {
             part.delete()
             throw DownloadFailed("${model.name} did not verify")
         }
         val done = File(dir, model.file)
         if (!part.renameTo(done)) throw DownloadFailed("${model.name} could not be put in place")
-        done
+        return done
     }
 
     private fun sha256(f: File): String {

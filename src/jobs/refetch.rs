@@ -55,6 +55,7 @@ mod tests {
                 Some("read this for the API talk".into()),
                 Some("What is a REST API?".into()),
                 crate::infer::lang::Lang::default(),
+                None,
             )
             .await
             .expect("a link that cannot be read is still stored");
@@ -116,6 +117,59 @@ mod tests {
         assert_eq!(c.title_hint.as_deref(), Some("REST, explained"));
         assert!(c.metadata["fetch"]["pending"].is_null());
         assert_eq!(c.status, CorpusStatus::Ready);
+    }
+
+    #[tokio::test]
+    async fn a_held_link_that_was_filled_is_the_same_page_when_captured_again() {
+        let server = MockServer::start().await;
+        let core = test_core().await;
+        let u = url::Url::parse(&format!("{}/later", server.uri())).unwrap();
+        let lang = crate::infer::lang::Lang::default;
+        let out = core.ingest_url(&u, None, None, lang()).await.unwrap();
+        Mock::given(method("GET"))
+            .and(path("/later"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(page(), "text/html"))
+            .mount(&server)
+            .await;
+        super::run(&core, &out.id).await.unwrap();
+        crate::jobs::test_support::drain(&core).await;
+
+        let again = core.ingest_url(&u, None, None, lang()).await.unwrap();
+        assert!(
+            again.duplicate,
+            "the page it already holds, not a second one"
+        );
+        assert_eq!(again.id, out.id);
+    }
+
+    #[tokio::test]
+    async fn a_held_link_whose_page_is_already_stored_gives_way_to_it() {
+        let server = MockServer::start().await;
+        let core = test_core().await;
+        let lang = crate::infer::lang::Lang::default;
+        // The same page under a second address that answers at once.
+        Mock::given(method("GET"))
+            .and(path("/mirror"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(page(), "text/html"))
+            .mount(&server)
+            .await;
+        let held = url::Url::parse(&format!("{}/later", server.uri())).unwrap();
+        let mirror = url::Url::parse(&format!("{}/mirror", server.uri())).unwrap();
+        let out = core.ingest_url(&held, None, None, lang()).await.unwrap();
+        let stored = core.ingest_url(&mirror, None, None, lang()).await.unwrap();
+        assert_ne!(stored.id, out.id);
+
+        Mock::given(method("GET"))
+            .and(path("/later"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(page(), "text/html"))
+            .mount(&server)
+            .await;
+        super::run(&core, &out.id).await.unwrap();
+        assert!(
+            core.store.get_corpus(&out.id).await.is_err(),
+            "two sources now hold the same page"
+        );
+        assert!(core.store.get_corpus(&stored.id).await.is_ok());
     }
 
     #[tokio::test]

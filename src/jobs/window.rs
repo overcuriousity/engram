@@ -174,7 +174,12 @@ pub async fn run(core: &Core, target: &str) -> Result<()> {
         }
     }
 
-    let judgement = reply.judgement.take();
+    let mut judgement = reply.judgement.take();
+    // A salvaged reply carries none, and a reminder asked for by name does not hang on one: the
+    // empty judgement files it undated and the band asks when.
+    if judgement.is_none() && judging && corpus.metadata["intent"].as_str() == Some("remind") {
+        judgement = Some(crate::infer::Judgement::default());
+    }
     let mut chunks = reply.artifacts;
     let neighbor_texts: Vec<&str> = ask
         .as_ref()
@@ -696,8 +701,10 @@ async fn build_judge_ask(
         .map(String::from)
         .unwrap_or_else(|| crate::core::moments::default_zone_name(&core.time.default_tz));
     let tz = crate::core::moments::zone(Some(&tz_name));
+    // A reminder asked for again on stored text is read against the day it was asked.
+    let asked_at = src.metadata["intent_at"].as_i64().unwrap_or(0);
     let now_local = tz
-        .timestamp_opt(src.created_at, 0)
+        .timestamp_opt(src.created_at.max(asked_at), 0)
         .single()
         .map(|d| d.format("%Y-%m-%d %H:%M (%A)").to_string())
         .unwrap_or_default();

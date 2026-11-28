@@ -7,9 +7,12 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 
 /**
- * The API's shapes, as `docs/api.md` states them and as
- * `src/web/android_fixtures.rs` proves them: the fixtures these are tested
- * against are this server's own answers.
+ * The API's shapes, as `docs/api.md` states them. `src/web/android_fixtures.rs`
+ * holds the read routes to them: for one scenario each, the fixtures these are
+ * tested against have the keys and types this server answers with. Search,
+ * the offer and a finished answer are the server's own types serialised, not
+ * a request. Write answers, stream frames, the pairing claim and the push
+ * payload are not held to anything there.
  *
  * Every field a newer server might add is ignored and every field an older one
  * might omit has a default, so neither end has to be updated first.

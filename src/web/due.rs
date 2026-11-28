@@ -230,8 +230,8 @@ async fn render(
         .into_iter()
         .take(if all { usize::MAX } else { BAND_ROWS })
         .map(|r: DueRow| {
-            // The effective instant, `COALESCE(snoozed_until, at)`, as `open_due`, the ladder and the pane use.
-            let eff = r.moment.snoozed_until.or(r.moment.at);
+            // The effective instant, as `open_due`, the ladder and the pane use.
+            let eff = r.moment.effective();
             DueView {
                 id: r.moment.id.clone(),
                 artifact_id: r.moment.artifact_id.clone(),
@@ -1123,7 +1123,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_recurring_done_arms_the_next_occurrence() {
-        let core = test_core().await;
+        let mut core = test_core().await;
         let out = core
             .ingest_capture(Capture::new("Pay rent", "ui"))
             .await
@@ -1156,6 +1156,7 @@ mod tests {
             })
             .await
             .unwrap();
+        core.clock = crate::core::context::Clock::Fixed(at + 3_600);
         let (app, cookie) = app_with_cookie(core.clone()).await;
         app.oneshot(form(
             &format!("/ui/moments/{id}/done"),
@@ -1733,6 +1734,10 @@ mod tests {
         assert!(
             html.contains(&format!(r#"data-due-at="{until}""#)),
             "the client counts from the snooze, not from the original: {html}"
+        );
+        assert!(
+            html.contains("sse:resync"),
+            "a browser that was away never refetches the band: {html}"
         );
         assert!(
             !html.contains(&format!(r#"data-due-at="{at}""#)),

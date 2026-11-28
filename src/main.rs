@@ -177,8 +177,7 @@ async fn print_live_ranking(cfg: &Config) {
     println!("# The keys above are where each base starts. Where a base has a");
     println!("# live generation, that is what retrieval uses instead — an idle");
     println!("# pass may have moved a knob since, and an unchanged file does not");
-    println!("# take it back. Turning evolve.autonomous off returns the base to");
-    println!("# the file at the next start.");
+    println!("# take it back.");
     if let Err(e) = live_ranking(cfg).await {
         println!("# (no base could be read from here: {e})");
     }
@@ -226,6 +225,17 @@ fn data_command(args: &Args) -> bool {
         || args.replay_decisions
 }
 
+/// Whether the server half was asked for by name, so `verb` leaves stdin alone. `--config`
+/// counts: only the server reads one, and a supervisor's pipe on stdin is not a note.
+fn server_command(args: &Args) -> bool {
+    args.config.is_some()
+        || args.print_config
+        || args.backup.is_some()
+        || args.backup_check.is_some()
+        || data_command(args)
+        || args.user.is_some()
+}
+
 /// The data commands that must not run beside a server: its writes during the swap or delete
 /// would be lost or orphaned.
 fn exclusive_data_command(args: &Args) -> bool {
@@ -271,6 +281,22 @@ async fn tenant_store(
 ) -> Result<engram::store::Store> {
     let path = std::path::Path::new(&cfg.store.dir).join(format!("{}.db", user.slug));
     engram::store::Store::connect(&path.to_string_lossy(), control.clone(), &user.subject).await
+}
+
+/// Removes a base's file and its WAL and SHM beside it; answers what could not be removed and
+/// why. A file that is not there is not a failure: a checkpointed base has no WAL.
+fn remove_base_files(db: &std::path::Path) -> Vec<String> {
+    ["", "-wal", "-shm"]
+        .iter()
+        .filter_map(|ext| {
+            let path = format!("{}{ext}", db.display());
+            match std::fs::remove_file(&path) {
+                Ok(()) => None,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => Some(format!("{path} ({e})")),
+            }
+        })
+        .collect()
 }
 
 /// The account subcommands; returns whether one ran. The operator at a shell, no admin role.
@@ -333,8 +359,13 @@ async fn run_account_command(
             }
         }
         control.delete_user(subject).await?;
-        for ext in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{ext}", db.display()));
+        let left = remove_base_files(&db);
+        if !left.is_empty() {
+            return Err(Error::Validation(format!(
+                "{subject}'s row, credentials and vectors are gone, but not every file: {}. \
+                 Remove what is left by hand; it still holds their notes.",
+                left.join("; ")
+            )));
         }
         println!("{subject} is gone");
         return Ok(true);
@@ -365,15 +396,10 @@ async fn main() -> anyhow::Result<()> {
 
     // The client half needs no config or database. Server flags are passed so `verb` stands down
     // before it reads stdin: `echo yes | engram --delete-user x` is not a note.
-    let server_command = args.print_config
-        || args.backup.is_some()
-        || args.backup_check.is_some()
-        || data_command(&args)
-        || args.user.is_some();
     use std::io::IsTerminal;
     let verb = engram::cli::args::verb(
         &args.cli,
-        server_command,
+        server_command(&args),
         !std::io::stdin().is_terminal(),
         || {
             use std::io::Read;
@@ -396,7 +422,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     if let Some(dir) = &args.backup_check {
-        match engram::backup::take::check(dir) {
+        match engram::backup::take::check_sound(dir).await {
             Ok(m) => {
                 println!(
                     "{} intact: control database and {} tenants{}",
@@ -640,6 +666,7 @@ async fn main() -> anyhow::Result<()> {
         decide_handoff: Default::default(),
     };
 
+    engram::jobs::reclaim_orphans(&tenants).await;
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     // Sweeps re-arm themselves in the queue; repair recovers that schedule, so it stays outside.
     let repair =
@@ -668,12 +695,12 @@ async fn main() -> anyhow::Result<()> {
             .into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
+        engram::web::shutdown_signal().await;
         tracing::info!("shutting down");
     })
     .await?;
 
-    // Let in-flight jobs finish rather than orphaning `running` rows.
+    // Each worker finishes the unit it holds; one killed first is taken back at the next start.
     let _ = shutdown_tx.send(true);
     for h in handles {
         let _ = h.await;
@@ -912,5 +939,44 @@ mod startup_tests {
     #[test]
     fn a_valid_local_config_passes() {
         assert!(validate_auth(&Config::test_default()).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn a_config_path_asks_for_the_server_and_stdin_is_left_alone() {
+        let args = Args::try_parse_from(["engram", "--config", "/etc/engram/config.toml"])
+            .expect("the flag parses");
+        assert!(server_command(&args));
+        let read = std::cell::Cell::new(false);
+        let verb = engram::cli::args::verb(&args.cli, server_command(&args), true, || {
+            read.set(true);
+            Ok("a line from the supervisor's pipe".into())
+        })
+        .expect("no verb was named");
+        assert!(verb.is_none(), "the pipe became a capture");
+        assert!(!read.get(), "stdin was read, and an open pipe blocks there");
+
+        let bare = Args::try_parse_from(["engram"]).expect("no flags");
+        assert!(!server_command(&bare), "a bare pipe is still a capture");
+    }
+
+    #[test]
+    fn a_base_file_that_will_not_go_is_named_and_a_missing_one_is_not() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let db = dir.path().join("sub-a.db");
+        std::fs::write(&db, b"notes").expect("the base");
+        assert!(remove_base_files(&db).is_empty(), "no WAL is not a failure");
+        assert!(!db.exists());
+
+        // A directory in the file's place cannot be unlinked, whoever runs the test.
+        std::fs::create_dir(&db).expect("a directory");
+        let left = remove_base_files(&db);
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].starts_with(&db.display().to_string()), "{left:?}");
     }
 }
