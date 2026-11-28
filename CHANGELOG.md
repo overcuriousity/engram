@@ -43,6 +43,20 @@ Versions are CalVer (`YYYY.MMDD.N`); the release workflow turns `[Unreleased]` i
 - `consolidate.scan_min` below 0.70 is refused at start.
 - `--replay-decisions` logs to stderr, ends at the first call the endpoint does not answer and then exits 1 with what it had.
 - What is due, the offer and the idle line stay under the box at every width; the third column on very wide windows is gone.
+- A snooze that ends before a reminder is due only hides it: the due time and its pushes stay, and a snooze no longer brings a reminder forward.
+- Ticking off a recurring reminder late arms the next occurrence after now, not the one after its own date.
+- A repetition that can never come round from its date (`FREQ=DAILY;INTERVAL=7;BYDAY=TU` on a Wednesday) is refused by hand and over the API; read from a note, it is a single reminder.
+- Every API error is `{"error": …}`, also for an unknown route, a body that is not JSON and a refused method. `GET /consolidation/stale` answers `{ items, next }`. `GET` and `PATCH /artifacts/{id}` answer `404` for an artifact in Trash.
+- Within a class of work the queue serves users in turn, so one user's import does not hold another's capture.
+- A link pasted alone into the web box is read as a page, as the API and the CLI read it. A link keeps the zone it was captured in.
+- A source with no name is deleted with one confirmation; a named one still needs its name typed.
+- `[capture] pdf_timeout_secs` (600): a PDF that does not extract in that time is parked as failed.
+- A list key (`server.trusted_proxies`, `auth.oidc.allowed_subs`, …) can be set from the environment, comma-separated.
+- `engram --config …` is the server whatever is on stdin. The CLI gives up on a host that does not answer after ten seconds.
+- `install.sh --system` and `--prefix` work without `--archive`.
+- Both llama crates are pinned at 0.1.156 again.
+- Android: app data is left out of Android's backup and device transfer; a new phone pairs again.
+- The release commits the stamped changelog to master, so each release's notes are its own.
 
 ### Removed
 - `auth.oidc.redirect_url`: derived from `server.public_url`. A config that still sets it is refused.
@@ -50,6 +64,28 @@ Versions are CalVer (`YYYY.MMDD.N`); the release workflow turns `[Unreleased]` i
 - `--i-know-this-is-insecure`: local auth binds to loopback only; put a proxy in front.
 - The bookmarklet. iOS uses the Shortcut.
 - Native `confirm()` dialogs, inline scripts, inline styles and handlers.
+
+### Fixed
+- Reprocessing a note keeps the reminders a person set, snoozed or completed, and forgets the old reading in one step or not at all.
+- Capturing text that sits in Trash takes it out again; text whose artifacts were purged is read again. Neither answers "already stored" with nothing to find.
+- "Remind me" sent again on stored text is read against the day it was asked. A recurring reminder whose stated start is past keeps its hour and weekday. A forced reminder whose reply was cut off is filed undated.
+- Ticking off a recurrence can no longer end the series with nothing armed.
+- A page that declares its charset in a `<meta>` tag is read in it. A held link that was filled is recognised as the page it holds.
+- A failed action in the pane says so and keeps what was typed. Keys pressed in a dropdown stay in the dropdown. The shortcuts dialog lists `s` and `r`.
+- An artifact in Trash is out of the artifact page, the source page's bands and edits. A note with no title is named by its own words where two notes disagree.
+- A browser that was disconnected refetches the queue, the idle line and the due band when it comes back.
+- The web Ask stream and the MCP tools no longer pass internal error text to the client.
+- The nginx example leaves every stream unbuffered, and each stream says so itself.
+- `--delete-user` names the files it could not remove. The secret-in-config warning reads the parsed file, not its text.
+- A PDF that never finishes extracting no longer holds a worker.
+- A restart no longer strands a queued unit, a panic no longer takes a worker with it, and a unit re-armed mid-run keeps its place.
+- Undoing a merge returns its reminders. The base does not put old text over a person's later edit, and does not take back what a person decided.
+- Each paired device keeps its own push registration. A capture stops reading as partial once its last chunk embeds.
+- Search, Ask and the three vector stores apply the same filters; a streamed search or answer stops when its reader goes.
+- `--verify-stores` only looks. Deleting recorded searches is one transaction and takes the wording derived from them.
+- The CLI sends a text file of any extension as text; prose that opens like an image header is captured as prose.
+- Android: a capture is copied off the main thread, survives a rotation and says when it failed; a model that finished downloading is verified, not fetched again; notifications are asked for where a reminder is shown; the contained core gets the patched PDF reader and keeps its endpoint key out of storage.
+- Extension: context-menu work goes to the panel of its own window; host access is asked after a navigation as well as a tab switch.
 
 ### Security
 - **All API tokens from before this version stop working.** Tokens are now `engram_<id>.<secret>`; the upgrade deletes the old ones and logs how many. Mint new tokens in Settings and pair the extension, the phone and MCP clients again.
@@ -60,3 +96,7 @@ Versions are CalVer (`YYYY.MMDD.N`); the release workflow turns `[Unreleased]` i
 - OIDC users are bound to the issuer that first signed them in. With OIDC, `/mcp` accepts IdP access tokens and serves `/.well-known/oauth-protected-resource`.
 - `Authorization`, `Cookie` and `Set-Cookie` are redacted from traces.
 - `cargo-deny` replaces `cargo-audit`; the advisory ignores and their reasons are in `deny.toml`.
+- Under OIDC a fetched link cannot reach the server's own network; `[capture] fetch_private` opens it.
+- An OIDC callback is honoured only in the browser that began the login. A subject taken off the allow-list is out at the next request.
+- A bearer token cannot mint or bring back another credential. Sign-in attempts meet one ceiling across every address.
+- Written content cannot borrow the app's classes. The Android app offers a pairing link with its origin and never claims one unasked; it refuses a shared `file:` path.
