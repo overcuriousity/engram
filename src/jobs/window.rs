@@ -174,7 +174,12 @@ pub async fn run(core: &Core, target: &str) -> Result<()> {
         }
     }
 
-    let judgement = reply.judgement.take();
+    let mut judgement = reply.judgement.take();
+    // A salvaged reply carries none, and a reminder asked for by name does not hang on one: the
+    // empty judgement files it undated and the band asks when.
+    if judgement.is_none() && judging && corpus.metadata["intent"].as_str() == Some("remind") {
+        judgement = Some(crate::infer::Judgement::default());
+    }
     let mut chunks = reply.artifacts;
     let neighbor_texts: Vec<&str> = ask
         .as_ref()

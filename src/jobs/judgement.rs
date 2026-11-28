@@ -1004,6 +1004,54 @@ mod tests {
         );
     }
 
+    /// A reply cut off after its artifacts: `parse_judged` salvages them and drops the judgement.
+    struct Salvaged;
+
+    #[async_trait]
+    impl Synthesizer for Salvaged {
+        async fn segment(
+            &self,
+            input: SegmentInput<'_>,
+        ) -> crate::error::Result<Vec<ProposedArtifact>> {
+            Ok(vec![ProposedArtifact {
+                text: input.core.to_string(),
+                title: Some("salvaged".into()),
+                tags: vec![],
+                corpus_lines: None,
+                caveats: vec![],
+            }])
+        }
+        async fn segment_judged(
+            &self,
+            input: SegmentInput<'_>,
+        ) -> crate::error::Result<SegmentReply> {
+            Ok(SegmentReply {
+                artifacts: self.segment(input).await?,
+                judgement: None,
+            })
+        }
+        fn budget(&self) -> SynthesisBudget {
+            FAKE_BUDGET
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forced_remind_whose_reply_lost_its_judgement_is_still_filed() {
+        let mut core = test_core().await;
+        core.synthesizer = Some(std::sync::Arc::new(Salvaged));
+        let mut c = Capture::new("remind me about the gutters", "web");
+        c.metadata["intent"] = serde_json::Value::String("remind".into());
+        core.ingest_capture(c).await.unwrap();
+        drain(&core).await;
+        let rows = core.store.open_due(0, i64::MAX).await.unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "asked for by name, it stands undated and the band asks when"
+        );
+        assert_eq!(rows[0].moment.at, None);
+    }
+
     #[tokio::test]
     async fn a_door_that_says_remind_me_outranks_a_model_that_says_otherwise() {
         for answered in ["none", "anything else"] {
