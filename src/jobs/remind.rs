@@ -11,8 +11,8 @@ pub const REMIND_TARGET: &str = "due";
 /// `time.horizon_hours` (48), so phone and screen agree.
 pub const LEADS: &[i64] = &[48 * 3_600, 12 * 3_600, 3 * 3_600, 30 * 60, 0];
 
-/// A snoozed row climbs only the last rung: `eff_at` becomes `snoozed_until`, so every longer lead
-/// would already be owed the moment it is snoozed.
+/// A row snoozed past its due time climbs only the last rung: `eff_at` becomes `snoozed_until`, so
+/// every longer lead would already be owed the moment it is snoozed.
 fn ladder(snoozed: bool) -> &'static [i64] {
     if snoozed {
         &LEADS[LEADS.len() - 1..]
@@ -238,7 +238,7 @@ fn due_payload(
         .map(|row| PayloadMoment {
             id: row.moment.id.clone(),
             title: row.title.chars().take(cap).collect(),
-            at: row.moment.snoozed_until.or(row.moment.at).unwrap_or(now),
+            at: row.moment.effective().unwrap_or(now),
         })
         .collect();
     Payload::new(Kind::Due {
@@ -339,8 +339,8 @@ pub const BODY_LINES: usize = 8;
 /// Several rows collapse into one message: twenty buzzes at once are twenty reasons to turn the
 /// channel off.
 pub fn compose(rows: &[crate::store::moments::DueRow], now: i64) -> (String, String) {
-    // `snoozed_until` first, everywhere: the ladder is keyed on the effective time.
-    let eff = |m: &crate::store::moments::Moment| m.snoozed_until.or(m.at).unwrap_or(now);
+    // The effective time everywhere: the ladder is keyed on it.
+    let eff = |m: &crate::store::moments::Moment| m.effective().unwrap_or(now);
     if let [row] = rows {
         let when = crate::web::due::when_words(
             eff(&row.moment),

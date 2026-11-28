@@ -343,7 +343,7 @@ pub(crate) async fn about(
             None
         })
         // The effective instant, as `due_for` and `open_due` read it, so a snoozed row agrees across the screen.
-        .and_then(|m| m.snoozed_until.or(m.at))
+        .and_then(|m| m.effective())
         .map(ago_or_ahead);
     let tag = match core.store.integration_of(&c.id).await? {
         Some(i) => Some(match i.tag {

@@ -87,6 +87,21 @@ pub struct Moment {
     pub created_at: i64,
 }
 
+impl Moment {
+    /// The later of the due time and a snooze: a snooze hides a row and never brings it forward.
+    pub fn effective(&self) -> Option<i64> {
+        match (self.snoozed_until, self.at) {
+            (Some(s), Some(at)) => Some(s.max(at)),
+            (s, at) => s.or(at),
+        }
+    }
+
+    /// Whether a snooze past the due time governs, which leaves one rung: the snooze's end.
+    pub fn postponed(&self) -> bool {
+        matches!((self.snoozed_until, self.at), (Some(s), Some(at)) if s > at)
+    }
+}
+
 pub struct NewMoment {
     pub artifact_id: String,
     pub kind: Kind,
@@ -216,9 +231,9 @@ fn row_of(r: DueSql) -> Result<DueRow> {
     })
 }
 
-/// An elapsed snooze is the row's time, which is why ladder reads coalesce it over `at`.
+/// A snooze past the due time is the row's time; one ending before it leaves the due time alone.
 fn eff_at(r: &DueRow) -> i64 {
-    r.moment.snoozed_until.or(r.moment.at).unwrap_or(0)
+    r.moment.effective().unwrap_or(0)
 }
 
 impl Store {
@@ -594,7 +609,7 @@ impl Store {
         Ok(sqlx::query_as!(
             MomentRow,
             "SELECT * FROM moments WHERE artifact_id = ? AND kind = 'due' AND done_at IS NULL
-             ORDER BY COALESCE(snoozed_until, at) IS NULL, COALESCE(snoozed_until, at) LIMIT 1",
+             ORDER BY MAX(at, COALESCE(snoozed_until, at)) IS NULL, MAX(at, COALESCE(snoozed_until, at)) LIMIT 1",
             artifact_id
         )
         .fetch_optional(&self.pool)
@@ -653,9 +668,9 @@ impl Store {
     DueSql,
     r#"SELECT m.id AS "id?", m.artifact_id AS "artifact_id!", m.kind AS "kind!", m.at AS "at?", m.until AS "until?", m.tz AS "tz!", m.rule AS "rule?", m.source AS "source!", m.span AS "span?", m.done_at AS "done_at?", m.snoozed_until AS "snoozed_until?", m.notified_at AS "notified_at?", m.moved_from AS "moved_from?", m.moved_at AS "moved_at?", m.series_id AS "series_id?", m.origin_corpus_id AS "origin_corpus_id?", m.created_at AS "created_at!", a.title AS "title?", a.text AS "text!", a.provenance AS "provenance!" FROM moments m JOIN artifacts a ON a.id = m.artifact_id WHERE m.kind = 'due' AND m.done_at IS NULL AND a.status = 'active'
                AND (m.at IS NULL
-                    OR (COALESCE(m.snoozed_until, m.at) < ?
+                    OR (MAX(m.at, COALESCE(m.snoozed_until, m.at)) < ?
                         AND (m.snoozed_until IS NULL OR m.snoozed_until <= ?)))
-             ORDER BY m.at IS NULL, COALESCE(m.snoozed_until, m.at), m.created_at"#,
+             ORDER BY m.at IS NULL, MAX(m.at, COALESCE(m.snoozed_until, m.at)), m.created_at"#,
             to,
             now
         ).fetch_all(&self.pool)
@@ -678,9 +693,9 @@ impl Store {
         // runtime: one placeholder per item in the IN list.
         let mut q = sqlx::query(sqlx::AssertSqlSafe(format!(
             // The effective instant, for the horizon too; see `eff_at`.
-            "SELECT artifact_id, MIN(COALESCE(snoozed_until, at)) AS at FROM moments
+            "SELECT artifact_id, MIN(MAX(at, COALESCE(snoozed_until, at))) AS at FROM moments
              WHERE kind = 'due' AND done_at IS NULL AND at IS NOT NULL
-               AND COALESCE(snoozed_until, at) < ?
+               AND MAX(at, COALESCE(snoozed_until, at)) < ?
                AND (snoozed_until IS NULL OR snoozed_until <= ?) AND artifact_id IN ({marks})
              GROUP BY artifact_id"
         )))
@@ -859,7 +874,7 @@ impl Store {
             .filter(|r| {
                 crate::jobs::remind::owed_lead(
                     eff_at(r),
-                    r.moment.snoozed_until.is_some(),
+                    r.moment.postponed(),
                     r.moment.notified_at,
                     r.moment.created_at,
                     now,
@@ -875,8 +890,8 @@ impl Store {
     DueSql,
     r#"SELECT m.id AS "id?", m.artifact_id AS "artifact_id!", m.kind AS "kind!", m.at AS "at?", m.until AS "until?", m.tz AS "tz!", m.rule AS "rule?", m.source AS "source!", m.span AS "span?", m.done_at AS "done_at?", m.snoozed_until AS "snoozed_until?", m.notified_at AS "notified_at?", m.moved_from AS "moved_from?", m.moved_at AS "moved_at?", m.series_id AS "series_id?", m.origin_corpus_id AS "origin_corpus_id?", m.created_at AS "created_at!", a.title AS "title?", a.text AS "text!", a.provenance AS "provenance!" FROM moments m JOIN artifacts a ON a.id = m.artifact_id WHERE m.kind = 'due' AND m.done_at IS NULL AND m.at IS NOT NULL
                AND a.status = 'active'
-               AND (m.notified_at IS NULL OR m.notified_at < COALESCE(m.snoozed_until, m.at))
-             ORDER BY COALESCE(m.snoozed_until, m.at)"#
+               AND (m.notified_at IS NULL OR m.notified_at < MAX(m.at, COALESCE(m.snoozed_until, m.at)))
+             ORDER BY MAX(m.at, COALESCE(m.snoozed_until, m.at))"#
         ).fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(row_of).collect()
@@ -931,7 +946,7 @@ impl Store {
             .filter_map(|r| {
                 crate::jobs::remind::next_lead_at(
                     eff_at(r),
-                    r.moment.snoozed_until.is_some(),
+                    r.moment.postponed(),
                     r.moment.notified_at,
                     r.moment.created_at,
                 )
@@ -1383,46 +1398,72 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_reminder_snoozed_into_the_horizon_from_beyond_it_is_on_the_band() {
+    async fn a_snooze_ending_before_the_due_time_only_hides_the_row() {
         let (s, aid) = store_with_artifact().await;
         let now = 1_000_000;
-        let horizon = now + 48 * 3_600;
-        let id = s
-            .insert_moment(&NewMoment {
-                artifact_id: aid.clone(),
-                kind: Kind::Due,
-                at: Some(now + 3 * 86_400),
-                tz: "Europe/Berlin".into(),
-                rule: None,
-                source: Source::Classified,
-                span: None,
-                series_id: None,
-            })
-            .await
-            .unwrap();
-        assert!(
-            s.open_due(now, horizon).await.unwrap().is_empty(),
-            "three days out is past the horizon, as it should be"
-        );
-
+        let at = now + 3 * 86_400;
+        let id = s.insert_moment(&due(&aid, Some(at))).await.unwrap();
         s.snooze(&id, now + 3_600).await.unwrap();
-        assert!(
-            s.open_due(now, horizon).await.unwrap().is_empty(),
-            "and a snooze that has not elapsed is still put aside"
-        );
 
         let after = now + 2 * 3_600;
-        let rows = s.open_due(after, after + 48 * 3_600).await.unwrap();
-        assert_eq!(rows.len(), 1, "the hour passed; it is due now");
-        assert_eq!(rows[0].moment.id, id);
+        assert!(
+            s.open_due(after, after + 48 * 3_600)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the snooze ended, and the due time is still past the horizon"
+        );
         let lift = s
             .due_for(std::slice::from_ref(&aid), after, after + 48 * 3_600)
             .await
             .unwrap();
+        assert!(lift.is_empty(), "no badge either: {lift:?}");
+
+        let near = at - 47 * 3_600;
+        let rows = s.open_due(near, near + 48 * 3_600).await.unwrap();
+        assert_eq!(rows.len(), 1, "inside the horizon of its own due time");
+        assert_eq!(rows[0].moment.id, id);
+        let lift = s
+            .due_for(std::slice::from_ref(&aid), near, near + 48 * 3_600)
+            .await
+            .unwrap();
         assert_eq!(
             lift.get(&aid).copied(),
-            Some(now + 3_600),
-            "and the badge reads the instant it was snoozed to"
+            Some(at),
+            "and the badge counts to the due time, not to the snooze"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_snooze_ending_before_the_due_time_keeps_every_push() {
+        use crate::jobs::remind::LEADS;
+        let (s, aid) = store_with_artifact().await;
+        let at = 10_000_000;
+        let id = s.insert_moment(&due(&aid, Some(at))).await.unwrap();
+        existed_since(&s, &id, 0).await;
+        s.mark_notified(std::slice::from_ref(&id), at - LEADS[0])
+            .await
+            .unwrap();
+
+        let until = at - LEADS[0] + 3_600;
+        s.snooze(&id, until).await.unwrap();
+        assert_eq!(
+            s.next_notify_at().await.unwrap(),
+            Some(at - LEADS[1]),
+            "the next rung stands where it stood"
+        );
+        assert!(
+            s.due_owed(until).await.unwrap().is_empty(),
+            "the end of the snooze is not a push"
+        );
+        assert_eq!(s.due_owed(at - LEADS[1]).await.unwrap().len(), 1);
+        s.mark_notified(std::slice::from_ref(&id), at - LEADS[1])
+            .await
+            .unwrap();
+        assert_eq!(
+            s.due_owed(at).await.unwrap().len(),
+            1,
+            "and the moment itself is still said"
         );
     }
 
@@ -1736,7 +1777,7 @@ mod tests {
 
     #[tokio::test]
     async fn open_due_for_artifact_reads_a_snooze_as_the_rows_own_instant() {
-        // The pane renders `snoozed_until.or(at)`, so ordering must use the same instant.
+        // The pane renders `effective()`, so ordering must use the same instant.
         let (s, aid) = store_with_artifact().await;
         let monday = s.insert_moment(&due(&aid, Some(1_000))).await.unwrap();
         let wednesday = s.insert_moment(&due(&aid, Some(3_000))).await.unwrap();

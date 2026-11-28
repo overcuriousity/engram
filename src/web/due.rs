@@ -230,8 +230,8 @@ async fn render(
         .into_iter()
         .take(if all { usize::MAX } else { BAND_ROWS })
         .map(|r: DueRow| {
-            // The effective instant, `COALESCE(snoozed_until, at)`, as `open_due`, the ladder and the pane use.
-            let eff = r.moment.snoozed_until.or(r.moment.at);
+            // The effective instant, as `open_due`, the ladder and the pane use.
+            let eff = r.moment.effective();
             DueView {
                 id: r.moment.id.clone(),
                 artifact_id: r.moment.artifact_id.clone(),
