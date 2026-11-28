@@ -104,18 +104,14 @@ pub async fn apply(core: &Core, corpus_id: &str, anchor_id: &str, j: &Judgement)
             // prompt's `Current local time`, which postdates the capture. A day-only `when` is
             // checked by day, as its `DEFAULT_HOUR` is ours.
             let now = core.clock.now();
-            let at = j
-                .when
-                .as_deref()
-                .and_then(|w| parse_stated(w, tz))
-                .filter(|s| {
-                    if s.timed {
-                        s.at > now
-                    } else {
-                        day_not_past(s.at, now, tz)
-                    }
-                })
-                .map(|s| s.at);
+            let stated = j.when.as_deref().and_then(|w| parse_stated(w, tz));
+            let ahead = stated.as_ref().is_some_and(|s| {
+                if s.timed {
+                    s.at > now
+                } else {
+                    day_not_past(s.at, now, tz)
+                }
+            });
             let valid_rule = j
                 .rule
                 .clone()
@@ -126,13 +122,15 @@ pub async fn apply(core: &Core, corpus_id: &str, anchor_id: &str, j: &Judgement)
                         false
                     }
                 });
-            // A date only the rule carries, anchored at the later of capture and clock: a rule with
-            // no date can never fire (`uncovered`) nor arm its successor (`complete_moment`).
-            let at = at.or_else(|| {
-                valid_rule
-                    .as_deref()
-                    .and_then(|r| first_occurrence(r, src.created_at.max(now), tz))
-            });
+            let at = match (stated, valid_rule.as_deref()) {
+                (Some(s), _) if ahead => Some(s.at),
+                // A start behind the clock rolls forward on the rule, keeping its hour and weekday.
+                (Some(s), Some(r)) => crate::core::moments::next_after_both(r, s.at, tz, None, now),
+                // A date only the rule carries, anchored at the later of capture and clock: a rule
+                // with no date can never fire (`uncovered`) nor arm its successor.
+                (None, Some(r)) => first_occurrence(r, src.created_at.max(now), tz),
+                _ => None,
+            };
             let rule = valid_rule
                 // A rule with one occurrence is the date `when` already carries, not a repetition.
                 .filter(|r| !single_occurrence(r));
@@ -327,10 +325,10 @@ pub(crate) fn parse_stated(s: &str, tz: chrono_tz::Tz) -> Option<Stated> {
         Some((head, off)) => {
             use chrono::TimeZone;
             let (n, timed) = naive(head)?;
-            Some(Stated {
-                at: off.from_local_datetime(&n).single()?.timestamp(),
-                timed,
-            })
+            let at = off.from_local_datetime(&n).single()?.timestamp();
+            // The range `resolve_local` holds the other arm to.
+            let spelled = crate::core::moments::YEAR_ONE..=crate::core::moments::END_OF_9999;
+            spelled.contains(&at).then_some(Stated { at, timed })
         }
         None => {
             let (n, timed) = naive(s)?;
@@ -882,6 +880,46 @@ mod tests {
             Some("FREQ=WEEKLY;BYDAY=FR"),
             "and it is still the repetition the note states"
         );
+    }
+
+    #[tokio::test]
+    async fn a_past_start_under_a_rule_keeps_its_hour_and_weekday() {
+        // Tuesday 2026-09-15T15:00Z; the note's series began on a Thursday at 18:30.
+        const TUESDAY: i64 = 1_789_484_400;
+        let mut core = test_core().await;
+        core.clock = crate::core::context::Clock::Fixed(TUESDAY);
+        core.synthesizer = Some(judged_core_reply(Judgement {
+            intent: Some("remind".into()),
+            when: Some("2026-09-03T18:30".into()),
+            rule: Some("FREQ=WEEKLY".into()),
+            events: vec![],
+        }));
+        let mut c = Capture::new("donnerstags um halb sieben zum training", "web");
+        c.metadata["tz"] = serde_json::Value::String("UTC".into());
+        core.ingest_capture(c).await.unwrap();
+        drain(&core).await;
+
+        let rows = core.store.open_due(0, i64::MAX).await.unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        use chrono::TimeZone;
+        let at = chrono_tz::UTC
+            .timestamp_opt(rows[0].moment.at.expect("dated"), 0)
+            .single()
+            .unwrap();
+        assert_eq!(
+            at.format("%Y-%m-%d %H:%M").to_string(),
+            "2026-09-17 18:30",
+            "the next Thursday at the stated time, not the day of capture at the default hour"
+        );
+    }
+
+    #[test]
+    fn a_when_with_an_offset_is_held_to_the_years_a_date_can_spell() {
+        let utc = chrono_tz::UTC;
+        assert_eq!(parse_local("+12000-01-01T09:00:00", utc), None);
+        assert_eq!(parse_local("+12000-01-01T09:00:00Z", utc), None);
+        assert_eq!(parse_local("+12000-01-01T09:00:00+02:00", utc), None);
+        assert!(parse_local("9999-12-31T09:00:00Z", utc).is_some());
     }
 
     #[tokio::test]
