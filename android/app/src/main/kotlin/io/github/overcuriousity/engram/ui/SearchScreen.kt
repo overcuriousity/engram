@@ -34,6 +34,8 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -56,6 +58,7 @@ import io.github.overcuriousity.engram.core.read.SearchPage
 import io.github.overcuriousity.engram.core.read.Status
 import io.github.overcuriousity.engram.doors.Intake
 import io.github.overcuriousity.engram.doors.Microphone
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.io.File
 import java.time.ZoneId
@@ -97,8 +100,13 @@ fun SearchScreen(
     var title by rememberSaveable { mutableStateOf("") }
     var note by rememberSaveable { mutableStateOf("") }
     var category by rememberSaveable { mutableStateOf("") }
-    var files by remember { mutableStateOf(listOf<Uri>()) }
+    // Saved as strings: a rotation, or the camera app taking the memory, must not drop what was staged.
+    var files by rememberSaveable(
+        stateSaver = listSaver<List<Uri>, String>(save = { it.map(Uri::toString) }, restore = { it.map(Uri::parse) }),
+    ) { mutableStateOf(listOf<Uri>()) }
     var queued by remember { mutableStateOf<String?>(null) }
+    // Said where the intake itself failed and nothing was kept.
+    var refused by remember { mutableStateOf<String?>(null) }
     // The claim about *this* text. Taken away with the capture, so the next
     // thing pasted into the same box is not stored as the same model answer.
     var keptFrom by rememberSaveable { mutableStateOf(fromAsk) }
@@ -136,7 +144,9 @@ fun SearchScreen(
     // TakePicture writes the full-resolution image the camera actually took.
     // TakePicturePreview, which this used, hands back the shutter thumbnail —
     // a photo of a page or a whiteboard came through too small to read or OCR.
-    var pending by remember { mutableStateOf<File?>(null) }
+    var pending by rememberSaveable(
+        stateSaver = Saver<File?, String>(save = { it?.path.orEmpty() }, restore = { p -> p.takeIf { it.isNotEmpty() }?.let(::File) }),
+    ) { mutableStateOf<File?>(null) }
     val photo = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
         val f = pending
         pending = null
@@ -191,10 +201,20 @@ fun SearchScreen(
         // The box is cleared here rather than when the intake returns, so the
         // surface is ready for the next thing at once and a slow queue write
         // cannot hand back a box that has been typed into since.
-        text = ""; title = ""; note = ""; files = emptyList(); asked = ""; keptFrom = null
+        text = ""; title = ""; note = ""; files = emptyList(); asked = ""; keptFrom = null; refused = null
         scope.launch {
-            queued = if (held.isNotEmpty()) Intake.uris(engram, held, ti, n ?: t.ifEmpty { null })
-            else Intake.text(engram, t, ti, n, from)
+            try {
+                queued = if (held.isNotEmpty()) Intake.uris(engram, held, ti, n ?: t.ifEmpty { null })
+                else Intake.text(engram, t, ti, n, from)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Nothing was kept, so it goes back into the box unless that has been typed into since.
+                if (text.isEmpty() && files.isEmpty()) {
+                    text = t; title = ti.orEmpty(); note = n.orEmpty(); files = held; keptFrom = from
+                }
+                refused = "Could not keep that · ${e.message ?: "the file could not be read"}"
+            }
         }
     }
 
@@ -256,6 +276,9 @@ fun SearchScreen(
                 style = MaterialTheme.typography.bodySmall,
                 color = if (words.wrong) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.tertiary,
             )
+        }
+        refused?.let {
+            Text(it, Modifier.padding(16.dp, 4.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
         }
         if (asked.isEmpty()) Idle(engram, doors, onArtifact, onCorpus) else Results(engram, asked, category, doors, onHit)
     }

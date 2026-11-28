@@ -5,7 +5,9 @@ import io.github.overcuriousity.engram.core.db.Kind
 import io.github.overcuriousity.engram.core.db.OutboxFile
 import io.github.overcuriousity.engram.core.db.OutboxRow
 import io.github.overcuriousity.engram.core.db.State
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -38,17 +40,20 @@ class Outbox(private val db: Db, private val dir: File, private val clock: () ->
     suspend fun enqueueFiles(files: List<Incoming>, title: String?, note: String?): String {
         val id = UUID.randomUUID().toString()
         val folder = File(dir, id)
-        val copied = try {
-            folder.mkdirs()
-            files.mapIndexed { i, f ->
-                val safe = f.name.replace(Regex("[^A-Za-z0-9._-]"), "_").ifEmpty { "file" }
-                val target = File(folder, "$i-$safe")
-                f.open().use { input -> target.outputStream().use { input.copyTo(it) } }
-                OutboxFile(id, target.path, f.name, f.mime)
+        // Off the caller's thread: a book-sized PDF copied on it froze the screen that kept it.
+        val copied = withContext(Dispatchers.IO) {
+            try {
+                folder.mkdirs()
+                files.mapIndexed { i, f ->
+                    val safe = f.name.replace(Regex("[^A-Za-z0-9._-]"), "_").ifEmpty { "file" }
+                    val target = File(folder, "$i-$safe")
+                    f.open().use { input -> target.outputStream().use { input.copyTo(it) } }
+                    OutboxFile(id, target.path, f.name, f.mime)
+                }
+            } catch (e: IOException) {
+                folder.deleteRecursively()
+                throw e
             }
-        } catch (e: IOException) {
-            folder.deleteRecursively()
-            throw e
         }
         val now = clock()
         // One transaction: a drain pass must never see the row without its files.
