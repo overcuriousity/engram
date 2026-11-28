@@ -949,6 +949,30 @@ CREATE TABLE IF NOT EXISTS moment_carries (
 );
 CREATE INDEX IF NOT EXISTS idx_moment_carries_step ON moment_carries(to_id, from_id);
 
+-- Moments a person set or acted on, put aside while a reprocess replaces the
+-- artifact under them. The rerun hands them back, under their own ids, onto
+-- the first passage it writes. A row a re-read would file again is not held.
+CREATE TABLE IF NOT EXISTS held_moments (
+  id            TEXT PRIMARY KEY,
+  corpus_id     TEXT NOT NULL REFERENCES corpora(id) ON DELETE CASCADE,
+  kind          TEXT NOT NULL,
+  at            INTEGER,
+  until         INTEGER,
+  tz            TEXT NOT NULL,
+  rule          TEXT,
+  source        TEXT NOT NULL,
+  span          TEXT,
+  done_at       INTEGER,
+  snoozed_until INTEGER,
+  notified_at   INTEGER,
+  moved_from    INTEGER,
+  moved_at      INTEGER,
+  series_id     TEXT,
+  origin_corpus_id TEXT,
+  created_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_held_moments_corpus ON held_moments(corpus_id);
+
 -- Where a reaped artifact's text goes. Never read by search, FTS, or the
 -- embedder; permanent by design — its purpose is that no reap verdict is
 -- ever wrong invisibly. `meta_json` snapshots what the stub no longer says:

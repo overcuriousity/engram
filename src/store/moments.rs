@@ -416,6 +416,96 @@ impl Store {
         Ok(res.rows_affected())
     }
 
+    /// One transaction, so a reprocess that fails half way has deleted nothing. Rows with a
+    /// history, or that no reading makes again, go to `held_moments`; the cascade takes the rest.
+    pub async fn forget_derived_rows(&self, corpus_id: &str) -> Result<u64> {
+        let now = super::now();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let held = sqlx::query!(
+            "INSERT INTO held_moments (id, corpus_id, kind, at, until, tz, rule, source, span,
+                                       done_at, snoozed_until, notified_at, moved_from, moved_at,
+                                       series_id, origin_corpus_id, created_at)
+             SELECT m.id, a.corpus_id, m.kind, m.at, m.until, m.tz, m.rule, m.source, m.span,
+                    m.done_at, m.snoozed_until, m.notified_at, m.moved_from, m.moved_at,
+                    m.series_id, m.origin_corpus_id, m.created_at
+               FROM moments m JOIN artifacts a ON a.id = m.artifact_id
+              WHERE a.corpus_id = ? AND a.provenance != 'note'
+                AND (m.source IN ('set', 'armed') OR m.done_at IS NOT NULL
+                     OR m.notified_at IS NOT NULL OR m.snoozed_until IS NOT NULL
+                     OR m.moved_at IS NOT NULL)",
+            corpus_id
+        )
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        sqlx::query!(
+            "DELETE FROM artifacts WHERE corpus_id = ? AND provenance != 'note'",
+            corpus_id
+        )
+        .execute(&mut *tx)
+        .await?;
+        // What is left is the note, which a rerun cannot reproduce and which needs a new vector.
+        sqlx::query!(
+            "UPDATE artifacts
+                SET embed_state = 'pending', embed_model = NULL, embed_rev = embed_rev + 1
+              WHERE corpus_id = ?",
+            corpus_id
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query!("DELETE FROM segments WHERE corpus_id = ?", corpus_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query!(
+            "UPDATE corpora
+                SET coverage = NULL, near_dupe_of = NULL, near_dupe_score = NULL, updated_at = ?
+              WHERE id = ?",
+            now,
+            corpus_id
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(held)
+    }
+
+    /// Hands back what `forget_derived_rows` put aside, onto the corpus's first live artifact.
+    /// With none to hang them on they stay held, for the next rerun.
+    pub async fn return_held_moments(&self, corpus_id: &str) -> Result<u64> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let anchor: Option<String> = sqlx::query_scalar!(
+            r#"SELECT id AS "id!" FROM artifacts
+                WHERE corpus_id = ? AND provenance != 'note'
+                  AND status = 'active' AND superseded_by IS NULL
+                ORDER BY segment_idx, ordinal LIMIT 1"#,
+            corpus_id
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(anchor) = anchor else {
+            return Ok(0);
+        };
+        let n = sqlx::query!(
+            "INSERT INTO moments (id, artifact_id, kind, at, until, tz, rule, source, span,
+                                  done_at, snoozed_until, notified_at, moved_from, moved_at,
+                                  series_id, origin_corpus_id, created_at)
+             SELECT id, ?, kind, at, until, tz, rule, source, span,
+                    done_at, snoozed_until, notified_at, moved_from, moved_at,
+                    series_id, origin_corpus_id, created_at
+               FROM held_moments WHERE corpus_id = ?",
+            anchor,
+            corpus_id
+        )
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        sqlx::query!("DELETE FROM held_moments WHERE corpus_id = ?", corpus_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(n)
+    }
+
     /// Undoes one `carry_moments(loser, winner)`: what it moved goes back, done or not, and
     /// the winner's own rows stay. A row that has since moved on is left where it is.
     pub async fn return_moments(&self, winner: &str, loser: &str) -> Result<u64> {

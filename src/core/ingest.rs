@@ -1444,29 +1444,23 @@ impl Core {
 
     /// What a rerun from `raw_text` has to forget first; shared by re-segment and re-read.
     async fn forget_derived_work(&self, id: &str) -> Result<()> {
-        // Except the note, which no rerun can reproduce; it is re-armed for a new vector here.
+        // Vectors first: an orphaned row is invisible, an orphaned vector is still found.
         self.vectors.delete_by_corpus(id).await?;
-        for c in self.store.artifacts_for_corpus(id).await? {
-            if c.provenance == crate::store::artifacts::Provenance::Note {
-                continue;
-            }
-            self.store.delete_artifact(&c.id).await?;
+        // Artifacts except the note, windows, coverage and the park, with a person's reminders
+        // put aside: `capture_verbatim` hands those back.
+        let held = self.store.forget_derived_rows(id).await?;
+        if held > 0 {
+            tracing::info!(corpus_id = id, held, "reminders put aside for the rerun");
         }
-        self.store.reset_embed_state(id).await?;
         self.store
             .rearm_idle_seq(Stage::Embed, "corpus", id, 0)
             .await?;
-        // Window rows are the segment job's memory; left behind, the rerun segments nothing.
-        self.store.clear_segments(id).await?;
-        // Reconcile reads no coverage as "settle never ran"; a stale value would hide a stuck
-        // rerun.
-        self.store.set_corpus_coverage(id, None).await?;
         // Window units outlive their rows and would carry their attempts into the rerun.
         self.store.delete_window_jobs(id).await?;
         // The title unit is armed once per corpus; an explicit reprocess may try again.
         self.store.delete_job(Stage::Title, id).await?;
-        // Reprocessing a parked capture lifts the park, or real work sits on the review queue.
-        self.store.set_near_dupe(id, None, None).await?;
+        // The earliest owed moment may have been one of those deleted or put aside.
+        self.store.rearm_remind().await?;
         Ok(())
     }
 
@@ -2583,6 +2577,93 @@ mod tests {
                 .is_none(),
             "the rerun carried the previous run's coverage, hiding it from the repair sweep"
         );
+    }
+
+    async fn live_artifact(core: &crate::core::Core, corpus_id: &str) -> String {
+        core.store
+            .artifacts_for_corpus(corpus_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|c| c.in_results())
+            .expect("a live artifact")
+            .id
+    }
+
+    #[tokio::test]
+    async fn reprocessing_keeps_a_reminder_set_by_hand_and_drops_one_it_can_read_again() {
+        use crate::store::moments::{Kind, NewMoment, Source};
+        let core = test_core().await;
+        let out = core
+            .ingest("Renew the passport at the town hall", "web", None)
+            .await
+            .unwrap();
+        crate::jobs::test_support::drain(&core).await;
+        let aid = live_artifact(&core, &out.id).await;
+        let at = core.clock.now() + 30 * 86_400;
+        let set = core
+            .edit_reminder(&aid, at, "Europe/Berlin", None)
+            .await
+            .unwrap();
+        core.store
+            .insert_moment(&NewMoment {
+                artifact_id: aid.clone(),
+                kind: Kind::Due,
+                at: Some(at + 86_400),
+                tz: "Europe/Berlin".into(),
+                rule: None,
+                source: Source::Classified,
+                span: None,
+                series_id: None,
+            })
+            .await
+            .unwrap();
+
+        core.reprocess(&out.id, Stage::Synthesize).await.unwrap();
+        crate::jobs::test_support::drain(&core).await;
+
+        let open = core.store.open_due(0, i64::MAX).await.unwrap();
+        assert_eq!(open.len(), 1, "the hand-set reminder alone: {open:?}");
+        assert_eq!(open[0].moment.id, set, "the same row, not a copy");
+        assert_eq!(open[0].moment.at, Some(at));
+        assert_eq!(open[0].moment.source, Source::Set);
+        assert_ne!(open[0].moment.artifact_id, aid, "on the rerun's artifact");
+        assert_eq!(
+            open[0].moment.artifact_id,
+            live_artifact(&core, &out.id).await
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reprocess_that_fails_half_way_deletes_nothing() {
+        let core = test_core().await;
+        let out = core
+            .ingest("Renew the passport at the town hall", "web", None)
+            .await
+            .unwrap();
+        crate::jobs::test_support::drain(&core).await;
+        let aid = live_artifact(&core, &out.id).await;
+        let at = core.clock.now() + 30 * 86_400;
+        let set = core
+            .edit_reminder(&aid, at, "Europe/Berlin", None)
+            .await
+            .unwrap();
+        // runtime: a trigger that exists only in this test.
+        sqlx::query(
+            "CREATE TRIGGER no_forgetting BEFORE DELETE ON segments
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .execute(&core.store.pool)
+        .await
+        .unwrap();
+
+        assert!(core.reprocess(&out.id, Stage::Synthesize).await.is_err());
+        assert!(
+            core.store.get_artifact(&aid).await.is_ok(),
+            "the artifact went although its windows could not be cleared"
+        );
+        let m = core.store.moment(&set).await.unwrap();
+        assert!(m.is_some(), "and its reminder with it");
     }
 
     #[tokio::test]

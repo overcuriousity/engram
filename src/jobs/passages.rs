@@ -239,6 +239,11 @@ pub async fn capture_verbatim(core: &Core, corpus_id: &str) -> Result<()> {
             .await?;
     }
 
+    // What a reprocess put aside goes onto the first passage; a promotion carries it on.
+    if core.store.return_held_moments(corpus_id).await? > 0 {
+        core.store.rearm_remind().await?;
+    }
+
     if src.title_hint.is_none()
         && let Some(t) = derive_title(&src.raw_text)
     {
