@@ -308,3 +308,28 @@ jobs:
             --prerelease \
             --notes-file notes.md \
             dist/*.tar.gz dist/*.apk dist/install.sh dist/SHA256SUMS
+
+      # The stamp goes back to master, so the next release's notes are its own and not the whole
+      # section again. After the release, and never failing it: where master has moved on under
+      # the same lines, or refuses the push, the next notes repeat these and nothing else is lost.
+      # A push by this token starts no workflow, so this does not release itself.
+      - name: Commit the stamped changelog to master
+        run: |
+          set -euo pipefail
+          v="${{ needs.version.outputs.version }}"
+          if grep -qx 'No user-visible changes.' notes.md; then
+            echo "the section was empty; nothing to stamp"
+            exit 0
+          fi
+          sh scripts/reopen-changelog.sh "$v"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add CHANGELOG.md
+          git commit -m "chore(changelog): $v [skip ci]"
+          git fetch origin master
+          if git rebase origin/master && git push origin HEAD:master; then
+            echo "CHANGELOG.md on master names $v"
+          else
+            git rebase --abort 2> /dev/null || true
+            echo "::warning::the stamped changelog did not reach master; the next release's notes will repeat this one's"
+          fi
