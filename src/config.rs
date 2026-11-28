@@ -1715,6 +1715,15 @@ pub struct LocalConfig {
     pub password_hash: String,
 }
 
+/// Every key that holds a list, for `Config::split_lists`.
+const LIST_KEYS: &[&str] = &[
+    "server.trusted_proxies",
+    "infer.rerank.apply",
+    "auth.oidc.scopes",
+    "auth.oidc.allowed_subs",
+    "auth.oidc.allowed_groups",
+];
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("config: {0}")]
@@ -1732,12 +1741,9 @@ impl Config {
             builder = builder.add_source(config::File::with_name("config").required(false));
         }
         let raw = builder
-            .add_source(
-                config::Environment::with_prefix("ENGRAM")
-                    .separator("__")
-                    .list_separator(","),
-            )
+            .add_source(config::Environment::with_prefix("ENGRAM").separator("__"))
             .build()?;
+        let raw = Self::split_lists(raw)?;
         let raw = Self::read_secret_files(raw)?;
         Self::refuse_removed_keys(&raw)?;
         let mut cfg: Config = raw.clone().try_deserialize()?;
@@ -1755,6 +1761,27 @@ impl Config {
 
     /// `ENGRAM__A__B_FILE=/path` sets `a.b` to that file's contents, and any
     /// string value `file:///path` is replaced by the contents of `/path`.
+    /// A variable is one string, so a list set from the environment is comma-separated. Done
+    /// here for the keys that are lists: the `config` crate's `list_separator` acts only with
+    /// `try_parsing`, which would also read a numeric secret as a number.
+    fn split_lists(raw: config::Config) -> Result<config::Config, ConfigError> {
+        let mut builder = config::Config::builder().add_source(raw.clone());
+        for key in LIST_KEYS {
+            // An array from the file is not a string, and is left as it is.
+            let Ok(joined) = raw.get_string(key) else {
+                continue;
+            };
+            let items: Vec<String> = joined
+                .split(',')
+                .map(str::trim)
+                .filter(|i| !i.is_empty())
+                .map(String::from)
+                .collect();
+            builder = builder.set_override(*key, items)?;
+        }
+        Ok(builder.build()?)
+    }
+
     fn read_secret_files(raw: config::Config) -> Result<config::Config, ConfigError> {
         fn read(path: &str, key: &str) -> Result<String, ConfigError> {
             std::fs::read_to_string(path)
@@ -3373,6 +3400,41 @@ mode = "off"
             let cfg = Config::load(Some(&p)).unwrap();
             assert_eq!(cfg.infer.embed.dim, 768);
         });
+    }
+
+    #[test]
+    fn a_list_set_from_the_environment_is_split_on_commas() {
+        let _guard = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(&dir, MINIMAL);
+        temp_env::with_var(
+            "ENGRAM__SERVER__TRUSTED_PROXIES",
+            Some("10.0.0.1, 10.0.0.2"),
+            || {
+                let cfg = Config::load(Some(&p)).expect("a list in one variable stops start-up");
+                assert_eq!(cfg.server.trusted_proxies, ["10.0.0.1", "10.0.0.2"]);
+            },
+        );
+        // A secret that reads as a number stays the string it was written as.
+        temp_env::with_var("ENGRAM__VECTOR__API_KEY", Some("007,008"), || {
+            let cfg = Config::load(Some(&p)).unwrap();
+            assert_eq!(cfg.vector.api_key.as_deref(), Some("007,008"));
+        });
+    }
+
+    #[test]
+    fn every_list_in_the_config_can_be_set_from_the_environment() {
+        let src = include_str!("config.rs");
+        let fields = src
+            .lines()
+            .filter(|l| l.trim_start().starts_with("pub ") && l.contains(": Vec<"))
+            .filter(|l| !l.contains("&'static"))
+            .count();
+        assert_eq!(
+            fields,
+            LIST_KEYS.len(),
+            "a list field was added without its key in LIST_KEYS, or the other way round"
+        );
     }
 
     #[test]
