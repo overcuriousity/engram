@@ -576,24 +576,30 @@ pub(crate) async fn source_rows(
     merged_id: &str,
     roots: &[String],
 ) -> Vec<SourceRow> {
-    let mut sources = Vec::new();
-    for rid in roots {
-        // A deleted source leaves no row (the `orphaned` flag says so); the self guard covers older bases.
-        if rid == merged_id {
-            continue;
-        }
-        if let Ok(r) = store.get_artifact(rid).await {
-            let label = row_label(&r);
-            sources.push(SourceRow {
+    // One read for the whole list; a deleted source leaves no row (the `orphaned` flag says so).
+    let held: std::collections::HashMap<String, crate::store::artifacts::Chunk> = store
+        .artifacts_by_ids(roots)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| (c.id.clone(), c))
+        .collect();
+    roots
+        .iter()
+        // The self guard covers older bases.
+        .filter(|rid| rid.as_str() != merged_id)
+        .filter_map(|rid| held.get(rid))
+        .map(|r| {
+            let label = row_label(r);
+            SourceRow {
                 corpus_id: r.corpus_id.clone().unwrap_or_default(),
                 title: label.text,
                 named: label.named,
-                subtitle: row_subtitle(&r),
-                id: r.id,
-            });
-        }
-    }
-    sources
+                subtitle: row_subtitle(r),
+                id: r.id.clone(),
+            }
+        })
+        .collect()
 }
 
 /// Long enough for a real vocabulary, short enough that the row stays a row.

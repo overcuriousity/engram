@@ -217,7 +217,16 @@ pub(crate) async fn facts(tenant: &Tenant, date: &str, tz: Tz) -> Result<Day, Er
 
     let searches = store.events_between(from, to).await?;
     let mut sittings = vec![];
-    for p in store.pursuits_between(from, to).await? {
+    let pursuits = store.pursuits_between(from, to).await?;
+    // Every opened artifact of the day in one read, not one per row.
+    let opened_ids: Vec<String> = pursuits.iter().flat_map(|p| p.sources.clone()).collect();
+    let held: std::collections::HashMap<String, crate::store::artifacts::Chunk> = store
+        .artifacts_by_ids(&opened_ids)
+        .await?
+        .into_iter()
+        .map(|c| (c.id.clone(), c))
+        .collect();
+    for p in pursuits {
         let end = p.closed_at.unwrap_or(p.opened_at);
         let n = searches
             .iter()
@@ -226,8 +235,8 @@ pub(crate) async fn facts(tenant: &Tenant, date: &str, tz: Tz) -> Result<Day, Er
             .max(p.queries.len());
         let mut opened = vec![];
         for aid in &p.sources {
-            if let Ok(a) = store.get_artifact(aid).await {
-                let label = crate::web::ui::row_label(&a);
+            if let Some(a) = held.get(aid) {
+                let label = crate::web::ui::row_label(a);
                 opened.push(Opened {
                     id: aid.clone(),
                     label: label.text,
