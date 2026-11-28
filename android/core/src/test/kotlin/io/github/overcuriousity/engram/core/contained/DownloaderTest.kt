@@ -67,6 +67,14 @@ class DownloaderTest {
         assertEquals("bytes=70000-", server.takeRequest().headers["Range"])
     }
 
+    @Test fun aDownloadThatFinishedButWasNeverCheckedIsNotFetchedAgain() = runTest {
+        dir.mkdirs(); part.writeBytes(body)
+        val f = loader.fetch(model)
+        assertArrayEquals(body, f.readBytes())
+        assertFalse(part.exists())
+        assertEquals("nothing was asked of the server", 0, server.requestCount)
+    }
+
     @Test fun aServerThatIgnoresRangeIsReadFromTheStart() = runTest {
         dir.mkdirs(); part.writeBytes(body.copyOf(70_000))
         server.enqueue(MockResponse.Builder().code(200).body(bytes(body)).build())
