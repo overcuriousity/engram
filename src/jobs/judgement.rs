@@ -1052,6 +1052,91 @@ mod tests {
         assert_eq!(rows[0].moment.at, None);
     }
 
+    /// Keeps the clock each judged call was handed.
+    struct ClockWatcher(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl Synthesizer for ClockWatcher {
+        async fn segment(
+            &self,
+            input: SegmentInput<'_>,
+        ) -> crate::error::Result<Vec<ProposedArtifact>> {
+            Ok(vec![ProposedArtifact {
+                text: input.core.to_string(),
+                title: Some("watched".into()),
+                tags: vec![],
+                corpus_lines: None,
+                caveats: vec![],
+            }])
+        }
+        async fn segment_judged(
+            &self,
+            input: SegmentInput<'_>,
+        ) -> crate::error::Result<SegmentReply> {
+            if let Some(ask) = input.judge {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(ask.now_local.clone());
+            }
+            Ok(SegmentReply {
+                artifacts: self.segment(input).await?,
+                judgement: Some(Judgement {
+                    intent: Some("remind".into()),
+                    when: Some("2099-09-04T13:45".into()),
+                    rule: None,
+                    events: vec![],
+                }),
+            })
+        }
+        fn budget(&self) -> SynthesisBudget {
+            FAKE_BUDGET
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reminder_asked_for_again_is_read_against_the_day_it_was_asked() {
+        let mut core = test_core().await;
+        let watcher = std::sync::Arc::new(ClockWatcher(std::sync::Mutex::new(Vec::new())));
+        core.synthesizer = Some(watcher.clone());
+        let capture = || {
+            let mut c = Capture::new("remind me tomorrow to water the plants", "web");
+            c.metadata["intent"] = serde_json::Value::String("remind".into());
+            c.metadata["tz"] = serde_json::Value::String("UTC".into());
+            c
+        };
+        let out = core.ingest_capture(capture()).await.unwrap();
+        drain(&core).await;
+        // runtime: the capture is made a month old for this test.
+        sqlx::query("UPDATE corpora SET created_at = created_at - 30 * 86400 WHERE id = ?")
+            .bind(&out.id)
+            .execute(&core.store.pool)
+            .await
+            .unwrap();
+
+        let again = core.ingest_capture(capture()).await.unwrap();
+        assert!(again.duplicate);
+        drain(&core).await;
+
+        use chrono::TimeZone;
+        let today = chrono_tz::UTC
+            .timestamp_opt(core.clock.now(), 0)
+            .single()
+            .unwrap()
+            .format("%Y-%m-%d")
+            .to_string();
+        let seen = watcher
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let last = seen.last().expect("the second request was read");
+        assert!(
+            last.starts_with(&today),
+            "tomorrow is counted from the day it was asked, not from a month ago: {seen:?}"
+        );
+    }
+
     #[tokio::test]
     async fn a_door_that_says_remind_me_outranks_a_model_that_says_otherwise() {
         for answered in ["none", "anything else"] {

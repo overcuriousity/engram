@@ -523,6 +523,7 @@ impl Core {
                 self.ask_the_judged_read_for_a_reminder(&existing.id)
                     .await?;
             }
+            self.bring_back_what_was_thrown_away(&existing).await?;
             self.close_the_gap_this_answered(&existing.id, &c.metadata);
             return Ok(IngestOutcome::existing(&existing));
         }
@@ -754,6 +755,7 @@ impl Core {
         let hash = content_hash(&bytes);
         if let Some(existing) = self.store.find_by_hash(&hash).await? {
             tracing::info!(corpus_id = %existing.id, "duplicate PDF, returning existing source");
+            self.bring_back_what_was_thrown_away(&existing).await?;
             return Ok(IngestOutcome::existing(&existing));
         }
 
@@ -841,6 +843,7 @@ impl Core {
         let hash = content_hash(&bytes);
         if let Some(existing) = self.store.find_by_hash(&hash).await? {
             tracing::info!(corpus_id = %existing.id, "duplicate image, returning existing source");
+            self.bring_back_what_was_thrown_away(&existing).await?;
             return Ok(IngestOutcome::existing(&existing));
         }
         // Decoding is synchronous pixel work, so it runs blocking, under a permit taken before it
@@ -1479,11 +1482,40 @@ impl Core {
         });
     }
 
+    /// "Already stored" has to be true of what a search finds: the same bytes again take their
+    /// artifacts out of Trash, and are read again where the Trash was emptied over them.
+    async fn bring_back_what_was_thrown_away(&self, existing: &Corpus) -> Result<()> {
+        let rows = self.store.artifacts_for_corpus(&existing.id).await?;
+        let own = |c: &&crate::store::artifacts::Chunk| {
+            c.provenance != crate::store::artifacts::Provenance::Note
+        };
+        if rows.iter().filter(own).count() == 0 {
+            if existing.status == CorpusStatus::Ready && !existing.raw_text.trim().is_empty() {
+                tracing::info!(corpus_id = %existing.id, "stored with nothing left of it; reading it again");
+                self.reprocess(&existing.id, Stage::Synthesize).await?;
+            }
+            return Ok(());
+        }
+        if rows
+            .iter()
+            .filter(own)
+            .all(|c| c.status == ArtifactStatus::Trashed)
+        {
+            for c in rows.iter().filter(own) {
+                self.restore_artifact(&c.id).await?;
+            }
+            tracing::info!(corpus_id = %existing.id, "captured again; taken out of Trash");
+        }
+        Ok(())
+    }
+
     async fn ask_the_judged_read_for_a_reminder(&self, corpus_id: &str) -> Result<()> {
         let src = self.store.get_corpus(corpus_id).await?;
         let mut meta = src.metadata.clone();
         let intent = crate::core::moments::Intent::Remind;
         meta["intent"] = serde_json::Value::String(intent.as_str().to_string());
+        // The judged read counts "tomorrow" from this request, not from the first capture.
+        meta["intent_at"] = serde_json::Value::from(self.clock.now());
         crate::core::moments::allow_intent(&mut meta, intent);
         self.store.set_corpus_metadata(corpus_id, &meta).await?;
         let windows = self.store.segments_for_corpus(corpus_id).await?;
@@ -2664,6 +2696,57 @@ mod tests {
         );
         let m = core.store.moment(&set).await.unwrap();
         assert!(m.is_some(), "and its reminder with it");
+    }
+
+    #[tokio::test]
+    async fn capturing_text_that_sits_in_trash_takes_it_out_again() {
+        let core = test_core().await;
+        let text = "The spare key is with the neighbour at number nine";
+        let out = core.ingest(text, "web", None).await.unwrap();
+        crate::jobs::test_support::drain(&core).await;
+        // Every row, as a trashed artifact frees the passage it replaced.
+        for c in core.store.artifacts_for_corpus(&out.id).await.unwrap() {
+            core.trash_artifact(&c.id).await.unwrap();
+        }
+        let held = core.store.artifacts_for_corpus(&out.id).await.unwrap();
+        assert!(held.iter().all(|c| !c.in_results()), "{held:?}");
+
+        let again = core.ingest(text, "web", None).await.unwrap();
+        assert!(again.duplicate);
+        assert_eq!(again.id, out.id);
+        let held = core.store.artifacts_for_corpus(&out.id).await.unwrap();
+        assert!(
+            held.iter().any(|c| c.in_results()),
+            "told it is already stored, and nothing of it can be found: {held:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn capturing_text_whose_artifacts_were_purged_reads_it_again() {
+        let core = test_core().await;
+        let text = "The spare key is with the neighbour at number nine";
+        let out = core.ingest(text, "web", None).await.unwrap();
+        crate::jobs::test_support::drain(&core).await;
+        for c in core.store.artifacts_for_corpus(&out.id).await.unwrap() {
+            core.trash_artifact(&c.id).await.unwrap();
+        }
+        core.purge_trash(-1).await.unwrap();
+        assert!(
+            core.store
+                .artifacts_for_corpus(&out.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let again = core.ingest(text, "web", None).await.unwrap();
+        assert!(again.duplicate);
+        crate::jobs::test_support::drain(&core).await;
+        let held = core.store.artifacts_for_corpus(&out.id).await.unwrap();
+        assert!(
+            held.iter().any(|c| c.in_results()),
+            "already stored, with nothing left of it: {held:?}"
+        );
     }
 
     #[tokio::test]
