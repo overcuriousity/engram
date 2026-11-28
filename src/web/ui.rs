@@ -1105,7 +1105,9 @@ fn disambiguate_labels(rows: &mut [QueueRow]) {
 
 async fn queue_fragment(tenant: Tenant) -> UiResult<Response> {
     let mut rows = Vec::new();
-    let corpora = tenant.core.store.list_corpora(10, 0).await?;
+    // Summaries: this fragment is refreshed on every queue event, and a source's whole text
+    // is megabytes it only ever reads the opening of.
+    let corpora = tenant.core.store.list_corpus_summaries(None, 10).await?;
     // Asked once per page (a three-way join on a polled fragment); failure is the empty map.
     let covered = tenant
         .core
@@ -1134,8 +1136,8 @@ async fn queue_fragment(tenant: Tenant) -> UiResult<Response> {
                 .unwrap_or_else(|| "—".into()),
             low_coverage,
             // Until synthesis names it, a capture is called by its opening words; `unnamed` says a name is coming.
-            opening: markdown::snippet(&s.raw_text, 60),
-            label: corpus_label(s.title_hint.clone(), &s.raw_text, &s.origin),
+            opening: markdown::snippet(&s.opening, 60),
+            label: corpus_label(s.title_hint.clone(), &s.opening, &s.origin),
             unnamed: s.title_hint.is_none() && in_flight,
             in_flight,
             settled: matches!(s.status, CorpusStatus::Ready),
