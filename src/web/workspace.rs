@@ -1807,6 +1807,7 @@ mod tests {
                 created_at: 1_767_139_200,
                 other_id: "b2".into(),
                 other_title: Some("Retention, revised".into()),
+                other_opening: String::new(),
                 other_created_at: 1_767_225_600,
                 detail: Some("30 days there, 14 here".into()),
             }],

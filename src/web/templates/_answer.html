@@ -16,7 +16,7 @@
   {% endif %}
   {# Both sides were cited and both readings given; neither is picked. #}
   {% for d in disagreements %}
-  <div class="oc-notice oc-notice--warning" role="status">{{ warn }}<span class="oc-notice__text">your notes disagree: {{ d.other_title.as_deref().unwrap_or("another note") }}{% if let Some(x) = d.detail %} · {{ x }}{% endif %}</span></div>
+  <div class="oc-notice oc-notice--warning" role="status">{{ warn }}<span class="oc-notice__text">your notes disagree: {{ d.other_name() }}{% if let Some(x) = d.detail %} · {{ x }}{% endif %}</span></div>
   {% endfor %}
   {% if dropped > 0 %}
   <div class="oc-notice oc-notice--warning" role="status">{{ warn }}<span class="oc-notice__text">{{ dropped }} more excerpt{% if dropped != 1 %}s{% endif %} did not fit</span></div>

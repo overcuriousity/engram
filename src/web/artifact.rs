@@ -348,13 +348,13 @@ pub(crate) async fn about(
     let tag = match core.store.integration_of(&c.id).await? {
         Some(i) => Some(match i.tag {
             crate::store::integrations::Tag::Novel => {
-                "When it arrived, nothing in the base was near it.".to_string()
+                "Novel on arrival · nothing near it".to_string()
             }
             crate::store::integrations::Tag::Known => format!(
-                "When it arrived, the base already held something like it{}.",
+                "Known on arrival{}",
                 i.nearest_id
                     .as_deref()
-                    .map(|n| format!(" ({})", crate::web::insights::short(n)))
+                    .map(|n| format!(" · near {}", crate::web::insights::short(n)))
                     .unwrap_or_default()
             ),
         }),

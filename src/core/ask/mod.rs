@@ -484,7 +484,7 @@ impl Core {
                         None => format!(
                             "another note, \"{}\" ({}), not among these excerpts, states this \
                              differently{detail}",
-                            d.other_title.as_deref().unwrap_or("untitled"),
+                            d.other_name(),
                             crate::fmt::fmt_day(d.other_created_at),
                         ),
                     });
@@ -2591,6 +2591,7 @@ mod tests {
                     created_at: 1_767_225_600,
                     other_id: other.into(),
                     other_title: Some(other_title.into()),
+                    other_opening: String::new(),
                     other_created_at: 1_772_366_400,
                     detail: Some("30 days there, 14 here".into()),
                 }],

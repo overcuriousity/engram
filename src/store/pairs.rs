@@ -167,8 +167,23 @@ pub struct Disagreement {
     pub created_at: i64,
     pub other_id: String,
     pub other_title: Option<String>,
+    /// The other note's own first words, for one that has no title. Defaulted for older rows.
+    #[serde(default)]
+    pub other_opening: String,
     pub other_created_at: i64,
     pub detail: Option<String>,
+}
+
+impl Disagreement {
+    /// The other note by its title, else by its own opening. The stand-in is for a row
+    /// serialized before the opening was kept.
+    pub fn other_name(&self) -> String {
+        let name = crate::web::notice::name_of(self.other_title.as_deref(), &self.other_opening);
+        if name.is_empty() {
+            return "another note".into();
+        }
+        name
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -768,7 +783,9 @@ impl Store {
         let mut q = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT p.a_id, p.b_id, p.detail,
                     a.title AS a_title, a.created_at AS a_created,
-                    b.title AS b_title, b.created_at AS b_created
+                    substr(a.text, 1, 200) AS a_open,
+                    b.title AS b_title, b.created_at AS b_created,
+                    substr(b.text, 1, 200) AS b_open
                FROM artifact_pairs p
                JOIN artifacts a ON a.id = p.a_id
                JOIN artifacts b ON b.id = p.b_id
@@ -795,6 +812,7 @@ impl Store {
                     created_at: r.get("a_created"),
                     other_id: b_id.clone(),
                     other_title: r.get("b_title"),
+                    other_opening: r.get("b_open"),
                     other_created_at: r.get("b_created"),
                     detail: detail.clone(),
                 });
@@ -805,6 +823,7 @@ impl Store {
                     created_at: r.get("b_created"),
                     other_id: a_id,
                     other_title: r.get("a_title"),
+                    other_opening: r.get("a_open"),
                     other_created_at: r.get("a_created"),
                     detail,
                 });
@@ -1571,6 +1590,11 @@ mod tests {
         assert_eq!(from_a.detail.as_deref(), Some("30 days there, 14 here"));
         let from_b = got.iter().find(|d| d.artifact_id == b).unwrap();
         assert_eq!(from_b.other_id, a);
+        assert_eq!(
+            (from_a.other_name(), from_b.other_name()),
+            ("two".to_string(), "one".to_string()),
+            "a note with no title is called by its own words"
+        );
 
         assert_eq!(
             s.open_contradictions(std::slice::from_ref(&a))

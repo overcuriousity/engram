@@ -238,17 +238,14 @@ pub(crate) fn fate_echo(
     if !core.synthesizes() {
         return IntentEchoTemplate {
             kind: "stored as written",
-            detail: "no synthesizer is configured on this base; what you capture is kept \
-                     verbatim and found by meaning"
-                .into(),
+            detail: "no synthesizer configured · kept verbatim, found by meaning".into(),
         };
     }
     // No budget means this base stores the text and rewrites nothing.
     let Some(budget) = crate::jobs::synthesize::segment_budget(core, lang) else {
         return IntentEchoTemplate {
             kind: "stored as written",
-            detail: "the synthesizer's context is too small to rewrite anything on this                      base; what you capture is kept verbatim"
-                .into(),
+            detail: "synthesizer context too small to rewrite · kept verbatim".into(),
         };
     };
     let budget = budget.max(1);
@@ -714,15 +711,13 @@ fn offer_view(o: crate::core::recommend::Offer, snippet: String) -> OfferView {
     OfferView {
         // A sentence, not a rung name; the signals are in Details.
         rung: match o.rung {
-            Rung::Pattern => {
-                "Offered because you tend to open things like this around now — like".to_string()
-            }
-            Rung::Similar => "Offered because it is like what you opened".to_string(),
+            Rung::Pattern => "Pattern · opened around this time, like".to_string(),
+            Rung::Similar => "Similar · like what you opened".to_string(),
             // The undecayed count in words: nobody reads a weight of 1.9 as twice.
             Rung::Tentative => match o.events {
-                0 | 1 => "Offered on one earlier occasion like this —".to_string(),
-                2 => "Offered on two earlier occasions like this —".to_string(),
-                n => format!("Offered on {n} earlier occasions like this —"),
+                0 | 1 => "Tentative · one earlier occasion like this —".to_string(),
+                2 => "Tentative · two earlier occasions like this —".to_string(),
+                n => format!("Tentative · {n} earlier occasions like this —"),
             },
             // Nothing about the situation produced it, so nothing is claimed.
             Rung::Random => String::new(),
@@ -731,15 +726,11 @@ fn offer_view(o: crate::core::recommend::Offer, snippet: String) -> OfferView {
         // In the zone it happened in.
         when: o
             .at
-            .map(|at| {
-                let t = crate::core::context::local_time(at, o.at_tz.as_deref(), None);
-                format!(
-                    "{:02}.{:02}., {:02}:{:02}",
-                    t.day,
-                    t.month,
-                    t.hour as u32,
-                    ((t.hour % 1.0) * 60.0).round() as u32
-                )
+            .and_then(|at| {
+                use chrono::TimeZone;
+                let zone = crate::core::moments::zone(o.at_tz.as_deref());
+                let local = zone.timestamp_opt(at, 0).single()?;
+                Some(local.format("%Y-%m-%d %H:%M").to_string())
             })
             .unwrap_or_default(),
         // The rung rides on the link, the only place it still exists; every rung, the random one included.
@@ -1039,10 +1030,7 @@ pub(crate) fn render_hit(
             .iter()
             .map(|d| DisagreementRow {
                 other_id: d.other_id.clone(),
-                other_title: d
-                    .other_title
-                    .clone()
-                    .unwrap_or_else(|| "another note".into()),
+                other_title: d.other_name(),
                 day: crate::fmt::fmt_day(d.other_created_at),
                 detail: d.detail.clone(),
             })
@@ -2656,7 +2644,9 @@ mod tests {
         )
         .await;
         assert!(
-            body.contains("Offered because"),
+            ["Pattern ·", "Similar ·", "Tentative ·"]
+                .iter()
+                .any(|term| body.contains(term)),
             "no reason line at all: {body}"
         );
         assert!(body.contains(r#"<div class="muted offer-why">"#), "{body}");
@@ -2682,7 +2672,7 @@ mod tests {
             !body.contains("offer-why"),
             "the card explains nothing: {body}"
         );
-        assert!(!body.contains("Offered because"), "{body}");
+        assert!(!body.contains("Similar ·"), "{body}");
         assert!(
             body.contains(r#"data-rec-rung="random""#),
             "the browser cannot say what it was shown: {body}"
@@ -5694,6 +5684,7 @@ mod tests {
                 created_at: 1_767_139_200,
                 other_id: "b2".into(),
                 other_title: Some("Backup policy".into()),
+                other_opening: "The later backup plan".into(),
                 other_created_at: 1_767_225_600,
                 detail: Some("30 days there, 14 here".into()),
             }],

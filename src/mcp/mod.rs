@@ -135,7 +135,7 @@ pub fn format_search_results(
 fn disagreement_line(d: &crate::store::pairs::Disagreement) -> String {
     format!(
         "Disagrees with \"{}\" ({}){}",
-        d.other_title.as_deref().unwrap_or("another note"),
+        d.other_name(),
         crate::fmt::fmt_day(d.other_created_at),
         d.detail
             .as_deref()
@@ -768,7 +768,7 @@ fn format_answer(a: &crate::core::ask::AskResponse) -> String {
             .unwrap_or("a note");
         out.push_str(&format!(
             "\n\n_Your notes disagree: \"{this}\" and \"{}\" ({}){}._",
-            d.other_title.as_deref().unwrap_or("another note"),
+            d.other_name(),
             crate::fmt::fmt_day(d.other_created_at),
             d.detail
                 .as_deref()
@@ -1172,6 +1172,7 @@ mod tests {
             created_at: 1_772_280_000,
             other_id: other.into(),
             other_title: Some("Backup schedule (2025)".into()),
+            other_opening: String::new(),
             // Midday UTC, so the day reads the same in any zone.
             other_created_at: 1_772_366_400,
             detail: Some("one says nightly, the other weekly".into()),
@@ -1194,7 +1195,18 @@ mod tests {
         let mut h = search_hit(Some("Backup schedule"), "Backups run nightly.");
         let mut d = disagreement("a", "b");
         d.other_title = None;
+        d.other_opening = "Backups run weekly on Sunday night at two".into();
         d.detail = None;
+        h.disagrees_with = vec![d.clone()];
+        let out = format_search_results(&[h.clone()], None);
+        assert!(
+            out.contains(&format!(
+                "Disagrees with \"Backups run weekly on Sunday night…\" ({day})\n"
+            )),
+            "a note with no title is named by its own words: {out}"
+        );
+        // A row saved before the opening was kept has neither.
+        d.other_opening = String::new();
         h.disagrees_with = vec![d];
         let out = format_search_results(&[h], None);
         assert!(
