@@ -1736,6 +1736,10 @@ mod tests {
             "the client counts from the snooze, not from the original: {html}"
         );
         assert!(
+            html.contains("sse:resync"),
+            "a browser that was away never refetches the band: {html}"
+        );
+        assert!(
             !html.contains(&format!(r#"data-due-at="{at}""#)),
             "and never from the original: {html}"
         );

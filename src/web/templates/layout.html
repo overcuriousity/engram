@@ -19,7 +19,7 @@
   <link rel="stylesheet" href="{{ crate::web::assets::url("app.css") }}">
   <script src="{{ crate::web::assets::url("vendor/htmx.min.js") }}" defer></script>
   <script src="{{ crate::web::assets::url("vendor/htmx-ext-sse.js") }}" defer></script>
-  {%- for m in ["prefs", "notices", "dialog", "menu", "keys", "copy", "busy", "live", "rows", "decide"] %}
+  {%- for m in ["prefs", "notices", "dialog", "menu", "keys", "copy", "busy", "decide"] %}
   <script type="module" src="{{ crate::web::assets::url(&format!("js/{m}.js")) }}"></script>
   {%- endfor %}
   <script src="{{ crate::web::assets::url("app.js") }}" defer></script>

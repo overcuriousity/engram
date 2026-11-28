@@ -63,16 +63,21 @@ impl Live {
     }
 }
 
-/// A client that falls behind gets `resync`, so it refetches instead of missing a change.
-pub fn sse_response(rx: broadcast::Receiver<LiveEvent>) -> Response {
-    let stream = BroadcastStream::new(rx).map(|item| {
+/// A client that falls behind gets `resync`, so it refetches instead of missing a change, and
+/// so does one that comes back: nothing is replayed for the time it was away. Every event has
+/// an id, which is what makes the browser send `Last-Event-ID` when it reconnects.
+pub fn sse_response(rx: broadcast::Receiver<LiveEvent>, reconnecting: bool) -> Response {
+    // EventSource drops an event with no data line.
+    let frame = |name: &'static str| Event::default().event(name).id("-").data("-");
+    let first = reconnecting.then(|| Ok::<_, Infallible>(frame("resync")));
+    let changes = BroadcastStream::new(rx).map(move |item| {
         let name = match item {
             Ok(e) => e.name(),
             Err(BroadcastStreamRecvError::Lagged(_)) => "resync",
         };
-        // EventSource drops an event with no data line.
-        Ok::<_, Infallible>(Event::default().event(name).data("-"))
+        Ok::<_, Infallible>(frame(name))
     });
+    let stream = tokio_stream::iter(first).chain(changes);
     let mut res = Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response();
@@ -83,8 +88,9 @@ pub fn sse_response(rx: broadcast::Receiver<LiveEvent>) -> Response {
     res
 }
 
-pub async fn live(tenant: crate::tenants::Tenant) -> Response {
-    sse_response(tenant.core.live.subscribe())
+pub async fn live(tenant: crate::tenants::Tenant, headers: axum::http::HeaderMap) -> Response {
+    let reconnecting = headers.contains_key("last-event-id");
+    sse_response(tenant.core.live.subscribe(), reconnecting)
 }
 
 #[cfg(test)]
@@ -105,13 +111,34 @@ mod tests {
     #[tokio::test]
     async fn a_queue_change_reaches_a_subscriber_as_an_event_with_a_data_line() {
         let live = Live::default();
-        let res = sse_response(live.subscribe());
+        let res = sse_response(live.subscribe(), false);
         assert_eq!(res.headers()[header::CONTENT_TYPE], "text/event-stream");
         assert_eq!(res.headers()["x-accel-buffering"], "no");
         live.send(LiveEvent::Queue);
         let frame = first_frame(res).await;
         assert!(frame.contains("event: queue"), "{frame}");
         assert!(frame.contains("data: -"), "{frame}");
+    }
+
+    #[tokio::test]
+    async fn a_client_that_comes_back_is_told_to_fetch_again_and_a_new_one_is_not() {
+        let live = Live::default();
+        let back = sse_response(live.subscribe(), true);
+        let frame = first_frame(back).await;
+        assert!(
+            frame.contains("event: resync"),
+            "what changed while it was away is never fetched: {frame}"
+        );
+
+        let fresh = sse_response(live.subscribe(), false);
+        live.send(LiveEvent::Idle);
+        let frame = first_frame(fresh).await;
+        assert!(frame.contains("event: idle"), "{frame}");
+        assert!(!frame.contains("resync"), "a page just loaded: {frame}");
+        assert!(
+            frame.contains("id:"),
+            "without an id the browser sends no Last-Event-ID when it reconnects: {frame}"
+        );
     }
 
     #[tokio::test]
