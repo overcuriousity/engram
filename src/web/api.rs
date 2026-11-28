@@ -1205,14 +1205,14 @@ pub struct StaleParams {
     pub limit: Option<usize>,
 }
 
-/// Read-only: nothing here changes an artifact or feeds ranking.
+/// Read-only: nothing here changes an artifact or feeds ranking. Bounded by `limit`, so no cursor.
 async fn stale(
     tenant: Tenant,
     Query(p): Query<StaleParams>,
-) -> Result<Json<Vec<crate::core::search::SearchResult>>> {
-    Ok(Json(
+) -> Result<Json<Page<crate::core::search::SearchResult>>> {
+    Ok(Json(Page::whole(
         tenant.core.stale_candidates(p.limit.unwrap_or(20)).await?,
-    ))
+    )))
 }
 
 async fn ask(
@@ -2056,7 +2056,7 @@ async fn moment_snooze(
     if b.until <= now {
         return Err(Error::Validation(
             "until must be in the future; to put a reminder back on the band, \
-             DELETE the snooze instead"
+             POST /moments/{id}/unsnooze instead"
                 .into(),
         ));
     }
@@ -5020,6 +5020,25 @@ mod patch_tests {
         crate::jobs::embed::run(&core, &cid).await.unwrap();
         while core.store.claim_job().await.unwrap().is_some() {}
         (app, token, core, cid)
+    }
+
+    #[tokio::test]
+    async fn the_stale_list_is_a_list_as_every_other_is() {
+        let (app, token, _core) = app_token_and_core().await;
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/consolidation/stale")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let v = json_of(res).await;
+        assert!(v["items"].is_array(), "a bare array, against rule 1: {v}");
+        assert!(v["next"].is_null(), "{v}");
     }
 
     #[tokio::test]
