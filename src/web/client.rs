@@ -490,7 +490,15 @@ pub struct CorpusPage {
 async fn corpus_bands(tenant: Tenant, Path(cid): Path<String>) -> Result<Json<CorpusPage>> {
     use crate::store::corpora::CorpusStatus;
     let s = tenant.core.store.get_corpus(&cid).await?;
-    let chunks = tenant.core.store.artifacts_for_corpus(&cid).await?;
+    // Without Trash, as `corpus_detail` and `GET /corpora/{id}` read it.
+    let chunks: Vec<_> = tenant
+        .core
+        .store
+        .artifacts_for_corpus(&cid)
+        .await?
+        .into_iter()
+        .filter(|c| c.status != crate::store::artifacts::ArtifactStatus::Trashed)
+        .collect();
     let restored = s.restored_at.is_some();
     let spans: Vec<(String, crate::store::artifacts::CorpusSpan)> = if restored {
         Vec::new()
@@ -1425,6 +1433,24 @@ mod tests {
         assert_eq!(v["image"], false);
         assert_eq!(v["restored"], false);
         assert!(v["unplaced"].is_array() && v["written_from"].is_array());
+
+        // Trash is out of this read as it is out of the web page's.
+        let rows = core.store.artifacts_for_corpus(&id).await.unwrap();
+        let listed = |v: &serde_json::Value, aid: &str| v.to_string().contains(aid);
+        let live = rows.iter().find(|c| c.in_results()).expect("a live row");
+        assert!(listed(&v, &live.id), "{v}");
+        core.trash_artifact(&live.id).await.unwrap();
+        let v = json_of(
+            app.clone()
+                .oneshot(get(&format!("/api/v1/corpora/{id}/bands"), &token))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            !listed(&v, &live.id),
+            "a trashed artifact is still carded: {v}"
+        );
 
         let res = app
             .clone()

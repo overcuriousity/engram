@@ -1286,6 +1286,10 @@ async fn get_artifact(
     Query(p): Query<OpenParams>,
 ) -> Result<Json<ArtifactDetail>> {
     let chunk = tenant.core.store.get_artifact(&cid).await?;
+    // Trash is out of every read; `POST /artifacts/{id}/restore` is the way back.
+    if chunk.status == crate::store::artifacts::ArtifactStatus::Trashed {
+        return Err(Error::NotFound);
+    }
     // Attributed under the same three guards as the web pane; see `artifact::artifact_detail`.
     let mut search_event = None;
     if tenant.core.learn.enabled
@@ -4995,6 +4999,26 @@ mod patch_tests {
         crate::jobs::embed::run(&core, &cid).await.unwrap();
         while core.store.claim_job().await.unwrap().is_some() {}
         (app, token, core, cid)
+    }
+
+    #[tokio::test]
+    async fn an_artifact_in_trash_is_not_read_over_the_api() {
+        let (app, token, core, cid) = one_artifact().await;
+        let read = || {
+            Request::builder()
+                .uri(format!("/api/v1/artifacts/{cid}"))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let res = app.clone().oneshot(read()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        core.trash_artifact(&cid).await.unwrap();
+        let res = app.clone().oneshot(read()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "out of every read");
+        core.restore_artifact(&cid).await.unwrap();
+        let res = app.clone().oneshot(read()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
     }
 
     #[tokio::test]

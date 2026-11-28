@@ -805,6 +805,19 @@ mod tests {
             core.store.get_artifact(&id).await.unwrap().status,
             crate::store::artifacts::ArtifactStatus::Trashed
         );
+        let page = get_body(&app, &cookie, &format!("/ui/artifacts/{id}")).await;
+        assert!(
+            page.contains("In Trash"),
+            "shown as if it were live: {page}"
+        );
+        assert!(
+            page.contains(&format!("hx-post=\"/ui/artifacts/{id}/restore\"")),
+            "{page}"
+        );
+        assert!(
+            !page.contains(&format!("/ui/artifacts/{id}/delete")),
+            "a deleted artifact still offers Delete: {page}"
+        );
         let trash = get_body(&app, &cookie, "/ui/trash").await;
         assert!(
             trash.contains(&format!("/ui/artifacts/{id}/restore")),
