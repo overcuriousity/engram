@@ -587,6 +587,11 @@ async fn put_artifact(
     if f.text.trim().is_empty() {
         return Err(Error::Validation("chunk text is empty".into()).into());
     }
+    // As the API's edit: nothing in Trash is rewritten.
+    let held = tenant.core.store.get_artifact(&cid).await?;
+    if held.status == crate::store::artifacts::ArtifactStatus::Trashed {
+        return Err(Error::NotFound.into());
+    }
     tenant
         .core
         .store

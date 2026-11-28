@@ -109,16 +109,22 @@ function upgrade(select) {
       }
     }
   });
-  document.addEventListener("click", (e) => {
-    if (!wrap.contains(e.target) && !list.hidden) close(false);
-  });
-
   select.classList.add("oc-select-native");
   select.tabIndex = -1;
   select.setAttribute("aria-hidden", "true");
   select.after(wrap);
   wrap.append(button, list);
   render();
+}
+
+// One listener for every menu: a listener per select outlived the select each time a swap replaced it.
+export function closeOthers(target, wraps) {
+  for (const wrap of wraps) {
+    const list = wrap.querySelector(".oc-menu");
+    if (wrap.contains(target) || !list || list.hidden) continue;
+    list.hidden = true;
+    wrap.querySelector(".oc-menu-button")?.setAttribute("aria-expanded", "false");
+  }
 }
 
 function scan(root) {
@@ -129,4 +135,5 @@ function scan(root) {
 if (typeof document !== "undefined" && window.matchMedia("(pointer: fine)").matches) {
   scan(document);
   document.addEventListener("htmx:afterSwap", (e) => scan(e.target));
+  document.addEventListener("click", (e) => closeOthers(e.target, document.querySelectorAll(".oc-menu-wrap")));
 }

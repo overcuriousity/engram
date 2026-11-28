@@ -1603,7 +1603,11 @@ async fn patch_artifact(
         .map(|c| c.map(|v| crate::infer::prompt::normalize_category(&v)));
     let tags = req.tags.as_deref().map(clean_tags).transpose()?;
 
-    tenant.core.store.get_artifact(&cid).await?;
+    // Trash is out of every write too: an edit there would queue an embed for a hidden row.
+    let held = tenant.core.store.get_artifact(&cid).await?;
+    if held.status == crate::store::artifacts::ArtifactStatus::Trashed {
+        return Err(Error::NotFound);
+    }
 
     // The embedder sees title and body, so only those invalidate the stored vector.
     let revectorize = text.is_some() || title.is_some();
@@ -5110,6 +5114,28 @@ mod patch_tests {
         core.restore_artifact(&cid).await.unwrap();
         let res = app.clone().oneshot(read()).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn an_artifact_in_trash_is_not_edited() {
+        let (app, token, core, cid) = one_artifact().await;
+        core.trash_artifact(&cid).await.unwrap();
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/v1/artifacts/{cid}"))
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"text": "rewritten in the bin"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        let c = core.store.get_artifact(&cid).await.unwrap();
+        assert_eq!(c.text, "the body");
+        assert_eq!(c.embed_state, EmbedState::Embedded, "an embed was queued");
     }
 
     #[tokio::test]
