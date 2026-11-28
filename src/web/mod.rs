@@ -106,6 +106,45 @@ async fn declare_html_uncacheable(req: Request, next: Next) -> Response {
     res
 }
 
+/// The API's errors are `{"error": …}` whoever raised them: an extractor's rejection, a refused
+/// method and the rate limit answer in plain text or with no body at all.
+async fn api_errors_as_json(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
+    let res = next.run(req).await;
+    let failed = res.status().is_client_error() || res.status().is_server_error();
+    let shaped = res
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|t| t.starts_with("application/json"));
+    if !failed || shaped {
+        return res;
+    }
+    let (mut parts, body) = res.into_parts();
+    // A rejection is a sentence; anything longer is not one of ours and is not passed on.
+    let said = axum::body::to_bytes(body, 4096)
+        .await
+        .ok()
+        .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| {
+            parts
+                .status
+                .canonical_reason()
+                .unwrap_or("error")
+                .to_lowercase()
+        });
+    parts.headers.remove(CONTENT_LENGTH);
+    parts.headers.insert(
+        CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    Response::from_parts(
+        parts,
+        axum::body::Body::from(serde_json::json!({ "error": said }).to_string()),
+    )
+}
+
 pub fn router(state: AppState) -> Router {
     let sessions = crate::auth::session_layer(state.tenants.control(), &state.auth.deployment);
     Router::new()
@@ -136,7 +175,8 @@ pub fn router(state: AppState) -> Router {
                 state.config.capture.image_max_bytes,
                 state.config.capture.pdf_max_bytes,
             )
-            .layer(security::rate_limit(API_PER_MINUTE, API_BURST)),
+            .layer(security::rate_limit(API_PER_MINUTE, API_BURST))
+            .layer(axum::middleware::from_fn(api_errors_as_json)),
         )
         .fallback(ui::not_found)
         .layer(axum::middleware::from_fn(redirect_unauthenticated_browsers))

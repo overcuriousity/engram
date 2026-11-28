@@ -5002,6 +5002,57 @@ mod patch_tests {
     }
 
     #[tokio::test]
+    async fn every_api_error_has_the_error_shape_whoever_raised_it() {
+        let (app, token, _core) = app_token_and_core().await;
+        let req = |method: &str, uri: &str, body: &'static str| {
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        for (what, r, status) in [
+            (
+                "an unknown route",
+                req("GET", "/api/v1/no-such-thing", ""),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "a query value of the wrong type",
+                req("GET", "/api/v1/search?q=x&limit=many", ""),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "a body that is not JSON",
+                req("POST", "/api/v1/ask", "{not json"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "a method the route does not take",
+                req("PUT", "/api/v1/search", ""),
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+        ] {
+            let res = app.clone().oneshot(r).await.unwrap();
+            assert_eq!(res.status(), status, "{what}");
+            let kind = res
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            assert!(kind.starts_with("application/json"), "{what}: {kind}");
+            let v = json_of(res).await;
+            assert!(
+                v["error"].as_str().is_some_and(|e| !e.is_empty()),
+                "{what}: {v}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn an_artifact_in_trash_is_not_read_over_the_api() {
         let (app, token, core, cid) = one_artifact().await;
         let read = || {

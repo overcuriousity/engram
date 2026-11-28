@@ -1204,10 +1204,11 @@ pub async fn not_found(
     uri: axum::http::Uri,
 ) -> Response {
     let path = uri.path();
-    let machine = path.starts_with("/api/")
-        || path.starts_with("/assets/")
-        || path == "/mcp"
-        || path.starts_with("/mcp/");
+    // An unrouted API path answers in the API's own shape.
+    if path.starts_with("/api/") {
+        return crate::error::Error::NotFound.into_response();
+    }
+    let machine = path.starts_with("/assets/") || path == "/mcp" || path.starts_with("/mcp/");
     if machine || method != axum::http::Method::GET {
         return (axum::http::StatusCode::NOT_FOUND, "not found").into_response();
     }
