@@ -47,9 +47,11 @@ val buildNative by tasks.registering(Exec::class) {
     // llama.cpp's build reads this one and not the other, and failing it takes
     // whatever NDK it finds: one library from two NDKs.
     environment("ANDROID_NDK", ndk.get())
+    // `--locked`: the lock file is the root's, by `scripts/sync-android-lock.sh`; a stale one
+    // stops the build instead of resolving versions nothing was tested with.
     commandLine(
         "cargo", "+stable", "ndk", "-t", "arm64-v8a", "--platform", "29",
-        "-o", file("src/main/jniLibs").absolutePath, "build", "--release",
+        "-o", file("src/main/jniLibs").absolutePath, "build", "--release", "--locked",
     )
 }
 if (providers.gradleProperty("engram.native").isPresent) {

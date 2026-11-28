@@ -193,9 +193,11 @@ jobs:
       - name: Stamp the version into this checkout
         run: |
           set -euo pipefail
-          # The native crate's lock is not `--locked`, so Cargo follows the version.
           sed -i '0,/^version = /s/^version = .*/version = "${{ needs.version.outputs.version }}"/' Cargo.toml
           grep -m1 '^version = ' Cargo.toml
+          # Gradle builds `--locked`: the phone's lock is rebuilt from the root's, after the
+          # stamp, so it carries this version and every crate at the version the server has.
+          sh scripts/sync-android-lock.sh
 
       # Unsigned, or signed by another key, an APK cannot update an installed one; stop the release instead.
       - name: Unpack the signing key

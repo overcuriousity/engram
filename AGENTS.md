@@ -27,6 +27,7 @@ https://github.com/overcuriousity/overcuriousity-dev-manifest/tree/v2026.11.1/ma
 - `cargo clippy --all-targets -- -D warnings` and `cargo clippy --all-targets --features contained -- -D warnings`
 - `cargo deny check`
 - after changing a query or a schema: `cargo run -- --dev-schema target/sqlx-prepare.db`, then `DATABASE_URL=sqlite://target/sqlx-prepare.db cargo sqlx prepare -- --all-targets --features contained`; commit `.sqlx/`
+- after the root `Cargo.lock` changes and before an Android build with the core: `sh scripts/sync-android-lock.sh`
 - `oc-check .` on a source checkout (a build writes `assets/app.css`, which holds the tokens; delete it first)
 - `node --test assets/js/*.test.mjs`
 - `cargo test --lib -- --ignored --skip vector::qdrant::tests::live` and `cargo test --test browser_ask -- --ignored` with `ENGRAM_CHROME` set (layout at 390–2560 px)

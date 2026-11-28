@@ -137,6 +137,11 @@ jobs:
         with:
           tool: cargo-deny
       - run: cargo deny check
+      # The phone's library is its own manifest and lock; its tree is checked as built.
+      - run: sh scripts/sync-android-lock.sh
+        if: always()
+      - run: cargo deny --manifest-path android/native/Cargo.toml check
+        if: always()
 
   manifest:
     name: oc-check, shellcheck, JS modules
