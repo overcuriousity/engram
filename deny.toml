@@ -8,8 +8,8 @@ yanked = "deny"
 # Unmaintained transitive crates are reported, not failed: the same policy cargo-audit ran with.
 unmaintained = "workspace"
 # Every ignore carries its reachability argument; delete an entry once a fixed version is reachable.
-# Not ignored, on the owner's word: RUSTSEC-2026-0543 (chrono) and -0555 (chrono-tz) are unmaintained
-# notices with no upstream fix. The check stays red until engram moves to another time crate (ROADMAP).
+# Not ignored, on the owner's word: RUSTSEC-2026-0543 (chrono) and -0555 (chrono-tz), unmaintained with
+# no upstream fix. CI reports them in a step that gates nothing, until engram moves to another time crate.
 ignore = [
   { id = "RUSTSEC-2023-0071", reason = "rsa via openidconnect and jsonwebtoken: Marvin needs private-key decryption or signing; engram only verifies IdP signatures with public keys and authenticates with client_secret." },
   { id = "RUSTSEC-2026-0194", reason = "quick-xml 0.31 via docling -> calamine: only the xls/xlsx backends use it, and engram passes docling InputFormat::Pdf only (src/core/pdf.rs)." },
