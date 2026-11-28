@@ -33,6 +33,9 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       # Inference roles and the vector store have deterministic fakes, so no infrastructure is needed.
       - run: cargo test --locked
+      # The installer against a bundle built from this checkout, and a tampered one refused.
+      - run: cargo build --locked
+      - run: sh scripts/test-install.sh
 
   contained:
     name: contained feature
@@ -95,7 +98,7 @@ jobs:
   browser:
     name: browser layout
     runs-on: ubuntu-latest
-    # The `#[ignore]`d headless-Chrome tests (`web::mod`, `web::ui`, `tests/browser_ask`).
+    # The `#[ignore]`d headless-Chrome tests (`web::mod`, `web::ui`, `tests/browser_ask`, `tests/browser_decide`).
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -108,6 +111,38 @@ jobs:
       # The Qdrant conformance cases are ignored too, and belong to the job that has a Qdrant.
       - run: cargo test --locked --lib -- --ignored --skip vector::qdrant::tests::live
       - run: cargo test --locked --test browser_ask -- --ignored
+      - run: cargo test --locked --test browser_decide -- --ignored
+
+  # A green run is released at once, so what the release builds has to compile before it:
+  # the same targets, runners and packages as release.yml, checked rather than built.
+  targets:
+    name: ${{ matrix.target }} compiles
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+            packages: musl-tools
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            packages: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: targets-${{ matrix.target }}
+      - name: Install the C toolchain this target needs
+        if: matrix.packages != ''
+        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.packages }}
+      - run: cargo check --locked --target ${{ matrix.target }}
+        env:
+          # As release.yml: otherwise `cc` takes the host compiler for the musl target.
+          CC_x86_64_unknown_linux_musl: musl-gcc
 
   sqlx:
     name: checked queries match the schema
