@@ -10,7 +10,7 @@ the feature: what an operator can do afterwards that they could not before.
 *Cost* names what has to be touched and then one of three sizes. **One commit**
 is a day or less, one or two files, nothing to measure. **A branch** is several
 files across layers, tests of its own, possibly a migration. **A project** wants
-a design record in `docs/superpowers/specs/` before any code.
+a written design before any code.
 
 ## A first run that costs one process
 
