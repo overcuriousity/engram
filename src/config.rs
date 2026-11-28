@@ -1715,6 +1715,9 @@ pub struct LocalConfig {
     pub password_hash: String,
 }
 
+/// The last segment of every key that holds a secret; see `Config::secrets_in_file`.
+const SECRET_KEYS: &[&str] = &["client_secret", "api_key", "password_hash"];
+
 /// Every key that holds a list, for `Config::split_lists`.
 const LIST_KEYS: &[&str] = &[
     "server.trusted_proxies",
@@ -1750,7 +1753,7 @@ impl Config {
         cfg.apply_learn_mode(&raw);
         cfg.normalize();
         cfg.validate()?;
-        cfg.warn_on_file_secrets(path);
+        Self::warn_on_file_secrets(path);
         cfg.warn_on_defaulted_store(&raw);
         cfg.disable_undeclared_reap(&raw);
         cfg.warn_on_inert_settings();
@@ -2378,20 +2381,54 @@ impl Config {
         }
     }
 
-    /// A secret in the config file gets committed: warn loudly rather than refuse a working config.
-    fn warn_on_file_secrets(&self, path: Option<&Path>) {
-        let Some(p) = path else { return };
-        let Ok(body) = std::fs::read_to_string(p) else {
+    /// The keys under which the file itself holds a secret, by what the file parses to: a
+    /// commented line is not one, and neither is a `file://` reference to where one is kept.
+    fn secrets_in_file(file: &config::Config) -> Vec<String> {
+        fn walk(prefix: &str, v: &serde_json::Value, out: &mut Vec<String>) {
+            let serde_json::Value::Object(m) = v else {
+                return;
+            };
+            for (k, v) in m {
+                let key = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                match v {
+                    serde_json::Value::String(s)
+                        if SECRET_KEYS.contains(&k.as_str())
+                            && !s.is_empty()
+                            && !s.starts_with("file://") =>
+                    {
+                        out.push(key)
+                    }
+                    other => walk(&key, other, out),
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if let Ok(v) = file.clone().try_deserialize::<serde_json::Value>() {
+            walk("", &v, &mut out);
+        }
+        out.sort();
+        out
+    }
+
+    /// A secret in the config file gets committed: warn loudly rather than refuse a working
+    /// config. The file alone is read again, so a value from the environment is not blamed on it.
+    fn warn_on_file_secrets(path: Option<&Path>) {
+        let source = match path {
+            Some(p) => config::File::from(p).required(false),
+            None => config::File::with_name("config").required(false),
+        };
+        let Ok(file) = config::Config::builder().add_source(source).build() else {
             return;
         };
-        for key in ["client_secret", "api_key", "password_hash"] {
-            if body.contains(key) {
-                tracing::warn!(
-                    key,
-                    file = %p.display(),
-                    "secret found in config file; prefer the ENGRAM__ environment variable"
-                );
-            }
+        for key in Self::secrets_in_file(&file) {
+            tracing::warn!(
+                key,
+                "secret found in the config file; prefer the ENGRAM__ variable, or a file:// path"
+            );
         }
     }
 
@@ -3400,6 +3437,45 @@ mode = "off"
             let cfg = Config::load(Some(&p)).unwrap();
             assert_eq!(cfg.infer.embed.dim, 768);
         });
+    }
+
+    #[test]
+    fn a_secret_is_warned_about_where_the_file_really_holds_one() {
+        let _guard = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let held = |text: &str| {
+            let p = write(&dir, text);
+            let file = config::Config::builder()
+                .add_source(config::File::from(p.as_path()))
+                .build()
+                .unwrap();
+            Config::secrets_in_file(&file)
+        };
+        // The fixture's own local password hash is the one secret it holds.
+        let own = held(MINIMAL);
+        assert_eq!(own, ["auth.local.password_hash"]);
+        assert_eq!(
+            held(&format!("{MINIMAL}\n# api_key = \"sk-commented-out\"\n")),
+            own,
+            "a commented line is not a secret"
+        );
+        let by_reference = MINIMAL.replace(
+            "collection = \"chunks\"",
+            "collection = \"chunks\"\napi_key = \"file:///run/secrets/qdrant\"",
+        );
+        assert_eq!(
+            held(&by_reference),
+            own,
+            "a path to a secret is not the secret"
+        );
+        let literal = MINIMAL.replace(
+            "collection = \"chunks\"",
+            "collection = \"chunks\"\napi_key = \"sk-live\"",
+        );
+        assert_eq!(
+            held(&literal),
+            ["auth.local.password_hash", "vector.api_key"]
+        );
     }
 
     #[test]
