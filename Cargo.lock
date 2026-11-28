@@ -1900,6 +1900,7 @@ dependencies = [
  "config",
  "crossterm",
  "docling",
+ "dom_query",
  "dom_smoothie",
  "encoding_rs",
  "futures-util",

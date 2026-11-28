@@ -247,17 +247,49 @@ pub async fn fetch(url: &url::Url, cfg: &CaptureConfig) -> Result<Fetched> {
     })
 }
 
-/// The body as text in its declared charset, falling back to UTF-8; never fails.
-fn decode(bytes: &[u8], content_type: &str) -> String {
-    let label = content_type
+/// How far a page's own declaration is looked for: the HTML standard's prescan window.
+const PRESCAN: usize = 1024;
+
+fn charset_of(content_type: &str) -> Option<&str> {
+    content_type
         .split(';')
         .skip(1)
         .filter_map(|p| p.trim().split_once('='))
         .find(|(k, _)| k.eq_ignore_ascii_case("charset"))
         .map(|(_, v)| v.trim().trim_matches('"'))
-        .unwrap_or("utf-8");
+}
 
-    let encoding = encoding_rs::Encoding::for_label(label.as_bytes()).unwrap_or(encoding_rs::UTF_8);
+/// `<meta charset>` or the older `http-equiv` form, read by the parser off the head of the
+/// bytes. Windows-1252 for the look: such a declaration is ASCII in whatever it declares.
+fn declared_in_page(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
+    let head = &bytes[..bytes.len().min(PRESCAN)];
+    let (text, _) = encoding_rs::WINDOWS_1252.decode_without_bom_handling(head);
+    let doc = dom_query::Document::from(text.as_ref());
+    let label = doc
+        .select("meta[charset]")
+        .attr("charset")
+        .map(|c| c.to_string())
+        .or_else(|| {
+            doc.select("meta[http-equiv][content]")
+                .iter()
+                .filter(|m| {
+                    m.attr_or("http-equiv", "")
+                        .eq_ignore_ascii_case("content-type")
+                })
+                .find_map(|m| charset_of(&m.attr_or("content", "")).map(str::to_string))
+        })?;
+    let declared = encoding_rs::Encoding::for_label(label.trim().as_bytes())?;
+    // Bytes that read as ASCII are not UTF-16, whatever they say; the standard reads them as UTF-8.
+    let wide = declared == encoding_rs::UTF_16LE || declared == encoding_rs::UTF_16BE;
+    Some(if wide { encoding_rs::UTF_8 } else { declared })
+}
+
+/// The body as text; never fails. The header's charset, else the page's own, else UTF-8.
+fn decode(bytes: &[u8], content_type: &str) -> String {
+    let encoding = charset_of(content_type)
+        .and_then(|l| encoding_rs::Encoding::for_label(l.as_bytes()))
+        .or_else(|| declared_in_page(bytes))
+        .unwrap_or(encoding_rs::UTF_8);
     encoding.decode(bytes).0.into_owned()
 }
 
@@ -442,6 +474,25 @@ mod tests {
         assert_eq!(
             decode("café".as_bytes(), "text/html; charset=made-up"),
             "café"
+        );
+    }
+
+    #[test]
+    fn a_page_that_declares_its_own_charset_is_read_in_it() {
+        let own = b"<html><head><meta charset=\"iso-8859-1\"></head><body>caf\xe9</body></html>";
+        assert!(decode(own, "text/html").contains("café"));
+        let old = b"<html><head><META HTTP-EQUIV=\"Content-Type\" \
+            CONTENT=\"text/html; charset=windows-1252\"></head><body>caf\xe9</body></html>";
+        assert!(decode(old, "text/html").contains("café"));
+        let both = "<html><head><meta charset=\"iso-8859-1\"></head><body>café</body></html>";
+        assert!(
+            decode(both.as_bytes(), "text/html; charset=utf-8").contains("café"),
+            "the header outranks the page"
+        );
+        let wide = "<html><head><meta charset=\"utf-16\"></head><body>café</body></html>";
+        assert!(
+            decode(wide.as_bytes(), "text/html").contains("café"),
+            "a declaration that could be read as ASCII is not UTF-16"
         );
     }
 

@@ -64,6 +64,8 @@ askama = "0.16.0"
 rmcp = { version = "3.1.2", features = ["server", "transport-streamable-http-server"] }
 # Readability: strips the page chrome, leaving the article.
 dom_smoothie = "0.19.0"
+# The parser dom_smoothie already brings, for a page's own charset declaration.
+dom_query = "0.29.0"
 # HTML to markdown; `html2md` lost the ATX headings `src/infer/split.rs` splits on first.
 htmd = "0.5.5"
 # htmd's own version, not ours to bump: a second copy's `NodeData` is a different type.
