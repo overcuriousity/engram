@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT * FROM moments WHERE artifact_id = ? AND kind = 'due' AND done_at IS NULL\n             ORDER BY COALESCE(snoozed_until, at) IS NULL, COALESCE(snoozed_until, at) LIMIT 1",
+  "query": "SELECT * FROM moments WHERE artifact_id = ? AND kind = 'due' AND done_at IS NULL\n             ORDER BY MAX(at, COALESCE(snoozed_until, at)) IS NULL, MAX(at, COALESCE(snoozed_until, at)) LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -214,5 +214,5 @@
       false
     ]
   },
-  "hash": "ab1dc3aeb21b35d0b2cdfccab12891566db07588a51a09ec13119749125978f9"
+  "hash": "668da53b194c7642d334dd896d20fd918e60cc0e06feb98d2ac36f21ea1d48f3"
 }

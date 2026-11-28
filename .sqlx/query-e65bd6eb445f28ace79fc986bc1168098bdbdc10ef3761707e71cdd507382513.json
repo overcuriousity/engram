@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\" FROM artifacts\n                WHERE corpus_id = ? AND provenance != 'note'\n                  AND status = 'active' AND superseded_by IS NULL\n                ORDER BY segment_idx, ordinal LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "artifacts",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "e65bd6eb445f28ace79fc986bc1168098bdbdc10ef3761707e71cdd507382513"
+}

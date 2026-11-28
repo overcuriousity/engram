@@ -300,7 +300,7 @@ impl Core {
         match self.read_link(url).await {
             Ok(read) => self.ingest_read(url, read, title, note, lang, tz).await,
             Err(Error::Validation(why)) => {
-                self.hold_link(url, title, note, shared, lang, tz, &why)
+                self.hold_link(url, title, note, shared, (lang, tz), &why)
                     .await
             }
             Err(e) => Err(e),
@@ -394,8 +394,7 @@ impl Core {
         title: Option<String>,
         note: Option<String>,
         shared: Option<String>,
-        lang: crate::infer::lang::Lang,
-        tz: Option<String>,
+        (lang, tz): (crate::infer::lang::Lang, Option<String>),
         why: &str,
     ) -> Result<IngestOutcome> {
         let shared = shared
