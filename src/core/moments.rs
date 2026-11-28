@@ -479,7 +479,21 @@ pub fn next_after(rule: &str, at: i64, tz: Tz) -> Option<i64> {
 /// Takes the wall-clock from `anchor`, so a time rolled out of a DST gap does not become the new
 /// time. See `Store::series_anchor`; `None` reads it off `at`.
 pub fn next_after_anchored(rule: &str, at: i64, tz: Tz, anchor: Option<i64>) -> Option<i64> {
-    let r = parse_rule(rule).ok()?;
+    occurrence_after(&parse_rule(rule).ok()?, at, tz, anchor)
+}
+
+/// A rule in the subset can still have no occurrence after `at`: every seventh day from a
+/// Wednesday, narrowed to Tuesdays. `UNTIL` is set aside, as a rule that has run out is sound.
+pub fn validate_rule_from(rule: &str, at: i64, tz: Tz) -> Result<(), String> {
+    let mut r = parse_rule(rule)?;
+    r.until = None;
+    match occurrence_after(&r, at, tz, None) {
+        Some(_) => Ok(()),
+        None => Err(format!("{rule} has no occurrence after its first date")),
+    }
+}
+
+fn occurrence_after(r: &Rule, at: i64, tz: Tz, anchor: Option<i64>) -> Option<i64> {
     let start = tz.timestamp_opt(at, 0).single()?;
     let time = anchor
         .and_then(|a| tz.timestamp_opt(a, 0).single())
@@ -682,7 +696,7 @@ impl crate::core::Core {
         rule: Option<&str>,
     ) -> crate::error::Result<String> {
         if let Some(r) = rule {
-            validate_rule(r).map_err(crate::error::Error::Validation)?;
+            validate_rule_from(r, at, zone(Some(tz))).map_err(crate::error::Error::Validation)?;
         }
         let art = self.store.get_artifact(artifact_id).await?;
         let id = match self.store.open_due_for_artifact(artifact_id).await? {
@@ -1244,6 +1258,55 @@ mod tests {
         assert_eq!(
             m.done_at, None,
             "ticked off without a successor, the series would end silently"
+        );
+    }
+
+    #[test]
+    fn a_rule_with_no_occurrence_after_its_date_is_refused() {
+        let wed = berlin()
+            .with_ymd_and_hms(2026, 9, 2, 9, 0, 0)
+            .unwrap()
+            .timestamp();
+        let z = berlin();
+        assert!(
+            validate_rule_from("FREQ=DAILY;INTERVAL=7;BYDAY=TU", wed, z).is_err(),
+            "every seventh day from a Wednesday is never a Tuesday"
+        );
+        assert!(validate_rule_from("FREQ=DAILY;INTERVAL=7;BYDAY=WE", wed, z).is_ok());
+        assert!(validate_rule_from("FREQ=YEARLY;BYMONTHDAY=31", wed, z).is_err());
+        assert!(
+            validate_rule_from("FREQ=DAILY;UNTIL=20200101", wed, z).is_ok(),
+            "a rule that has run out is not malformed"
+        );
+        assert!(validate_rule_from("FREQ=HOURLY", wed, z).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_hand_set_rule_that_never_recurs_from_its_date_is_refused() {
+        let core = crate::core::test_support::test_core().await;
+        let wed = berlin()
+            .with_ymd_and_hms(2027, 9, 1, 9, 0, 0)
+            .unwrap()
+            .timestamp();
+        let id = daily_from(&core, "Put the bins out", wed).await;
+        let aid = core.store.moment(&id).await.unwrap().unwrap().artifact_id;
+        let refused = core
+            .edit_reminder(
+                &aid,
+                wed,
+                "Europe/Berlin",
+                Some("FREQ=DAILY;INTERVAL=7;BYDAY=TU"),
+            )
+            .await;
+        assert!(
+            refused.is_err(),
+            "stored, it would fire once and never again"
+        );
+        let m = core.store.moment(&id).await.unwrap().unwrap();
+        assert_eq!(
+            m.rule.as_deref(),
+            Some("FREQ=DAILY"),
+            "the row is untouched"
         );
     }
 

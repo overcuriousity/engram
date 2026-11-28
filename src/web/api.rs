@@ -2098,6 +2098,11 @@ async fn set_moment(
             }
         },
     };
+    // Against its own date: a rule in the subset may still never come round from it.
+    if let Some(rule) = b.rule.as_deref() {
+        crate::core::moments::validate_rule_from(rule, b.at, crate::core::moments::zone(Some(&tz)))
+            .map_err(Error::Validation)?;
+    }
     let id = tenant
         .core
         .store
@@ -5744,6 +5749,36 @@ mod patch_tests {
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         let body = json_of(res).await.to_string();
         assert!(body.contains("HOURLY"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_rule_that_never_recurs_from_its_date_is_refused_over_the_api() {
+        let (app, token, core) = app_token_and_core().await;
+        let out = core
+            .ingest_capture(crate::core::ingest::Capture::new("Bins out", "api"))
+            .await
+            .unwrap();
+        crate::jobs::test_support::drain(&core).await;
+        let aid = core
+            .store
+            .artifacts_for_corpus(&out.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|c| c.in_results())
+            .expect("a live artifact")
+            .id;
+        // 2026-09-16T09:00Z, a Wednesday.
+        let res = app
+            .oneshot(post_json(
+                &format!("/api/v1/artifacts/{aid}/moments"),
+                &token,
+                serde_json::json!({"at": 1_789_549_200, "rule": "FREQ=DAILY;INTERVAL=7;BYDAY=TU"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert!(core.store.open_due(0, i64::MAX).await.unwrap().is_empty());
     }
 
     #[tokio::test]

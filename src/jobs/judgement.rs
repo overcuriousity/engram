@@ -133,7 +133,11 @@ pub async fn apply(core: &Core, corpus_id: &str, anchor_id: &str, j: &Judgement)
             };
             let rule = valid_rule
                 // A rule with one occurrence is the date `when` already carries, not a repetition.
-                .filter(|r| !single_occurrence(r));
+                .filter(|r| !single_occurrence(r))
+                // Nor is one that never comes round from that date.
+                .filter(|r| {
+                    at.is_none_or(|a| crate::core::moments::validate_rule_from(r, a, tz).is_ok())
+                });
             // An undated judged reminder stays a plain capture; a forced one files undated and the
             // band asks for the date.
             let forced_remind = forced == Some("remind");
@@ -910,6 +914,31 @@ mod tests {
             at.format("%Y-%m-%d %H:%M").to_string(),
             "2026-09-17 18:30",
             "the next Thursday at the stated time, not the day of capture at the default hour"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_judged_rule_that_never_recurs_from_its_date_leaves_a_single_reminder() {
+        // Tuesday 2026-09-15T15:00Z; the stated date is a Wednesday.
+        const TUESDAY: i64 = 1_789_484_400;
+        let mut core = test_core().await;
+        core.clock = crate::core::context::Clock::Fixed(TUESDAY);
+        core.synthesizer = Some(judged_core_reply(Judgement {
+            intent: Some("remind".into()),
+            when: Some("2026-09-16T09:00".into()),
+            rule: Some("FREQ=DAILY;INTERVAL=7;BYDAY=TU".into()),
+            events: vec![],
+        }));
+        let mut c = Capture::new("mittwoch die tonne raus", "web");
+        c.metadata["tz"] = serde_json::Value::String("UTC".into());
+        core.ingest_capture(c).await.unwrap();
+        drain(&core).await;
+
+        let rows = core.store.open_due(0, i64::MAX).await.unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(
+            rows[0].moment.rule, None,
+            "a repetition that cannot happen is not shown as one"
         );
     }
 
