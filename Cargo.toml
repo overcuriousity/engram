@@ -112,7 +112,7 @@ libsqlite3-sys = { version = "0.37", optional = true }
 # CPU only (Android ships no OpenMP), pinned exactly: the C++ under it moves fast.
 llama-cpp-2 = { version = "=0.1.156", default-features = false, optional = true }
 # Direct, at the same pin, so build.rs gets DEP_LLAMA_GGML_CMAKE_DIR for whisper.cpp.
-llama-cpp-sys-2 = { version = "=0.1.160", default-features = false, optional = true }
+llama-cpp-sys-2 = { version = "=0.1.156", default-features = false, optional = true }
 # Reads a recording and resamples it to Whisper's rate.
 hound = { version = "3.5", optional = true }
 rubato = { version = "5", optional = true }
