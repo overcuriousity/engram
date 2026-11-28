@@ -329,6 +329,27 @@ pub(crate) fn capture_time(tz: Option<String>, intent: Option<String>) -> Result
     Ok(CaptureTime { tz, intent })
 }
 
+/// The two checks every door that takes a date makes: an instant readers can do arithmetic in,
+/// and a zone that exists. An empty zone is UTC; an unknown one is refused.
+pub(crate) fn checked_instant(at: i64, tz: &str) -> Result<String> {
+    if chrono::DateTime::from_timestamp(at, 0).is_none() || !(YEAR_ONE..=END_OF_9999).contains(&at)
+    {
+        return Err(Error::Validation(format!(
+            "at={at}: seconds since the epoch, within the years 1 to 9999"
+        )));
+    }
+    let name = tz.trim();
+    if name.is_empty() {
+        return Ok(crate::core::moments::zone(None).name().to_string());
+    }
+    match name.parse::<chrono_tz::Tz>() {
+        Ok(z) => Ok(z.name().to_string()),
+        Err(_) => Err(Error::Validation(format!(
+            "tz={name}: not an IANA zone name"
+        ))),
+    }
+}
+
 /// `intent` cannot apply to a fetched page or a file, so it is refused.
 /// `tz` is ambient and let through: refusing it turned away captures from every client that sends it.
 pub(crate) fn refuse_time_fields(intent: Option<&str>) -> Result<()> {

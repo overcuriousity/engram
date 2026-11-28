@@ -291,8 +291,8 @@ async fn moment_date(
         .moment(&id)
         .await?
         .ok_or(Error::NotFound)?;
-    let tz = crate::core::moments::zone(Some(&b.tz));
-    tenant.core.store.move_moment(&id, b.at, tz.name()).await?;
+    let tz = crate::web::api::checked_instant(b.at, &b.tz)?;
+    tenant.core.store.move_moment(&id, b.at, &tz).await?;
     tenant.core.store.rearm_remind().await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -358,12 +358,9 @@ async fn save_reminder(
     Path(id): Path<String>,
     Json(b): Json<ReminderBody>,
 ) -> Result<StatusCode> {
-    let tz = crate::core::moments::zone(Some(&b.tz));
+    let tz = crate::web::api::checked_instant(b.at, &b.tz)?;
     let rule = b.rule.as_deref().map(str::trim).filter(|r| !r.is_empty());
-    tenant
-        .core
-        .edit_reminder(&id, b.at, tz.name(), rule)
-        .await?;
+    tenant.core.edit_reminder(&id, b.at, &tz, rule).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1120,6 +1117,30 @@ mod tests {
         let m = core.store.moment(&mid).await.unwrap().unwrap();
         assert_eq!(m.at, Some(1_900_000_000));
         assert_eq!(m.tz, "Europe/Berlin");
+
+        // An instant no reader can do arithmetic in, and a zone that does not exist, are refused
+        // at both doors as `POST /artifacts/{id}/moments` refuses them.
+        for bad in [
+            serde_json::json!({ "at": i64::MAX, "tz": "Europe/Berlin" }),
+            serde_json::json!({ "at": 1_900_000_000, "tz": "Europe/Berlim" }),
+        ] {
+            for uri in [
+                format!("/api/v1/moments/{mid}/date"),
+                format!("/api/v1/artifacts/{aid}/reminder"),
+            ] {
+                let res = app
+                    .clone()
+                    .oneshot(with_body("POST", &uri, &token, bad.clone()))
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{uri} took {bad}");
+            }
+        }
+        let m = core.store.moment(&mid).await.unwrap().unwrap();
+        assert_eq!(
+            (m.at, m.tz.as_str()),
+            (Some(1_900_000_000), "Europe/Berlin")
+        );
 
         let res = app
             .clone()
