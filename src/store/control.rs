@@ -207,6 +207,7 @@ impl Control {
             .execute(&self.pool)
             .await?;
 
+        // runtime: the schema is one script of many statements, applied whole.
         sqlx::raw_sql(SCHEMA)
             .execute(&self.pool)
             .await
@@ -526,6 +527,7 @@ mod tests {
             .unwrap();
         // An older `users`: it still has `last_seen_at`, which this schema
         // drops, and it does not have `slug`, which this schema refuses over.
+        // runtime: an older schema, written out by hand for this test.
         sqlx::raw_sql(
             "CREATE TABLE users (
                subject TEXT PRIMARY KEY, email TEXT,
@@ -673,6 +675,7 @@ mod tests {
     async fn a_control_database_older_than_the_schema_refuses_at_boot() {
         let pool = empty_pool().await;
         // `users` from before the slug was stored.
+        // runtime: an older schema, written out by hand for this test.
         sqlx::raw_sql(
             "CREATE TABLE users (
                subject TEXT PRIMARY KEY, email TEXT,
@@ -724,6 +727,7 @@ mod tests {
     #[tokio::test]
     async fn a_users_table_without_notify_gains_the_column() {
         let pool = empty_pool().await;
+        // runtime: an older schema, written out by hand for this test.
         sqlx::raw_sql(
             "CREATE TABLE users (
                subject TEXT PRIMARY KEY, email TEXT, slug TEXT NOT NULL UNIQUE,
@@ -742,6 +746,7 @@ mod tests {
     #[tokio::test]
     async fn a_control_database_still_holding_the_dropped_columns_loses_them() {
         let pool = empty_pool().await;
+        // runtime: an older schema, written out by hand for this test.
         sqlx::raw_sql(
             "CREATE TABLE users (
                subject TEXT PRIMARY KEY, email TEXT, slug TEXT NOT NULL UNIQUE,
@@ -783,6 +788,7 @@ mod tests {
     #[tokio::test]
     async fn a_queue_from_before_the_backoff_counter_gains_the_column() {
         let pool = empty_pool().await;
+        // runtime: an older schema, written out by hand for this test.
         sqlx::raw_sql(
             "CREATE TABLE users (
                subject TEXT PRIMARY KEY, email TEXT, slug TEXT NOT NULL UNIQUE,
@@ -832,10 +838,12 @@ mod tests {
             .filename(&path)
             .create_if_missing(true);
         let pool = sqlx::SqlitePool::connect_with(opts).await.unwrap();
+        // runtime: an older schema, written out by hand for this test.
         sqlx::raw_sql(PRE_CONFORMANCE_SCHEMA)
             .execute(&pool)
             .await
             .unwrap();
+        // runtime: an older schema, written out by hand for this test.
         sqlx::raw_sql(
             "INSERT INTO users (subject, email, slug, created_at) VALUES ('sub-1', 'a@example.org', 'slug1', 1);
              INSERT INTO api_tokens (id, name, token_hash, subject, created_at) VALUES ('t1', 'laptop', '$argon2id$x', 'sub-1', 1);

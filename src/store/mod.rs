@@ -357,6 +357,7 @@ impl Store {
         ];
         drop_removed(&self.pool, &REMOVED).await?;
 
+        // runtime: the schema is one script of many statements, applied whole.
         sqlx::raw_sql(SCHEMA)
             .execute(&self.pool)
             .await
@@ -364,6 +365,7 @@ impl Store {
 
         // Once per base: four scans of `corpora` are not something every open should pay.
         if self.meta_get(JOURNAL_RETIRED).await?.is_none() {
+            // runtime: a script of several statements.
             sqlx::raw_sql(RETIRE_JOURNAL)
                 .execute(&self.pool)
                 .await
@@ -453,6 +455,7 @@ pub(crate) async fn apply_additive(
         let Some(i) = missing.iter().position(|m| *m == key) else {
             continue;
         };
+        // runtime: one step out of the migrator's table of statements.
         sqlx::raw_sql(ddl)
             .execute(pool)
             .await
@@ -481,6 +484,7 @@ pub(crate) async fn drop_removed(
         if !have.iter().any(|h| h.eq_ignore_ascii_case(column)) {
             continue;
         }
+        // runtime: one step out of the migrator's table of statements.
         sqlx::raw_sql(ddl)
             .execute(pool)
             .await
@@ -616,6 +620,7 @@ mod tests {
         };
         // The real schema with the column dropped, not a hand-written cut-down table.
         store.migrate().await.unwrap();
+        // runtime: an older schema, written out by hand for this test.
         sqlx::raw_sql(
             "INSERT INTO corpora (id, raw_text, origin, content_hash, status, created_at, updated_at)
                   VALUES ('c', 'hours', 'web', 'h', 'ready', 1, 1);
@@ -644,6 +649,7 @@ mod tests {
     async fn a_journal_from_before_autonomy_loses_the_columns_that_waited_for_a_press() {
         // `recommended` was `NOT NULL` with no default and failed the idle pass's journal write.
         let store = Store::memory().await.unwrap();
+        // runtime: an older schema, written out by hand for this test.
         sqlx::raw_sql(
             "ALTER TABLE eval_runs ADD COLUMN recommended INTEGER NOT NULL DEFAULT 1;
              ALTER TABLE eval_runs ADD COLUMN applied_at INTEGER;
@@ -697,6 +703,7 @@ mod tests {
     #[tokio::test]
     async fn a_base_judged_only_from_the_deck_gains_the_two_search_columns() {
         let store = Store::memory().await.unwrap();
+        // runtime: an older schema, written out by hand for this test.
         sqlx::raw_sql(
             "INSERT INTO search_events (id, query, door, query_vec, vec_dim, embed_model,
                                         created_at, judged_at, verdict)
@@ -721,6 +728,7 @@ mod tests {
     #[tokio::test]
     async fn a_base_that_never_explored_gains_the_borrowed_rank_column() {
         let store = Store::memory().await.unwrap();
+        // runtime: an older schema, written out by hand for this test.
         sqlx::raw_sql(
             "INSERT INTO search_events (id, query, door, query_vec, vec_dim, embed_model,
                                         created_at)
@@ -799,6 +807,7 @@ mod tests {
             .connect_with(opts)
             .await
             .unwrap();
+        // runtime: an older schema, written out by hand for this test.
         sqlx::raw_sql(
             "CREATE TABLE segments (
                id TEXT PRIMARY KEY, corpus_id TEXT NOT NULL, idx INTEGER NOT NULL,

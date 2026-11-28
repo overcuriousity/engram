@@ -180,6 +180,7 @@ impl SqliteVectors {
             .max_connections(conns)
             .connect_with(opts)
             .await?;
+        // runtime: the schema is one script of many statements, applied whole.
         sqlx::raw_sql(SCHEMA).execute(&pool).await?;
         Ok(SqliteVectors { pool, scoring })
     }

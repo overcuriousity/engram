@@ -298,6 +298,18 @@ fn unsafe_is_allowed_only_in_the_contained_ffi_modules() {
         found, allowed,
         "allow(unsafe_code) outside the contained FFI"
     );
+    // In the vector store the allowance is one function's, not the file's.
+    let sqlite = fs::read_to_string(root().join("src/vector/sqlite.rs")).unwrap();
+    let allows: Vec<&str> = sqlite.split("allow(unsafe_code)").collect();
+    assert_eq!(allows.len(), 2, "one allowance in src/vector/sqlite.rs");
+    assert!(
+        !allows[0].ends_with("#![")
+            && allows[1]
+                .trim_start_matches(']')
+                .trim_start()
+                .starts_with("fn register()"),
+        "the allowance in src/vector/sqlite.rs is on `register()` alone"
+    );
     let cargo = fs::read_to_string(root().join("Cargo.toml")).unwrap();
     assert!(cargo.contains("unsafe_code = \"deny\""));
 }
@@ -342,6 +354,7 @@ fn runtime_query_lines(src: &str) -> Vec<usize> {
         "query_as::<",
         "query_scalar::<",
         "sqlx::query::<",
+        "sqlx::raw_sql(",
     ];
     src.lines()
         .enumerate()
