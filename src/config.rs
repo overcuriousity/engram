@@ -1749,7 +1749,17 @@ impl Config {
         let raw = Self::split_lists(raw)?;
         let raw = Self::read_secret_files(raw)?;
         Self::refuse_removed_keys(&raw)?;
-        let mut cfg: Config = raw.clone().try_deserialize()?;
+        let mut cfg: Config = match raw.clone().try_deserialize() {
+            Ok(cfg) => cfg,
+            // With no file read, "missing field `server`" names a symptom: say what is missing.
+            Err(e) if path.is_none() && !Self::default_file_exists() => {
+                return Err(ConfigError::Invalid(format!(
+                    "no config file was read ({e}); pass --config PATH or put config.toml in \
+                     the working directory, with config.example.toml as the template"
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        };
         cfg.apply_learn_mode(&raw);
         cfg.normalize();
         cfg.validate()?;
@@ -1764,6 +1774,13 @@ impl Config {
 
     /// `ENGRAM__A__B_FILE=/path` sets `a.b` to that file's contents, and any
     /// string value `file:///path` is replaced by the contents of `/path`.
+    /// Whether `config.<ext>` is in the working directory, in any format the loader reads.
+    fn default_file_exists() -> bool {
+        ["toml", "json", "yaml", "yml", "ini", "ron", "json5"]
+            .iter()
+            .any(|ext| Path::new(&format!("config.{ext}")).exists())
+    }
+
     /// A variable is one string, so a list set from the environment is comma-separated. Done
     /// here for the keys that are lists: the `config` crate's `list_separator` acts only with
     /// `try_parsing`, which would also read a numeric secret as a number.
@@ -3476,6 +3493,18 @@ mode = "off"
             held(&literal),
             ["auth.local.password_hash", "vector.api_key"]
         );
+    }
+
+    #[test]
+    fn starting_with_no_config_file_says_so() {
+        let _guard = env_guard();
+        // The crate root holds `config.example.toml` but no `config.toml`.
+        if Config::default_file_exists() {
+            return;
+        }
+        let err = Config::load(None).unwrap_err().to_string();
+        assert!(err.contains("no config file was read"), "{err}");
+        assert!(err.contains("--config"), "{err}");
     }
 
     #[test]

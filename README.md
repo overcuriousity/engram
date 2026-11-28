@@ -78,7 +78,8 @@ Offline installs and TLS: [AIRGAP.md](AIRGAP.md).
 
 ### One-shot commands
 
-Each requires `--user <SUBJECT>` and, where it writes, a stopped server.
+Each requires `--user <SUBJECT>`. `--reindex` needs a stopped server; the other
+two run beside it.
 
 - `--reindex` — copy every vector into a fresh collection generation and swap
   the alias.
@@ -104,8 +105,8 @@ engram --delete-user  sub-abc123         # row, credentials, file and alias; nee
 engram --backup /srv/backup/engram-2026-10-17            # online
 engram --backup /srv/backup/engram-2026-10-17 --offline  # point-in-time; refuses while running
 engram --backup-check  /srv/backup/engram-2026-10-17     # exit 0/1
-engram --verify-stores [--user SLUG]                     # read-only
-engram --restore /srv/backup/engram-2026-10-17 [--user SLUG] [--reembed] [--force-version]
+engram --verify-stores [--user SUBJECT]                  # read-only; a slug is taken too
+engram --restore /srv/backup/engram-2026-10-17 [--user SUBJECT] [--reembed] [--force-version]
 ```
 
 A backup directory holds `control.db`, `tenants/<slug>.db`,

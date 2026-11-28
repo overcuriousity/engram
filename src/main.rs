@@ -177,8 +177,7 @@ async fn print_live_ranking(cfg: &Config) {
     println!("# The keys above are where each base starts. Where a base has a");
     println!("# live generation, that is what retrieval uses instead — an idle");
     println!("# pass may have moved a knob since, and an unchanged file does not");
-    println!("# take it back. Turning evolve.autonomous off returns the base to");
-    println!("# the file at the next start.");
+    println!("# take it back.");
     if let Err(e) = live_ranking(cfg).await {
         println!("# (no base could be read from here: {e})");
     }

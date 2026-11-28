@@ -39,6 +39,8 @@ recency_weight = 0.05
 recency_half_life_days = 180
 # Extra score for an artifact tagged `pinned`.
 pinned_boost = 0.15
+# Cosine below which a result is marked a loose match. A floor: each base measures its own line.
+weak_below = 0.35
 # Results one source may contribute; 0 is unlimited. The idle pass may move this.
 per_source_cap = 3
 # Over-fetch factor when the cap or the reranker narrows the list.
@@ -118,15 +120,15 @@ tier = "deep"
 # max_output_tokens = 4096
 # timeout_secs = 900
 # reasoning_effort = "none"
-# One bounded round of extra searches for subjects the excerpts miss.
-# plan = false
+# One bounded round of extra searches for subjects the excerpts miss; false switches it off.
+# plan = true
 # Tier for that planning call.
 # plan_tier = "efficient"
 
 # The decision model: Decide and background judgement run on it. Required.
 # Point it at a System One server (a small, fast, non-thinking model).
 [infer.decide]
-base_url = "http://localhost:8080/v1"
+base_url = "http://localhost:8000/v1"
 model = "clef-flash:9b-q8_0-8192"
 # The server's real window per request, in tokens (at least 1024).
 context_tokens = 8192
@@ -254,6 +256,10 @@ interval_hours = 24
 # max_dedupe_per_tick = 0 turns judging off.
 dedupe_interval_mins = 15
 max_dedupe_per_tick = 20
+# An active artifact unverified for this many days, and found at most stale_max_hits times
+# since, is listed as possibly out of date. Never part of ranking.
+stale_after_days = 365
+stale_max_hits = 0
 
 [feedback]
 # Candidates stored per recorded search.
