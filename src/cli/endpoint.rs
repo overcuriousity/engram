@@ -5,10 +5,20 @@ use crate::error::{Error, Result};
 /// Version-stamped, so a server log says which build asked.
 pub(crate) const USER_AGENT: &str = concat!("engram-cli/", env!("CARGO_PKG_VERSION"));
 
-/// The one HTTP client every verb uses.
+/// How long a read that should be immediate may take: the status line, the due list.
+pub(crate) const QUICK: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The one HTTP client every verb uses. No overall timeout: an answer is streamed for as long
+/// as the model writes. A host that does not answer is given up on at the connect, and one
+/// that goes away mid-answer is found by the keep-alive probes, in about a minute.
 pub(crate) fn client() -> Result<reqwest::Client> {
+    use std::time::Duration;
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
+        .connect_timeout(Duration::from_secs(10))
+        .tcp_keepalive(Duration::from_secs(30))
+        .tcp_keepalive_interval(Duration::from_secs(10))
+        .tcp_keepalive_retries(3u32)
         .build()
         .map_err(|err| Error::Internal(format!("http client: {err}")))
 }
@@ -142,6 +152,39 @@ fn scaffold(path: &std::path::Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_accepts_and_says_nothing_does_not_hold_a_quick_read_for_good() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Accepts, and keeps every connection open without a word.
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let e = Endpoint {
+            url: format!("http://127.0.0.1:{port}"),
+            token: "engram_x".into(),
+        };
+        let asked = client()
+            .unwrap()
+            .get(e.api("/status"))
+            .timeout(QUICK)
+            .send();
+        let err = tokio::time::timeout(QUICK * 4, asked)
+            .await
+            .expect("the read waited on a silent server without end")
+            .unwrap_err();
+        let Error::Validation(msg) = e.unreachable(err) else {
+            panic!("a validation error")
+        };
+        assert_eq!(
+            msg,
+            format!("could not reach http://127.0.0.1:{port}: timed out")
+        );
+    }
 
     #[tokio::test]
     async fn nothing_listening_is_said_as_the_address_and_the_refusal() {
