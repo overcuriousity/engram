@@ -4,10 +4,11 @@ engram: a self-hosted knowledge base searched by meaning, for one person or a sm
 
 ## Rules
 
-This app follows the overcuriousity dev manifest **v2026.11.1**:
-https://github.com/overcuriousity/overcuriousity-dev-manifest/tree/v2026.11.1/manifest
+This app follows the overcuriousity dev manifest **v2026.11.3**:
+https://github.com/overcuriousity/overcuriousity-dev-manifest/tree/v2026.11.3/manifest
 
-- Profile: **everyday**.
+- Language: rust (server), kotlin (Android client). Kind: web. Profile: **everyday**.
+- Qdrant (STK-04) and the FFI `unsafe` in `src/infer/whisper.rs` and `register()` in `src/vector/sqlite.rs` (STK-12) are allowed by the manifest.
 - Read the manifest files in number order before changing UI, security or ops.
 - Before declaring work done, run `manifest/99-review-checklist.md` and `oc-check .`.
 
@@ -34,23 +35,19 @@ https://github.com/overcuriousity/overcuriousity-dev-manifest/tree/v2026.11.1/ma
 - `cargo test --test integration_qdrant -- --ignored` and `cargo test --lib -- --ignored vector::qdrant::tests::live` with a Qdrant at `ENGRAM_TEST_QDRANT`
 - `sh scripts/test-install.sh` after `cargo build`; `shellcheck install.sh build-lowmem.sh extension/pack.sh scripts/*.sh`
 
-## Deviations from the manifest
+## Deviations
 
-| Rule | Deviation | Reason |
-|---|---|---|
-| SQLite only | Qdrant beside SQLite | integral to engram's retrieval; SQLite vectors serve the contained build |
-| `unsafe_code = "forbid"` | `deny`, allowed only in `src/infer/whisper.rs` and `register()` in `src/vector/sqlite.rs` | in-process inference needs FFI; `forbid` cannot be overridden |
-| sqlx migrations | `Store::migrate` / `Control::migrate` | they read a base's columns before touching it; live bases depend on it |
-| compile-time-checked queries | runtime where the SQL is assembled: IN lists, predicates shared by several statements (`REAPABLE`, `OPEN_STATES`, `dealable!`, the gap macros), schema reads, migrators, the contained vector store | each carries a `// runtime:` reason, enforced by `every_runtime_query_says_why` |
-| utoipa OpenAPI + parity test | none | owner's decision |
-| passkeys | none | owner's decision |
-| `oc-kit` dependency | ported into engram's own modules | owner's decision; `oc-check` is a dev-dependency only |
-| musl for both targets | aarch64 is `aarch64-unknown-linux-gnu` | bundled SQLite and the C dependencies were not tried under cargo-zigbuild |
-| no decorative motion | the vector background (`[ui.background]`) stays | owner's decision; it passes the CSP and contrast rules and is static under `prefers-reduced-motion` |
-| destructive actions offer Undo or a typed-name confirmation | a source with no name is deleted from a plain dialog that shows its opening | owner's decision; its only label is the first words of its text, which is not a thing to type |
-| from 150rem a third region (22rem) | none in the workspace: what is due stays under the box at every width | owner's decision |
-| deployment keys top level, app settings under `[app]` | `public_url`, `trusted_proxies`, `allow_plain_http` under `[server]`; existing sections stay | restructuring breaks live configs; **to be streamlined later** (ROADMAP) |
-| origin check on every state-changing request | a bearer request without a cookie skips it | the extension posts from its own origin; not verified in a browser here |
-| deliberate tagged releases | every green push to master is released as `YYYY.MMDD.N` | owner's decision |
-| tower-sessions-sqlx-store 0.15 | 0.16 | 0.15 needs sqlx 0.8; engram is on sqlx 0.9 |
-| sessions per subject | deleting a user signs every browser out | tower-sessions records are opaque to SQL |
+| Rule | Deviation | Why | Status |
+|---|---|---|---|
+| STK table | `Store::migrate` / `Control::migrate` instead of sqlx migrations. | They read a base's columns before touching it; live bases depend on it. | accepted |
+| STK table | Runtime queries where the SQL is assembled (IN lists, shared predicates, schema reads, migrators, the contained vector store); each carries a `// runtime:` reason, enforced by `every_runtime_query_says_why`. | Compile-time checking cannot see assembled SQL. | accepted |
+| STK table | No utoipa OpenAPI, no parity test. | Owner decision. | accepted |
+| STK table | No passkeys. | Owner decision. | accepted |
+| STK table | aarch64 is built for `aarch64-unknown-linux-gnu`, not musl. | Bundled SQLite and the C dependencies were not tried under cargo-zigbuild. | planned |
+| PRI-04 | The vector background (`[ui.background]`) stays; it passes the CSP and contrast rules and is static under `prefers-reduced-motion`. | Owner decision. | accepted |
+| INT-02 | A source with no name is deleted from a plain dialog that shows its opening. | Its only label is the first words of its text, which is not a thing to type. Owner decision. | accepted |
+| LAY-07 | No third region from 150rem in the workspace: what is due stays under the box at every width. | Owner decision. | accepted |
+| COD-06 | `public_url`, `trusted_proxies`, `allow_plain_http` under `[server]`; existing sections stay. | Restructuring breaks live configs; to be streamlined (ROADMAP). | planned |
+| SEC-09 | A bearer request without a cookie skips the origin check. | The extension posts from its own origin; not verified in a browser here. | planned |
+| OPS-01 | Versions are `YYYY.MMDD.N`. | `2026.12.0` would sort below `2026.1129.x` and break Android updates; switches with `2027.1.0` and a new `versionCode` formula. | planned |
+| STK table | Deleting a user signs every browser out. | tower-sessions records are opaque to SQL, so sessions cannot be dropped per subject. | accepted |
