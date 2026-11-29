@@ -2821,6 +2821,9 @@ mod tests {
         assert!(cfg.learn.enabled);
         assert_eq!(cfg.recommend.max_clusters, 5);
         assert_eq!(cfg.recommend.weights.of("network"), 0.6);
+        // Still read: the phone feeds the battery, and the browser the rest of its surroundings.
+        assert_eq!(cfg.recommend.weights.of("power"), 0.2);
+        assert_eq!(cfg.recommend.weights.of("environment"), 0.2);
     }
 
     #[test]

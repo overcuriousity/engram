@@ -26,6 +26,11 @@
   .regions-table table.set-aside td:empty { display: none; }
 }
 
+/* The switch stays beside the state it changes, not at the far edge of a wide table page. */
+.health > .oc-notice__text { flex: 0 1 auto; }
+/* The switch's gloss sits under its row and closes the block. */
+.health-gloss { margin: var(--space-1) 0 var(--space-4); }
+
 .head-aside { display: flex; align-items: baseline; gap: 0.75rem; flex-wrap: wrap; }
 
 /* Rows, not a table: only the name and whether it is done are worth reading. */

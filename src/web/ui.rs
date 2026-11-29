@@ -177,6 +177,7 @@ pub(crate) fn sweep_label(stage: &str) -> &str {
         "read" => "Reading notes",
         "label" => "Labelling searches",
         "deepen" => "Looking deeper",
+        "audit" => "Checking rewrites",
         other => other,
     }
 }
@@ -499,6 +500,10 @@ const SWEEP_WORDS: &[(&str, &str, &str)] = &[
     ("decisions", "applied", "decisions applied"),
     ("decisions", "reasked", "changed, asked again"),
     ("decisions", "kept", "decisions kept"),
+    ("audit", "audited", "rewrites checked"),
+    ("audit", "undone", "rewrites taken back"),
+    ("audit", "kept", "rewrites left standing"),
+    ("audit", "unjudged", "rewrites the judge would not read"),
 ];
 
 pub(crate) fn tally_sweep(stage: &str, detail: &str, totals: &mut Vec<(String, i64)>) {
@@ -612,14 +617,10 @@ pub struct OfferView {
     pub snippet: String,
     /// Count words on a thin rung ("Twice before"); empty on the random card, which claims nothing.
     pub rung: String,
-    /// Empty on the lower two rungs.
-    pub blocks: String,
     /// `08.08., 15:04`, or empty.
     pub when: String,
     /// `?rec=<slot>&rung=<rung>`, or empty: tells `artifact_detail` this open came from an offer.
     pub rec: String,
-    /// For the `<details>`.
-    pub detail: String,
     /// `pattern`, `similar`, `tentative`, `random`; posted back on confirmation and read by `Rung::parse`.
     pub kind: String,
     /// Empty on the random card, which has no cluster.
@@ -713,7 +714,7 @@ pub(crate) async fn record_seen(tenant: &Tenant, artifact_id: &str, rung: &str, 
 fn offer_view(o: crate::core::recommend::Offer, snippet: String) -> OfferView {
     use crate::core::recommend::Rung;
     OfferView {
-        // A sentence, not a rung name; the signals are in Details.
+        // A sentence, not a rung name.
         rung: match o.rung {
             Rung::Pattern => "Pattern · opened around this time, like".to_string(),
             Rung::Similar => "Similar · like what you opened".to_string(),
@@ -726,7 +727,6 @@ fn offer_view(o: crate::core::recommend::Offer, snippet: String) -> OfferView {
             // Nothing about the situation produced it, so nothing is claimed.
             Rung::Random => String::new(),
         },
-        blocks: o.blocks.join(", "),
         // In the zone it happened in.
         when: o
             .at
@@ -748,7 +748,6 @@ fn offer_view(o: crate::core::recommend::Offer, snippet: String) -> OfferView {
         id: o.artifact_id,
         title: o.title,
         snippet,
-        detail: o.detail,
     }
 }
 
@@ -2633,8 +2632,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_reason_line_is_markup_a_browser_will_not_rearrange() {
-        // A `p` may hold only phrasing content; the parser would close it before `details`.
+    async fn the_reason_line_says_why_and_shows_no_raw_signals() {
+        // The bundle and the contribution numbers are not for the home screen (#136).
         let (app, cookie, _aid) = app_with_a_learned_situation().await;
         let body = crate::web::test_support::body_of(
             app.clone()
@@ -2653,11 +2652,10 @@ mod tests {
                 .any(|term| body.contains(term)),
             "no reason line at all: {body}"
         );
-        assert!(body.contains(r#"<div class="muted offer-why">"#), "{body}");
-        assert!(
-            !body.contains("<p class=\"muted offer-why\">"),
-            "the reason line must not be a paragraph: {body}"
-        );
+        assert!(body.contains(r#"<p class="muted offer-why">"#), "{body}");
+        for raw in ["<details", "contributions", "Europe/Berlin"] {
+            assert!(!body.contains(raw), "the card shows {raw}: {body}");
+        }
     }
 
     #[tokio::test]
@@ -3261,8 +3259,6 @@ mod tests {
                     kind: "pattern".into(),
                     rung: String::new(),
                     when: String::new(),
-                    detail: String::new(),
-                    blocks: String::new(),
                     slot: String::new(),
                 }),
             })

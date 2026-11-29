@@ -4,7 +4,7 @@
   {% if d.lineage.roots.is_empty() %}
   Written from artifacts that are gone
   {% else %}
-  Written from {{ d.lineage.leaves() }} artifacts
+  {% if d.rescued %}Rescued by a model from {{ d.lineage.leaves() }} artifacts before they were buried{% else %}Written by a model from {{ d.lineage.leaves() }} artifacts{% endif %}
   {% endif %}
 </div>
 {% endif %}

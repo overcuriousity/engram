@@ -1,0 +1,28 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(DISTINCT c.event_id) AS \"n!: i64\", MAX(e.created_at) AS \"last: i64\"\n               FROM ask_citations c JOIN ask_events e ON e.id = c.event_id\n               WHERE c.artifact_id = ? AND c.used = 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "n!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "last: i64",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "632ae9fc1ca71027f585df9cca2902e925b5a1a94e3d7528e502378e77c782dd"
+}

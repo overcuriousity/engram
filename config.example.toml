@@ -344,6 +344,7 @@ device = 0.8
 viewport = 0.4
 locale = 0.3
 network = 0.6
+# Battery: sent by the phone only.
 power = 0.2
 environment = 0.2
 month_cycle = 0.0

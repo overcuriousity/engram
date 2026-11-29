@@ -5,7 +5,7 @@ use crate::tenants::Tenant;
 use askama::Template;
 use axum::Router;
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 
 use crate::error::Result;
 use crate::fmt::{ago, fmt_duration, fmt_elapsed, fmt_time};
@@ -115,7 +115,108 @@ const DEPRECATED_CAP: i64 = 50;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/ui/insights", get(page))
+        .route("/ui/insights/freeze", post(freeze))
         .route("/ui/ops", get(moved))
+}
+
+#[derive(serde::Deserialize)]
+struct FreezeForm {
+    frozen: bool,
+}
+
+/// The form names the state it wants, so a second press on a stale page changes nothing.
+async fn freeze(
+    tenant: Tenant,
+    axum::extract::Form(f): axum::extract::Form<FreezeForm>,
+) -> UiResult<Response> {
+    tenant.core.set_frozen(f.frozen).await?;
+    Ok(Redirect::to("/ui/insights").into_response())
+}
+
+/// The page's first line: the first of failing, frozen, suspended and working that holds.
+struct Health {
+    /// The kit's notice kind and its icon: symbol and colour together.
+    kind: &'static str,
+    icon: &'static str,
+    state: &'static str,
+    gloss: String,
+    /// Which way the switch beside it goes; said by the button even while a failure outranks it.
+    frozen: bool,
+}
+
+impl Health {
+    fn of(failures: usize, frozen: bool, suspended: bool) -> Self {
+        let (kind, icon, state, gloss) = match (failures, frozen, suspended) {
+            (1.., _, _) => (
+                "danger",
+                "circle-x",
+                "Something is failing",
+                format!(
+                    "{failures} run{} failed in the last day",
+                    if failures == 1 { "" } else { "s" }
+                ),
+            ),
+            (0, true, _) => (
+                "info",
+                "info",
+                "Frozen",
+                "nothing changes on its own · capture, search and ask continue".into(),
+            ),
+            (0, false, true) => (
+                "warning",
+                "triangle-alert",
+                "Suspended",
+                "its evidence no longer agrees with your verdicts".into(),
+            ),
+            (0, false, false) => (
+                "success",
+                "circle-check",
+                "Working on its own",
+                "nothing here needs you".into(),
+            ),
+        };
+        Self {
+            kind,
+            icon,
+            state,
+            gloss,
+            frozen,
+        }
+    }
+}
+
+/// "Checked 12 rewrites in the last day, took back 1"; absent when no audit pass ran.
+fn audit_line(day: &[crate::store::sweeps::SweepRun]) -> Option<String> {
+    let mut totals: Vec<(String, i64)> = Vec::new();
+    for r in day.iter().filter(|r| r.stage == crate::jobs::audit::STAGE) {
+        tally_sweep(&r.stage, &r.detail, &mut totals);
+    }
+    let n = |word: &str| {
+        totals
+            .iter()
+            .find(|(w, _)| w == word)
+            .map_or(0, |(_, n)| *n)
+    };
+    let (checked, undone, kept, unread) = (
+        n("rewrites checked"),
+        n("rewrites taken back"),
+        n("rewrites left standing"),
+        n("rewrites the judge would not read"),
+    );
+    if checked + unread == 0 {
+        return None;
+    }
+    let mut s = format!(
+        "Checked {checked} rewrite{} in the last day, took back {undone}",
+        if checked == 1 { "" } else { "s" }
+    );
+    if kept > 0 {
+        s.push_str(&format!(", left {kept} standing"));
+    }
+    if unread > 0 {
+        s.push_str(&format!(" · {unread} still to read"));
+    }
+    Some(s)
 }
 
 #[derive(serde::Serialize)]
@@ -178,6 +279,9 @@ pub(crate) struct SweepRunRow {
 #[derive(Template)]
 #[template(path = "insights.html")]
 struct InsightsTemplate {
+    health: Health,
+    /// See `audit_line`.
+    audit: Option<String>,
     held: crate::store::insights::Held,
     /// Bucketed in units of an open.
     used: Vec<crate::store::insights::Bucket>,
@@ -778,7 +882,14 @@ async fn page(tenant: Tenant) -> UiResult<Response> {
         })
         .collect();
 
+    let evolve = evolve_view(&tenant.core).await?;
     Ok(HtmlTemplate(InsightsTemplate {
+        health: Health::of(
+            last_day_failures,
+            tenant.core.frozen().await?,
+            evolve.as_ref().is_some_and(|e| e.suspended.is_some()),
+        ),
+        audit: audit_line(&day),
         waiting_acts: tenant
             .core
             .store
@@ -788,7 +899,7 @@ async fn page(tenant: Tenant) -> UiResult<Response> {
             .filter_map(|(q, n)| Some((tenant.core.appliers.get(&q)?.label(), n)))
             .collect(),
         sleep: sleep_view(&tenant.core).await?,
-        evolve: evolve_view(&tenant.core).await?,
+        evolve,
         held: tenant.core.store.held().await?,
         used: tenant
             .core
@@ -901,6 +1012,7 @@ fn sleep_sentence(r: &crate::store::sleep_runs::SleepRun) -> String {
         "no_evidence" => s.push_str("nothing moved: no evidence on either side. "),
         "activity" => s.push_str("stopped: you came back. "),
         "budget" => s.push_str("budget spent. "),
+        "frozen" => s.push_str("frozen: the ranking stayed as it was. "),
         _ => {}
     }
     s.push_str(&format!(
@@ -1082,6 +1194,11 @@ fn action_str(a: &crate::store::actions::Action) -> String {
         ),
     };
     let ended = match a.undone_by {
+        Some(UndoneBy::Evidence)
+            if a.undone_reason.as_deref() == Some(crate::jobs::audit::REASON) =>
+        {
+            " — taken back by the base's own check: the rewrite no longer passes it"
+        }
         Some(UndoneBy::Evidence) => " — taken back on evidence",
         Some(UndoneBy::Operator) => " — undone by you",
         None => "",
@@ -2132,12 +2249,109 @@ mod tests {
     async fn a_suspended_base_says_so_before_anything_else() {
         let (core, _) = crate::jobs::tune::test_support::suspended().await;
         let body = insights(core).await;
-        let suspended_at = body.find("Not moving").expect("said");
-        let history_at = body.find("adopted").unwrap_or(usize::MAX);
+        let suspended_at = body.find("<b>Suspended</b>").expect("said");
+        let measures_at = body.find("What this memory is like").expect("the page");
+        assert!(suspended_at < measures_at, "the state is the first line");
+        assert!(body.contains("no better than chance"), "{body}");
+    }
+
+    #[test]
+    fn the_first_line_names_the_first_state_that_holds() {
+        use super::Health;
+        assert_eq!(Health::of(2, true, true).state, "Something is failing");
+        assert_eq!(Health::of(0, true, true).state, "Frozen");
+        assert_eq!(Health::of(0, false, true).state, "Suspended");
+        let working = Health::of(0, false, false);
+        assert_eq!(working.state, "Working on its own");
+        assert_eq!((working.kind, working.icon), ("success", "circle-check"));
         assert!(
-            suspended_at < history_at,
-            "the reason comes before the history"
+            Health::of(2, true, false).frozen,
+            "the switch still says which way it is"
         );
+    }
+
+    #[tokio::test]
+    async fn the_switch_on_insights_freezes_the_base_and_resumes_it() {
+        use crate::web::test_support::{app_session_and_core, form, get_body};
+        let (app, cookie, core) = app_session_and_core().await;
+        let page = get_body(&app, &cookie, "/ui/insights").await;
+        assert!(page.contains("<b>Working on its own</b>"), "{page}");
+        assert!(page.contains(r#"name="frozen" value="true""#), "{page}");
+        assert!(page.contains(">Freeze</button>"), "{page}");
+        for (want, state, button) in [
+            (true, "Frozen", "Resume"),
+            (false, "Working on its own", "Freeze"),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(form(
+                    "/ui/insights/freeze",
+                    &cookie,
+                    &format!("frozen={want}"),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::SEE_OTHER);
+            assert_eq!(res.headers()["location"], "/ui/insights");
+            assert_eq!(core.frozen().await.unwrap(), want);
+            let page = get_body(&app, &cookie, "/ui/insights").await;
+            assert!(page.contains(&format!("<b>{state}</b>")), "{page}");
+            assert!(page.contains(&format!(">{button}</button>")), "{page}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_report_says_what_the_audit_checked_and_took_back() {
+        let core = crate::core::test_support::test_core().await;
+        let before = insights(core.clone()).await;
+        assert!(
+            !before.contains("Checked "),
+            "an audit that never ran was reported"
+        );
+        for detail in [
+            r#"{"audited":7,"passed":6,"undone":1,"kept":0,"unjudged":0}"#,
+            r#"{"audited":5,"passed":3,"undone":0,"kept":2,"unjudged":1}"#,
+        ] {
+            core.store
+                .record_sweep_run(crate::jobs::audit::STAGE, crate::store::now(), "ok", detail)
+                .await
+                .unwrap();
+        }
+        let body = insights(core).await;
+        assert!(
+            body.contains("Checked 12 rewrites in the last day, took back 1, left 2 standing · 1 still to read"),
+            "{body}"
+        );
+        assert!(
+            body.contains("Checking rewrites"),
+            "the sweep table names the stage: {body}"
+        );
+    }
+
+    #[test]
+    fn an_act_the_audit_took_back_says_so_in_the_journal() {
+        use crate::store::actions::{Action, Job, Kind, UndoneBy};
+        let row = |reason: &str| Action {
+            id: "a".into(),
+            at: 0,
+            job: Job::Sleep,
+            kind: Kind::Condense,
+            subject_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+            survivor_id: None,
+            detail: None,
+            evidence_json: "{}".into(),
+            pair_score: None,
+            undone_at: Some(1),
+            undone_by: Some(UndoneBy::Evidence),
+            undone_reason: Some(reason.into()),
+        };
+        let audited = super::action_str(&row(crate::jobs::audit::REASON));
+        assert!(
+            audited
+                .ends_with("taken back by the base's own check: the rewrite no longer passes it"),
+            "{audited}"
+        );
+        assert!(super::action_str(&row("use")).ends_with("taken back on evidence"));
     }
 
     #[tokio::test]

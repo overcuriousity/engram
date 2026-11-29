@@ -10,6 +10,11 @@ Versions are CalVer (`YYYY.MMDD.N`); the release workflow turns `[Unreleased]` i
 - The base audits its own rewrites. While it is quiet it reads merges, condensed and promoted notes, rescues and anything stored unchecked against what they were written from, twice, and takes back the ones that do not pass: the journal row says "audit: the rewrite no longer passes its check". Each is read once per judge and wording of the check, so a new decision model reads them all again. A rewrite with no journal row to undo it by is kept and flagged `unfaithful`. `evolve.audit_per_run` (5); the counts are in the sweep history as `audit`.
 - Keep as written: `PATCH /api/v1/artifacts/{id}` with `protected: true` marks a note the base then never condenses, merges away, supersedes, retires or buries on its own; a pair that would have hidden it is left with the reason `protected`, and a marked passage stays in results beside the rewrite of its window. The artifact carries `protected`.
 - A freeze switch: `POST /api/v1/freeze` with `{ "frozen": true }` stops every change the base makes on its own, and `GET /api/v1/status` says `frozen`. Sure decisions wait and are carried out once it is cleared; capture, search, ask, recording and undos on retrieval evidence go on.
+- Insights opens with one line: something is failing, frozen, suspended, or working on its own. Freeze and Resume are beside it.
+- Insights says what the audit did in the last day ("Checked 12 rewrites, took back 1"), the journal says which acts the base's own check took back, and the sweep history words the audit's counts.
+- Keep as written is a toggle on a note's page, with its mark under the text.
+- A note's page says how many answers cited it and when last, and a promoted rewrite says when it was rewritten and how often its passages had been opened by then (#80).
+- A condensed note says a model shortened it, and its earlier versions can be read where they are listed.
 
 ### Changed
 - Background judgement has two bands: from a question's line the base acts, below it it leaves, and nobody is asked. A sure pick whose swapped read disagreed is left. A sure pick on a pair that may not be acted on alone, or a duplicate nothing can write, is left and the pair stays pending.
@@ -21,8 +26,11 @@ Versions are CalVer (`YYYY.MMDD.N`); the release workflow turns `[Unreleased]` i
 - The idle pass adopts a ranking change only on an exact sign test: the searches it placed better against those it placed worse, at 0.05 divided by the number of candidates the pass scored. The same question asked several times counts once. Before, two net better searches were enough, with no correction for the twenty-odd candidates tried. Taking a change back is as easy as before.
 - `config.example.toml` carries a filled-in `[infer.rerank]` block and the README the one command that serves it. Starting without a reranker is logged as a warning that says what is lost.
 - Condensing rewrites only text a model wrote and nobody has edited. Before, the note typed beside a capture and a rewrite a person had edited could be shortened in place.
+- A note flagged `unfaithful` says "failed the check against its sources" on its page. A merge says "Written by a model from N artifacts"; a rescue says it was rescued before its sources were buried, and no longer lists the job's name as a question that was asked.
+- The browser no longer reads device memory, the battery or the number of audio outputs (#136). The phone still sends them, so `recommend.weights.power` and `environment` stay; a browser's device is told apart without its memory, so what was learned on one starts again.
 
 ### Removed
+- The `Details` disclosure on the offer card, with the raw bundle and the contribution numbers (#136).
 - The Unsure list: its block on Insights, `GET /api/v1/unsure`, `POST /api/v1/unsure/{id}/answer` and `/again`, `unsure` in `GET /api/v1/status` and in `engram status`, and `decide.ask_open_max` and `decide.ask_lapse_days`. A config that still sets the two keys loads; they are ignored.
 
 ## [2026.1129.1] - 2026-11-29

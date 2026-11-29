@@ -67,8 +67,6 @@ pub struct Offer {
     pub at: Option<i64>,
     /// The event's own zone; the current bundle's would misdate every situation recorded on a trip.
     pub at_tz: Option<String>,
-    /// The raw bundle and the contribution numbers, JSON, for the `<details>`.
-    pub detail: String,
 }
 
 impl Core {
@@ -172,18 +170,6 @@ impl Core {
                         .pointer("/bundle/tz")
                         .and_then(serde_json::Value::as_str)
                         .map(str::to_string),
-                    detail: serde_json::json!({
-                        "score": score,
-                        "events": cluster.events,
-                        "weight": cluster.weight,
-                        "bundle": bundle,
-                        "representative": rep,
-                        "contributions": all
-                            .iter()
-                            .copied()
-                            .collect::<std::collections::BTreeMap<_, _>>(),
-                    })
-                    .to_string(),
                 }));
             }
         }
@@ -209,7 +195,6 @@ impl Core {
                 blocks: Vec::new(),
                 at: None,
                 at_tz: None,
-                detail: serde_json::json!({ "bundle": bundle }).to_string(),
             }))
     }
 }
@@ -907,7 +892,6 @@ mod tests {
                 offer.blocks
             );
         }
-        assert!(offer.detail.contains("battery"), "{}", offer.detail);
     }
 
     #[tokio::test]
@@ -929,25 +913,6 @@ mod tests {
             offer.as_ref().is_none_or(|o| o.rung != Rung::Pattern),
             "got {offer:?}"
         );
-    }
-
-    #[tokio::test]
-    async fn the_details_carry_the_bundle_and_the_numbers() {
-        let core = recommending_core(FRIDAY).await;
-        let aid = seed_artifact(&core, "recycling centre").await;
-        learn(&core, &aid, "alice", FRIDAY - 7 * 86_400, &phone_bundle()).await;
-
-        let offer = core
-            .offer(Some("alice"), &phone_bundle())
-            .await
-            .unwrap()
-            .unwrap();
-        let d: serde_json::Value = serde_json::from_str(&offer.detail).unwrap();
-        assert_eq!(d["bundle"]["tz"], "Europe/Berlin");
-        assert!(d["contributions"].is_object());
-        assert!(d["contributions"]["weekday"].is_number());
-        assert!(d["score"].is_number());
-        assert_eq!(d["representative"]["at"], FRIDAY - 7 * 86_400);
     }
 
     #[tokio::test]

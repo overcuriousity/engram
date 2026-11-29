@@ -12,14 +12,7 @@
   <a class="offer-title name-opening" href="/ui/artifacts/{{ o.id }}{{ o.rec }}">{{ o.snippet }}</a>
   {% endif %}
   {% if !o.rung.is_empty() %}
-  {# A div: a p cannot hold details. #}
-  <div class="muted offer-why">{{ o.rung }}{% if !o.when.is_empty() %} {{ o.when }}{% endif %}
-    <details class="offer-detail">
-      <summary>Details</summary>
-      <pre class="mono">{% if !o.blocks.is_empty() %}signals: {{ o.blocks }}
-{% endif %}{{ o.detail }}</pre>
-    </details>
-  </div>
+  <p class="muted offer-why">{{ o.rung }}{% if !o.when.is_empty() %} {{ o.when }}{% endif %}</p>
   {% endif %}
 {% endif %}
 </div>

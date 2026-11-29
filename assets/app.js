@@ -1005,23 +1005,15 @@
   // Synchronous, since htmx reads `hx-vals js:` synchronously; async sources are cached at load.
   // No canvas, WebGL or font probing: constant for one person, and randomised by hardened browsers.
   var slow = {
-    battery_level: null, charging: null,
-    audio_outputs: null, audio_inputs: null, video_inputs: null,
+    audio_inputs: null, video_inputs: null,
     keyboard_layout: null, screens: null, place: null
   };
 
   function primeSlow() {
-    if (navigator.getBattery) {
-      navigator.getBattery().then(function (b) {
-        slow.battery_level = b.level;
-        slow.charging = b.charging;
-      }).catch(function () {});
-    }
     if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
       navigator.mediaDevices.enumerateDevices().then(function (list) {
-        var n = { audiooutput: 0, audioinput: 0, videoinput: 0 };
+        var n = { audioinput: 0, videoinput: 0 };
         list.forEach(function (d) { if (d.kind in n) n[d.kind] += 1; });
-        slow.audio_outputs = n.audiooutput;
         slow.audio_inputs = n.audioinput;
         slow.video_inputs = n.videoinput;
       }).catch(function () {});
@@ -1168,13 +1160,9 @@
         || navigator.platform || null;
       b.ua_family = uaFamily();
       b.cores = navigator.hardwareConcurrency || null;
-      b.memory_gb = navigator.deviceMemory || null;
       b.touch = navigator.maxTouchPoints > 0;
       b.orientation = window.innerHeight >= window.innerWidth ? 'portrait' : 'landscape';
       b.network = netKind();
-      b.battery_level = slow.battery_level;
-      b.charging = slow.charging;
-      b.audio_outputs = slow.audio_outputs;
       // Stored, not encoded. See the Bundle struct in core/context.rs.
       var conn = navigator.connection || navigator.mozConnection || {};
       b.place = slow.place;
@@ -1208,6 +1196,10 @@
       b.keyboard_layout = slow.keyboard_layout;
       b.hour_cycle = Intl.DateTimeFormat().resolvedOptions().hourCycle || null;
       // Filled by the app; listed so the test in context.rs sees the whole vocabulary.
+      b.memory_gb = null;
+      b.battery_level = null;
+      b.charging = null;
+      b.audio_outputs = null;
       b.audio_route = null;
       b.dnd = null;
       b.ringer = null;

@@ -30,8 +30,17 @@ pub struct ArtifactDetail {
     pub html: String,
     pub category: Option<String>,
     pub tags: Vec<String>,
+    /// In words where a name would not say it; see `flag_words`.
     pub flags: Vec<String>,
     pub flag_detail: Option<String>,
+    /// A person's "keep as written"; see `Chunk::protected`.
+    pub protected: bool,
+    /// Written to keep what notes about to be buried said; its cue is the job's, not a question.
+    pub rescued: bool,
+    /// For a rewrite a promotion wrote: when, and what its passages had earned by then.
+    pub earned: Option<String>,
+    /// `None` until an answer has drawn on it.
+    pub answered: Option<String>,
     /// Opening a hidden artifact by link has to say why it is not in results.
     pub superseded_by: Option<String>,
     pub status: crate::store::artifacts::ArtifactStatus,
@@ -71,7 +80,7 @@ pub struct ArtifactDetail {
     pub tag: Option<String>,
     /// One line each: class, the shortened question, and where it last found this.
     pub probes: Vec<String>,
-    /// `(n, when, action id)`, oldest first; the action id is the undo target while the condensation is open.
+    /// `(n, when, text)`, oldest first: the wording each condensation replaced.
     pub versions: Vec<(i64, String, String)>,
     /// The open condensation's action id, for the button that puts the last version back.
     pub condensed: Option<String>,
@@ -390,7 +399,7 @@ pub(crate) async fn about(
         .versions_of(&c.id)
         .await?
         .iter()
-        .map(|v| (v.n, ago(v.created_at), v.action_id.clone()))
+        .map(|v| (v.n, ago(v.created_at), v.text.clone()))
         .collect();
     let condensed = core
         .store
@@ -404,6 +413,46 @@ pub(crate) async fn about(
         condensed,
         due_in,
     })
+}
+
+/// The audit's flag is a verdict about the text, so it is said as one; the rest are their names.
+fn flag_words(flag: &str) -> &str {
+    match flag {
+        crate::jobs::audit::FLAG_UNFAITHFUL => "failed the check against its sources",
+        other => other,
+    }
+}
+
+/// "Rewritten by a model on 2026-08-14 · its passages had been opened 4 times". Only where an
+/// open promotion stands behind the window; a capture's own rewrite earned nothing.
+async fn earned(
+    core: &crate::core::Core,
+    c: &crate::store::artifacts::Chunk,
+) -> Result<Option<String>> {
+    let (Some(corpus_id), Some(idx)) = (c.corpus_id.as_deref(), c.segment_idx) else {
+        return Ok(None);
+    };
+    if c.provenance != crate::store::artifacts::Provenance::Captured {
+        return Ok(None);
+    }
+    let key = crate::jobs::promote::window_key(corpus_id, idx);
+    let Some(a) = core
+        .store
+        .open_action_on(&key, crate::store::actions::Kind::Promote)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let opens = core.store.passage_opens(corpus_id, idx, a.at).await?;
+    Ok(Some(format!(
+        "Rewritten by a model on {} · its passages had been {}",
+        crate::fmt::fmt_day(a.at),
+        match opens {
+            0 => "used enough to earn it".to_string(),
+            1 => "opened once".to_string(),
+            n => format!("opened {n} times"),
+        }
+    )))
 }
 
 pub(crate) async fn build_artifact_detail(
@@ -477,8 +526,22 @@ pub(crate) async fn build_artifact_detail(
             .reading_yes(artifact_id, &crate::core::judging::catalogue::time_bound())
             .await?
             .is_some_and(|y| y >= crate::jobs::read::TIME_BOUND_AT);
+    let rescued = c.cues.iter().any(|q| q.starts_with("reap rescue"));
+    let earned = earned(core, &c).await?;
+    let answered = match core.store.answers_citing(artifact_id).await? {
+        (0, _) | (_, None) => None,
+        (n, Some(last)) => Some(format!(
+            "Cited in {n} answer{} · last {}",
+            if n == 1 { "" } else { "s" },
+            crate::fmt::fmt_day(last)
+        )),
+    };
     Ok(ArtifactDetail {
         may_be_out_of_date,
+        protected: c.protected,
+        rescued,
+        earned,
+        answered,
         reminder,
         tag,
         probes,
@@ -498,7 +561,7 @@ pub(crate) async fn build_artifact_detail(
         text: c.text,
         category: c.category,
         tags: c.tags,
-        flags: c.flags,
+        flags: c.flags.iter().map(|f| flag_words(f).to_string()).collect(),
         flag_detail: c.flag_detail,
         superseded_by: c.superseded_by,
         status: c.status,
@@ -506,7 +569,10 @@ pub(crate) async fn build_artifact_detail(
         caveats: c.caveats,
         merged: c.provenance.is_model_written(),
         synthesized: c.provenance == crate::store::artifacts::Provenance::Synthesized,
-        cues: c.cues,
+        cues: match rescued {
+            true => Vec::new(),
+            false => c.cues,
+        },
         corpus_id: c.corpus_id,
         corpus_restored: src.as_ref().is_some_and(|s| s.restored_at.is_some()),
         segment_idx: c.segment_idx,
@@ -613,6 +679,28 @@ async fn put_artifact(
         c: artifact_view(&c),
     })
     .into_response())
+}
+
+#[derive(serde::Deserialize)]
+struct ProtectForm {
+    on: bool,
+    #[serde(default)]
+    terms: String,
+}
+
+/// "Keep as written". The form names the state it wants; without htmx it lands on the note's page.
+async fn protect(
+    tenant: Tenant,
+    headers: axum::http::HeaderMap,
+    Path(aid): Path<String>,
+    Form(f): Form<ProtectForm>,
+) -> UiResult<Response> {
+    tenant.core.store.set_protected(&aid, f.on).await?;
+    if headers.contains_key("hx-request") {
+        let d = build_artifact_detail(&tenant.core, &aid, &f.terms).await?;
+        return Ok(HtmlTemplate(ArtifactDetailFragment { d }).into_response());
+    }
+    Ok(Redirect::to(&format!("/ui/artifacts/{aid}")).into_response())
 }
 
 #[derive(serde::Deserialize)]
@@ -762,6 +850,7 @@ pub(crate) fn routes() -> Router<AppState> {
             post(dismiss_link),
         )
         .route("/ui/artifacts/{id}/delete", post(delete_artifact_ui))
+        .route("/ui/artifacts/{id}/protect", post(protect))
         .route("/ui/artifacts/{id}/reminder", post(save_reminder))
         .route("/ui/artifacts/{id}/reminder/remove", post(remove_reminder))
         .route("/ui/artifacts/{id}/dwell", post(artifact_dwell))
@@ -1409,10 +1498,144 @@ mod tests {
             "the earlier merge's own sources are drawn under it: {page}"
         );
         assert!(
-            page.contains("Written from 3 artifacts"),
+            page.contains("Written by a model from 3 artifacts"),
             "the count is of captures, not of the route they took: {page}"
         );
         assert!(page.contains("replaced by this"), "{page}");
+    }
+
+    async fn a_note(core: &crate::core::Core) -> String {
+        let src = core.ingest("raw", "web", None).await.unwrap();
+        let new = crate::store::artifacts::NewArtifact {
+            text: "mount the loop image".into(),
+            ..Default::default()
+        };
+        let made = core.store.insert_artifacts(&src.id, &[new]).await.unwrap();
+        made[0].id.clone()
+    }
+
+    #[tokio::test]
+    async fn keep_as_written_is_a_toggle_on_the_note_and_shows_its_mark() {
+        let (app, cookie, core) = app_session_and_core().await;
+        let id = a_note(&core).await;
+        let uri = format!("/ui/artifacts/{id}");
+        let page = get_body(&app, &cookie, &uri).await;
+        assert!(page.contains(r#"aria-pressed="false""#), "{page}");
+        assert!(!page.contains("Kept as written"), "{page}");
+
+        let mut req = form(&format!("{uri}/protect"), &cookie, "on=true");
+        req.headers_mut()
+            .insert("hx-request", "true".parse().unwrap());
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let pane = body_of(res).await;
+        assert!(pane.contains(r#"aria-pressed="true""#), "{pane}");
+        assert!(pane.contains("Kept as written"), "{pane}");
+        assert!(pane.contains(r#"name="on" value="false""#), "{pane}");
+        assert!(core.store.get_artifact(&id).await.unwrap().protected);
+
+        // Without htmx the press lands back on the note.
+        let res = app
+            .clone()
+            .oneshot(form(&format!("{uri}/protect"), &cookie, "on=false"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        assert_eq!(res.headers()["location"], uri.as_str());
+        assert!(!core.store.get_artifact(&id).await.unwrap().protected);
+    }
+
+    #[tokio::test]
+    async fn a_note_the_audit_flagged_says_so_in_words() {
+        let (app, cookie, core) = app_session_and_core().await;
+        let id = a_note(&core).await;
+        core.store
+            .set_artifact_flags(
+                &id,
+                &[crate::jobs::audit::FLAG_UNFAITHFUL.to_string()],
+                None,
+            )
+            .await
+            .unwrap();
+        let page = get_body(&app, &cookie, &format!("/ui/artifacts/{id}")).await;
+        assert!(
+            page.contains("failed the check against its sources"),
+            "{page}"
+        );
+        assert!(page.contains("oc-notice--warning"), "{page}");
+    }
+
+    #[tokio::test]
+    async fn a_promoted_rewrite_says_what_earned_it_and_what_it_has_answered() {
+        use crate::store::artifacts::{NewArtifact, Provenance};
+        let (app, cookie, core) = app_session_and_core().await;
+        let src = core.ingest("the loop image", "web", None).await.unwrap();
+        let window = |text: &str| NewArtifact {
+            text: text.into(),
+            segment_idx: Some(0),
+            ..Default::default()
+        };
+        let passage = core
+            .store
+            .insert_artifacts_with_provenance(&src.id, &[window("verbatim")], Provenance::Passage)
+            .await
+            .unwrap()
+            .remove(0);
+        let rewrite = core
+            .store
+            .insert_artifacts(&src.id, &[window("rewritten")])
+            .await
+            .unwrap()
+            .remove(0);
+        let uri = format!("/ui/artifacts/{}", rewrite.id);
+        let plain = get_body(&app, &cookie, &uri).await;
+        assert!(!plain.contains("Rewritten by a model"), "{plain}");
+        assert!(!plain.contains("Cited in"), "{plain}");
+
+        let now = crate::store::now();
+        for _ in 0..2 {
+            core.store
+                .record_interaction(&passage.id, "opened", None, None, now - 60)
+                .await
+                .unwrap();
+        }
+        core.store
+            .record_action(&crate::store::actions::NewAction {
+                job: crate::store::actions::Job::Promote,
+                kind: crate::store::actions::Kind::Promote,
+                subject_id: crate::jobs::promote::window_key(&src.id, 0),
+                survivor_id: None,
+                detail: None,
+                evidence: serde_json::json!({ "passage": passage.id }),
+                pair_score: None,
+            })
+            .await
+            .unwrap();
+        core.store
+            .record_ask(crate::store::asks::NewAsk {
+                question: "how did I mount it?".into(),
+                answer: "with losetup".into(),
+                citations: vec![crate::store::asks::NewAskCitation {
+                    artifact_id: rewrite.id.clone(),
+                    score: 0.9,
+                    used: true,
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let page = get_body(&app, &cookie, &uri).await;
+        let day = crate::fmt::fmt_day(now);
+        assert!(
+            page.contains(&format!(
+                "Rewritten by a model on {day} · its passages had been opened 2 times"
+            )),
+            "{page}"
+        );
+        assert!(
+            page.contains(&format!("Cited in 1 answer · last {day}")),
+            "{page}"
+        );
     }
 
     #[tokio::test]
