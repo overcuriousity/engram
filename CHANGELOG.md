@@ -5,6 +5,9 @@ Versions are CalVer (`YYYY.MMDD.N`); the release workflow turns `[Unreleased]` i
 
 ## [Unreleased]
 
+### Changed
+- A note that asks to be reminded but names no time is kept as an undated reminder, and the due band asks for the date. So is one whose only date has already passed. Before, only `engram -r` did this; otherwise the request was filed as a plain note.
+
 ## [2026.1129.0] - 2026-11-29
 
 ### Added
