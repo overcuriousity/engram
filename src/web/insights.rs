@@ -192,8 +192,9 @@ struct InsightsTemplate {
     artifact_count: i64,
     vector_count: u64,
     retrying: Vec<RetryingRow>,
-    /// What the base is torn on; renders nothing when empty.
-    unsure: crate::web::unsure::Unsure,
+    /// (question label, sure decisions not yet carried out): held by the daily cap, by a switch
+    /// that is off, or by a writer's pacing.
+    waiting_acts: Vec<(&'static str, i64)>,
     /// What the base did on its own and left an undo for; see [`SetAsideRow`].
     set_aside: Vec<SetAsideRow>,
     /// A cap was hit; said, since a list that stops silently reads as complete.
@@ -689,10 +690,7 @@ pub(crate) async fn report(tenant: &Tenant) -> Result<Report> {
     })
 }
 
-async fn page(
-    tenant: Tenant,
-    axum::extract::Query(said): axum::extract::Query<crate::web::unsure::Said>,
-) -> UiResult<Response> {
+async fn page(tenant: Tenant) -> UiResult<Response> {
     let artifact_count: i64 = sqlx::query_scalar!("SELECT COUNT(*) AS n FROM artifacts")
         .fetch_one(&tenant.core.store.pool)
         .await?;
@@ -781,7 +779,14 @@ async fn page(
         .collect();
 
     Ok(HtmlTemplate(InsightsTemplate {
-        unsure: crate::web::unsure::unsure(&tenant).await?.saying(&said),
+        waiting_acts: tenant
+            .core
+            .store
+            .waiting_counts()
+            .await?
+            .into_iter()
+            .filter_map(|(q, n)| Some((tenant.core.appliers.get(&q)?.label(), n)))
+            .collect(),
         sleep: sleep_view(&tenant.core).await?,
         evolve: evolve_view(&tenant.core).await?,
         held: tenant.core.store.held().await?,
@@ -995,7 +1000,7 @@ pub(crate) struct EvolveView {
     shares: Vec<String>,
 }
 
-/// `pair_relation · act 0.88 · ask 0.62 · moved 2026-12-02: 3 of 41 acted were undone`.
+/// `pair_relation · act 0.88 · moved 2026-12-02: 3 of 41 acted were undone`.
 async fn judgement_lines(core: &crate::core::Core) -> Result<(Vec<String>, Vec<String>)> {
     use crate::core::judging::{band::era, catalogue};
     let model = core.decider.model();
@@ -1019,13 +1024,7 @@ async fn judgement_lines(core: &crate::core::Core) -> Result<(Vec<String>, Vec<S
             .store
             .last_threshold_move(a.id, &era(model, a.version))
             .await?;
-        lines.push(format!(
-            "{} · act {:.2} · ask {:.2} · {}",
-            a.id,
-            t.act_at,
-            t.ask_at,
-            since(m)
-        ));
+        lines.push(format!("{} · act {:.2} · {}", a.id, t.act_at, since(m)));
     }
     let id = crate::core::decide::SETTLED_ID;
     let m = core
@@ -1846,7 +1845,7 @@ mod tests {
         use crate::store::decisions::test_support::judged;
         let (core, _) = crate::jobs::tune::test_support::adopted_and_watching().await;
         let t = |act_at, ask_at| Thresholds { act_at, ask_at };
-        let reason = "3 of 41 acted or answered were undone or corrected";
+        let reason = "3 of 41 acted were undone";
         core.store
             .move_thresholds("pair_relation", "fake-decider/v1", t(0.92, 0.6), reason)
             .await
@@ -1867,16 +1866,16 @@ mod tests {
         assert!(body.contains("judgement lines (5)"), "{body}");
         assert!(
             body.contains(&format!(
-                "pair_relation · act 0.92 · ask 0.60 · moved {today}: {reason}"
+                "pair_relation · act 0.92 · moved {today}: {reason}"
             )),
             "{body}"
         );
         assert!(
-            body.contains("link_kind · act 0.90 · ask 0.60 · as configured"),
+            body.contains("link_kind · act 0.90 · as configured"),
             "{body}"
         );
         assert!(
-            body.contains("reap_worth · act 0.99 · ask 0.60 · as configured"),
+            body.contains("reap_worth · act 0.90 · as configured"),
             "{body}"
         );
         assert!(
@@ -1888,6 +1887,10 @@ mod tests {
             "{body}"
         );
         assert!(!body.contains("elsewhere"), "{body}");
+        assert!(
+            !body.contains("· ask "),
+            "only the act line is shown: {body}"
+        );
         assert!(body.contains("weak and right: 0 of 0"), "{body}");
         assert!(body.contains("split and right: 1 of 2"), "{body}");
         assert!(
@@ -1898,49 +1901,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_ask_line_that_was_only_held_is_not_shown_as_moved() {
-        use crate::core::judging::band::{Thresholds, era};
-        use crate::core::judging::catalogue;
-        let (mut core, _) = crate::jobs::tune::test_support::adopted_and_watching().await;
-        let t = |act_at, ask_at| Thresholds { act_at, ask_at };
-        let moved = "3 of 41 acted or answered were undone or corrected";
-        let held = "2 rows lapsed unanswered, the ask line already a step under the act line";
-        // Held after a move: the move is still the last. Held as configured: it never moved.
-        let pair = era("fake-decider", catalogue::pair_relation().version);
-        core.store
-            .move_thresholds("pair_relation", &pair, t(0.92, 0.90), moved)
-            .await
-            .unwrap();
-        core.store
-            .hold_ask_line("pair_relation", &pair, t(0.92, 0.90), held)
-            .await
-            .unwrap();
-        core.decide_cfg.bands.per.insert(
-            "link_kind".into(),
-            crate::config::BandOverride {
-                act_at: Some(0.90),
-                ask_at: Some(0.88),
-            },
-        );
-        let link = era("fake-decider", catalogue::link_kind().version);
-        core.store
-            .hold_ask_line("link_kind", &link, t(0.90, 0.88), held)
-            .await
-            .unwrap();
-
+    async fn sure_decisions_not_yet_carried_out_are_counted_per_question_and_nothing_is_asked() {
+        use crate::core::judging::band::Band;
+        use crate::core::judging::test_support::{
+            CHOICE, TestApplier, by_state, core_with, seeded,
+        };
+        let (core, _, _) = core_with(TestApplier::new(CHOICE), by_state).await;
+        let weights = serde_json::json!({"same": 0.97, "different": 0.03});
+        for a in ["a", "b"] {
+            seeded(&core, CHOICE, a, weights.clone(), Band::Act).await;
+        }
+        seeded(&core, CHOICE, "left", weights, Band::Leave).await;
         let body = insights(core).await;
-        let today = chrono::Utc::now().format("%Y-%m-%d");
         assert!(
-            body.contains(&format!(
-                "pair_relation · act 0.92 · ask 0.90 · moved {today}: {moved}"
-            )),
+            body.contains("Same thing? · 2 sure, not yet carried out"),
             "{body}"
         );
-        assert!(
-            body.contains("link_kind · act 0.90 · ask 0.88 · as configured"),
-            "{body}"
-        );
-        assert!(!body.contains("lapsed unanswered"), "{body}");
+        assert!(!body.contains("Unsure"), "{body}");
+        assert!(!body.contains("/ui/ops/unsure"), "{body}");
     }
 
     #[tokio::test]

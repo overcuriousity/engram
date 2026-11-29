@@ -54,14 +54,15 @@ pub struct QuestionReport {
     pub left_out: usize,
     pub agrees_with_past: Option<(usize, usize)>,
     pub agrees_with_person: Option<(usize, usize)>,
-    /// Act, ask, leave at `bands_at`.
-    pub bands: [usize; 3],
+    /// Act, leave at `bands_at`.
+    pub bands: [usize; 2],
     /// Bin floor (0.95 … 0.50, then 0.0 for tops under 0.50), cases, of which agreeing with the past.
     pub by_top: Vec<(f64, usize, usize)>,
     pub swap_disagreed: usize,
     /// With no past verdict: the 10 highest and 10 lowest (P(yes) for a noul), with a title.
     pub extremes: Vec<(f64, String)>,
-    pub suggested: Option<Thresholds>,
+    /// An act line the past verdicts would hold.
+    pub suggested: Option<f64>,
     /// The thresholds in config the bands were counted at.
     pub bands_at: Thresholds,
     /// `None` for what the base decided; otherwise which unjudged cases these are.
@@ -289,8 +290,8 @@ fn evidence(r: &Action) -> serde_json::Value {
 /// What the last decision about a pair carried out: the pick, and whether a person chose it.
 type Carried = (String, bool);
 
-/// Per pair id, what its last `pair_relation` decision carried out. A decision that only asked,
-/// was left, or was closed with a reason carried out nothing and is not here.
+/// Per pair id, what its last `pair_relation` decision carried out. A decision that was left or
+/// was closed with a reason carried out nothing and is not here; a pick a person once gave is.
 async fn pair_decisions(core: &Core) -> Result<HashMap<i64, Carried>> {
     let rows = sqlx::query!(
         r#"SELECT subject_a AS "pair!", pick AS "pick!", band AS "band!", state AS "state!",
@@ -1118,13 +1119,12 @@ fn summarize(
             with_person.len(),
         )
     });
-    let mut bands = [0; 3];
+    let mut bands = [0; 2];
     let mut bins: BTreeMap<i64, (usize, usize)> = BTreeMap::new();
     for r in rows {
         bands[match r.band {
             Band::Act => 0,
-            Band::Ask => 1,
-            Band::Leave => 2,
+            Band::Leave => 1,
         }] += 1;
         let bin = bins.entry(floor(r.top)).or_default();
         bin.0 += 1;
@@ -1344,8 +1344,8 @@ pub async fn run(core: &Core, question: Option<&str>, limit: usize) -> Result<Ve
     Ok(out)
 }
 
-/// The lowest line from 0.80 that holds 95 of 100 over at least 30 cases, and an ask line under it.
-pub fn suggest(by_top: &[(f64, usize, usize)]) -> Option<Thresholds> {
+/// The lowest act line from 0.80 that holds 95 of 100 over at least 30 cases.
+pub fn suggest(by_top: &[(f64, usize, usize)]) -> Option<f64> {
     let bins: Vec<(i64, usize, usize)> = by_top
         .iter()
         .map(|&(f, c, a)| ((f * 100.0).round() as i64, c, a))
@@ -1359,19 +1359,7 @@ pub fn suggest(by_top: &[(f64, usize, usize)]) -> Option<Thresholds> {
         let (c, a) = from(h);
         c >= 30 && a * 100 >= c * 95
     })?;
-    let act = ((act + 1) / 2 * 2).min(99);
-    let ask = (50..=95)
-        .step_by(5)
-        .find(|&h| {
-            let (c, a) = from(h);
-            c > 0 && a * 100 >= c * 70
-        })
-        .unwrap_or(act);
-    let ask = ask.min(act - 10).max(50);
-    Some(Thresholds {
-        act_at: act as f64 / 100.0,
-        ask_at: ask as f64 / 100.0,
-    })
+    Some(((act + 1) / 2 * 2).min(99) as f64 / 100.0)
 }
 
 fn render_one(r: &QuestionReport) -> String {
@@ -1422,12 +1410,9 @@ fn render_one(r: &QuestionReport) -> String {
     if let Some((at, yes)) = r.reading {
         s += &format!("  at {at:.2}   yes {yes} of {}\n", r.asked);
     } else if !is_reading(&r.id) {
-        let [act, ask, leave] = r.bands;
-        let would = format!("would act {act} · ask {ask} · leave {leave}");
-        s += &format!(
-            "  {would:<37} (act_at {:.2}, ask_at {:.2})\n",
-            r.bands_at.act_at, r.bands_at.ask_at
-        );
+        let [act, leave] = r.bands;
+        let would = format!("would act {act} · leave {leave}");
+        s += &format!("  {would:<37} (act_at {:.2})\n", r.bands_at.act_at);
     }
     let past = r.agrees_with_past.is_some();
     s += if past {
@@ -1467,10 +1452,7 @@ fn render_one(r: &QuestionReport) -> String {
     }
     if past {
         s += &match r.suggested {
-            Some(t) => format!(
-                "  suggested   act_at {:.2}   ask_at {:.2}\n",
-                t.act_at, t.ask_at
-            ),
+            Some(act_at) => format!("  suggested   act_at {act_at:.2}\n"),
             None => "  suggested   none: under 30 cases, or under 95 of 100, from 0.80\n".into(),
         };
     }
@@ -1636,19 +1618,10 @@ mod tests {
     fn the_suggestion_is_the_lowest_line_that_holds_ninety_five_of_a_hundred_over_thirty_cases() {
         // From 0.80: 60 cases, 49 agree (82 %); from 0.85: 40 cases, 39 agree (97.5 %).
         let by_top = [(0.85, 40, 39), (0.80, 20, 10)];
-        assert_eq!(
-            suggest(&by_top),
-            Some(Thresholds {
-                act_at: 0.86,
-                ask_at: 0.50
-            })
-        );
-        assert_eq!(suggest(&[(0.80, 40, 39)]).unwrap().act_at, 0.80);
+        assert_eq!(suggest(&by_top), Some(0.86));
+        assert_eq!(suggest(&[(0.80, 40, 39)]), Some(0.80));
         // Only from 0.95 do 95 of 100 agree; rounded up to the next 0.02.
-        assert_eq!(
-            suggest(&[(0.95, 40, 40), (0.90, 10, 0)]).unwrap().act_at,
-            0.96
-        );
+        assert_eq!(suggest(&[(0.95, 40, 40), (0.90, 10, 0)]), Some(0.96));
     }
 
     #[test]
@@ -1661,18 +1634,6 @@ mod tests {
             "nothing at 0.80 or above"
         );
         assert_eq!(suggest(&[]), None);
-    }
-
-    #[test]
-    fn ask_at_stays_a_tenth_under_act_at() {
-        // From 0.85: 50 of 100 agree; from 0.90: 40 of 40. Seventy percent first holds at 0.90.
-        assert_eq!(
-            suggest(&[(0.90, 40, 40), (0.85, 60, 10)]),
-            Some(Thresholds {
-                act_at: 0.90,
-                ask_at: 0.80
-            })
-        );
     }
 
     #[tokio::test]
@@ -2140,7 +2101,7 @@ mod tests {
                 left_out: 0,
                 agrees_with_past: Some((2, 3)),
                 agrees_with_person: None,
-                bands: [1, 1, 1],
+                bands: [1, 2],
                 by_top: vec![(0.95, 1, 1), (0.70, 1, 1), (0.0, 1, 0)],
                 swap_disagreed: 1,
                 extremes: vec![],
@@ -2307,14 +2268,11 @@ mod tests {
             left_out: 0,
             agrees_with_past: Some((151, 183)),
             agrees_with_person: Some((11, 14)),
-            bands: [61, 88, 34],
+            bands: [61, 122],
             by_top: vec![(0.95, 40, 40), (0.90, 21, 20)],
             swap_disagreed: 12,
             extremes: vec![],
-            suggested: Some(Thresholds {
-                act_at: 0.86,
-                ask_at: 0.62,
-            }),
+            suggested: Some(0.86),
             scope: None,
             confident: vec![],
             picks: vec![],
@@ -2335,11 +2293,11 @@ mod tests {
   agrees with the past verdict   151 of 183
   agrees with the person          11 of 14
   swapped reads disagreed         12
-  would act 61 · ask 88 · leave 34      (act_at 0.90, ask_at 0.60)
+  would act 61 · leave 122              (act_at 0.90)
   top     cases  agree
   0.95       40     40
   0.90       21     20
-  suggested   act_at 0.86   ask_at 0.62
+  suggested   act_at 0.86
 "
         );
     }
@@ -2355,7 +2313,7 @@ mod tests {
             left_out: 0,
             agrees_with_past: None,
             agrees_with_person: None,
-            bands: [1, 0, 1],
+            bands: [1, 1],
             by_top: vec![(0.95, 1, 0), (0.50, 1, 0)],
             swap_disagreed: 0,
             extremes: vec![(0.97, "Port moved".into()), (0.48, "Spuren".into())],
@@ -2441,7 +2399,7 @@ mod tests {
             left_out: 0,
             agrees_with_past: None,
             agrees_with_person: None,
-            bands: [0, 0, 0],
+            bands: [0, 0],
             by_top: vec![],
             swap_disagreed: 0,
             extremes: vec![],
@@ -2507,7 +2465,7 @@ mod tests {
             left_out: 0,
             agrees_with_past: Some((1, 2)),
             agrees_with_person: None,
-            bands: [0, 0, 2],
+            bands: [0, 2],
             by_top: vec![(0.50, 1, 1), (0.0, 1, 0)],
             swap_disagreed: 1,
             extremes: vec![],
@@ -2532,8 +2490,8 @@ mod tests {
             "{text}"
         );
         assert_eq!(
-            suggest(&[(0.80, 40, 40), (0.0, 100, 0)]).unwrap().act_at,
-            0.80,
+            suggest(&[(0.80, 40, 40), (0.0, 100, 0)]),
+            Some(0.80),
             "counted from 0.50 up"
         );
     }
@@ -2811,7 +2769,7 @@ mod tests {
             left_out: 3,
             agrees_with_past: None,
             agrees_with_person: None,
-            bands: [1, 0, 1],
+            bands: [1, 1],
             by_top: vec![(0.90, 1, 0), (0.80, 1, 0)],
             swap_disagreed: 0,
             extremes: vec![],
@@ -2847,7 +2805,7 @@ mod tests {
             render(&[r]),
             "pair_relation v1 · unjudged neighbours · 2 asked · 0 too long · 0 without text · 3 left out
   swapped reads disagreed          0
-  would act 1 · ask 0 · leave 1         (act_at 0.90, ask_at 0.60)
+  would act 1 · leave 1                 (act_at 0.90)
   top     cases
   0.90        1
   0.80        1
@@ -3167,7 +3125,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_persons_vacuous_answer_is_their_verdict_though_nothing_was_journaled() {
+    async fn a_vacuous_answer_a_person_once_gave_is_their_verdict_though_nothing_was_journaled() {
         let core = core_with(anything()).await;
         let ids = seed(
             &core,
@@ -3184,8 +3142,9 @@ mod tests {
             .set_superseded_by(&p.a_id, Some(&ids[2]))
             .await
             .unwrap();
-        let d = decided(&core, &p, "distinct", Band::Ask).await;
-        crate::jobs::dedupe::carry_out(&core, &p, "vacuous", DecidedBy::Operator, &d)
+        // A row from before the two bands, as the migrator leaves it.
+        let d = decided(&core, &p, "distinct", Band::Act).await;
+        crate::jobs::dedupe::discard_both(&core, &p, None, DecidedBy::Operator, Some(&d))
             .await
             .unwrap();
         core.store
@@ -3258,7 +3217,7 @@ mod tests {
             .await
             .unwrap();
         let d = decided(&core, &p, "vacuous", Band::Act).await;
-        let rows = crate::jobs::dedupe::carry_out(&core, &p, "vacuous", DecidedBy::Model, &d)
+        let rows = crate::jobs::dedupe::carry_out(&core, &p, "vacuous", &d)
             .await
             .unwrap();
         assert_eq!(rows.len(), 1);
@@ -3289,9 +3248,9 @@ mod tests {
         decided(&core, &refused, "duplicate", Band::Act).await;
         let kept = pair(&core, &ids[2], &ids[3]).await;
         decided(&core, &kept, "distinct", Band::Act).await;
-        // Only asked, and closed elsewhere: the decision carried out nothing.
+        // Only left, and closed elsewhere: the decision carried out nothing.
         let asked = pair(&core, &ids[4], &ids[5]).await;
-        decided(&core, &asked, "duplicate", Band::Ask).await;
+        decided(&core, &asked, "duplicate", Band::Leave).await;
         for p in [&refused, &kept, &asked] {
             core.store
                 .set_pair_state(

@@ -78,7 +78,7 @@ pub async fn run(core: &Core, pair_id: &str) -> Result<()> {
         .filter(|d| asked_for_merge(d, by))
         .map(|d| d.id);
     // The model asked while the pair sat above the line, or before it was restricted: a person's
-    // now. The ask is dropped and the pair asked again, where it becomes an ask row.
+    // now. The ask is dropped and the pair asked again, where it is left as restricted.
     if by == DecidedBy::Model && restricted_now(core, &p) {
         tracing::warn!(pair = id, "refused a model's merge on a restricted pair");
         core.store.clear_pair_synthesis(p.id).await?;
@@ -358,16 +358,30 @@ mod tests {
             .map(str::to_string)
     }
 
-    /// A pick of `duplicate` short of the act band, answered `duplicate` by a person.
-    async fn a_person_picks_duplicate(core: &mut Core, pair: i64) -> String {
+    /// A row from before the two bands, as the migrator leaves it: a pick of `duplicate` short of
+    /// the act line that a person answered `duplicate`, with `outcome` or still without one, and
+    /// the merge that answer asked for still to be written.
+    async fn answered_duplicate(core: &mut Core, pair: i64, outcome: Option<&str>) -> String {
         deciding(core, "duplicate", 0.7);
         dedupe::run(core, &pair.to_string()).await.unwrap();
         let d = decision(core, pair).await;
-        assert_eq!(d.state, State::Open);
-        crate::core::judging::answer(core, &d.id, Some("duplicate"))
-            .await
-            .unwrap();
+        assert_eq!(d.state, State::Done);
+        // runtime: test-only, a row in a shape only an older base holds.
+        sqlx::query(
+            "UPDATE decisions SET band = 'act', outcome = ?, answered_pick = 'duplicate'
+              WHERE id = ?",
+        )
+        .bind(outcome)
+        .bind(&d.id)
+        .execute(&core.store.pool)
+        .await
+        .unwrap();
+        assert!(core.store.ask_pair_synthesis(pair).await.unwrap());
         d.id
+    }
+
+    async fn a_person_picks_duplicate(core: &mut Core, pair: i64) -> String {
+        answered_duplicate(core, pair, Some("confirmed")).await
     }
 
     #[tokio::test]
@@ -676,24 +690,10 @@ mod tests {
     async fn a_merge_running_before_the_answers_outcome_is_written_still_finds_its_decision() {
         let mut core = test_core().await;
         writing(&mut core, &[POOL]);
-        deciding(&mut core, "duplicate", 0.7);
         let (_ids, pair) = pool_pair(&core).await;
-        dedupe::run(&core, &pair.to_string()).await.unwrap();
-        let d = decision(&core, pair).await;
-        assert_eq!(d.state, State::Open);
-        // As `answer` leaves the row while the pick is carried out: claimed, the pick on it, no
-        // outcome yet. The merge it arms may be taken by an idle worker right here.
-        assert!(
-            core.store
-                .set_decision_state(&d.id, State::Open, State::Done)
-                .await
-                .unwrap()
-        );
-        core.store
-            .set_answered_pick(&d.id, Some("duplicate"))
-            .await
-            .unwrap();
-        core.store.ask_pair_synthesis(pair).await.unwrap();
+        // As an answer left the row while its pick was carried out: the pick on it, no outcome.
+        let id = answered_duplicate(&mut core, pair, None).await;
+        let d = core.store.logged(&id).await.unwrap().unwrap();
 
         run(&core, &pair.to_string()).await.unwrap();
 
@@ -782,7 +782,7 @@ mod tests {
         for id in &ids {
             assert!(core.store.get_artifact(id).await.unwrap().in_results());
         }
-        // Asked again, where it lands as an ask row.
+        // Asked again, where it is left as restricted.
         assert_eq!(
             core.store
                 .pairs_to_judge(&dedupe::pair_era(&core), 10)

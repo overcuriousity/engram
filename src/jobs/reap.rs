@@ -10,7 +10,6 @@ use crate::store::actions::{Job, Kind, NewAction};
 use crate::store::artifacts::Chunk;
 use crate::store::decision_log::{Logged, State};
 use crate::store::jobs::Stage;
-use crate::store::pairs::DecidedBy;
 use async_trait::async_trait;
 
 /// Flat numbers: `jobs::did_work` reads any non-zero flat count as work, and each count here is
@@ -171,12 +170,7 @@ pub(crate) async fn live_neighbours(core: &Core, id: &str) -> Result<Vec<(String
 /// Row before point, marker before delete: a failed delete leaves `lifecycle_dirty` for
 /// `repair_lifecycle_drift`. Under `lifecycle_lock` so no restore lands between copy and wipe.
 /// Nothing after `bury` commits is an error: an `Err` would put a burial that stands back to wait.
-pub(crate) async fn reap_one(
-    core: &Core,
-    c: &Chunk,
-    decision_id: &str,
-    by: DecidedBy,
-) -> Result<Vec<String>> {
+pub(crate) async fn reap_one(core: &Core, c: &Chunk, decision_id: &str) -> Result<Vec<String>> {
     let meta = serde_json::json!({
         "status": c.status.as_str(),
         "superseded_by": c.superseded_by,
@@ -196,15 +190,12 @@ pub(crate) async fn reap_one(
             None
         }
     };
-    let mut evidence = serde_json::json!({
+    let evidence = serde_json::json!({
         "status": c.status.as_str(),
         "retired_at": c.retired_at,
         "created_at": c.created_at,
         "decision": decision_id,
     });
-    if by == DecidedBy::Operator {
-        evidence["asked_by"] = serde_json::json!("operator");
-    }
     let journal = NewAction {
         job: Job::Reap,
         kind: Kind::Reap,
@@ -280,8 +271,8 @@ async fn wait(core: &Core, d: &Logged) -> Result<Vec<String>> {
     Ok(vec![])
 }
 
-/// The model's rescues are paced by `max_rescues_per_run` in flight; one already armed for this
-/// note takes no new room. A person's is not paced.
+/// Rescues are paced by `max_rescues_per_run` in flight; one already armed for this note takes
+/// no new room.
 async fn rescue_has_room(core: &Core, id: &str) -> Result<bool> {
     if core.store.live_job(Stage::Rescue, id).await? {
         return Ok(true);
@@ -336,21 +327,6 @@ impl Applier for ReapApplier {
         Some(Job::Reap)
     }
 
-    async fn buttons(&self, _: &Core, _: &Logged) -> Result<Vec<(String, String)>> {
-        Ok([("yes", "Valuable"), ("no", "Worthless")]
-            .iter()
-            .map(|(p, l)| (p.to_string(), l.to_string()))
-            .collect())
-    }
-
-    async fn subjects(&self, core: &Core, d: &Logged) -> Result<Vec<(String, String)>> {
-        Ok(note_of(core, d)
-            .await?
-            .map(|c| (c.id.clone(), crate::web::ui::row_label(&c).text))
-            .into_iter()
-            .collect())
-    }
-
     async fn unchanged(&self, core: &Core, d: &Logged) -> Result<bool> {
         let Some(c) = note_of(core, d).await? else {
             return Ok(false);
@@ -360,46 +336,35 @@ impl Applier for ReapApplier {
             && core.store.reapable(&c.id, min_age_secs(core)).await?)
     }
 
-    async fn apply(
-        &self,
-        core: &Core,
-        d: &Logged,
-        pick: &str,
-        by: DecidedBy,
-    ) -> Result<Vec<String>> {
+    async fn apply(&self, core: &Core, d: &Logged, pick: &str) -> Result<Vec<String>> {
         let Some(c) = note_of(core, d).await? else {
             return Ok(vec![]);
         };
-        // Again here, as `settle` reads `armed`. A person's answer is never held.
-        if by == DecidedBy::Model && !acts_alone(core) {
+        // Again here, as `settle` reads `armed`.
+        if !acts_alone(core) {
             tracing::debug!(artifact_id = %c.id, "the reap is off or the base may not act alone; the decision waits");
             return wait(core, d).await;
         }
         match pick {
             "no" => {
-                // Again here: a waiting burial can outlive a restore. A person's verdict wins.
-                if by == DecidedBy::Model && core.store.action_was_undone(&c.id, Kind::Reap).await?
-                {
+                // Again here: a waiting burial can outlive a restore.
+                if core.store.action_was_undone(&c.id, Kind::Reap).await? {
                     tracing::info!(artifact_id = %c.id, "a burial taken back before; left alone");
                     return Ok(vec![]);
                 }
-                if by == DecidedBy::Model
-                    && core
-                        .store
-                        .person_found_valuable(&c.id, c.superseded_by.as_deref(), c.embed_rev)
-                        .await?
+                if core
+                    .store
+                    .person_found_valuable(&c.id, c.superseded_by.as_deref(), c.embed_rev)
+                    .await?
                 {
                     tracing::info!(artifact_id = %c.id, "a person found this valuable; left alone");
                     return Ok(vec![]);
                 }
-                reap_one(core, &c, &d.id, by).await
+                reap_one(core, &c, &d.id).await
             }
             "yes" => {
                 // With no generator nothing is armed, so nothing is held.
-                if by == DecidedBy::Model
-                    && core.generator.is_some()
-                    && !rescue_has_room(core, &c.id).await?
-                {
+                if core.generator.is_some() && !rescue_has_room(core, &c.id).await? {
                     tracing::debug!(artifact_id = %c.id, "as many rescues are armed as a run may write; this one waits");
                     return wait(core, d).await;
                 }
@@ -411,7 +376,7 @@ impl Applier for ReapApplier {
         }
     }
 
-    /// Nothing to put back: the reason the caller stamps (`asked_again`, `changed`) is what lets
+    /// Nothing to put back: the reason the caller stamps (`changed`) is what lets
     /// `reap_candidates` nominate the note again, in its own place. A restamp would silence the
     /// question for `min_age_days`; a note buried, restored or rescued since is left as it is.
     async fn reopen(&self, _: &Core, _: &Logged) -> Result<()> {
@@ -481,7 +446,7 @@ pub(crate) mod test_support {
     use crate::store::artifacts::{ArtifactStatus, NewArtifact};
     use std::sync::Arc;
 
-    /// `reap_worth`'s "no" past the built-in line (0.99).
+    /// `reap_worth`'s "no" past the built-in line (0.90).
     pub(crate) const SURE_NO: f64 = 0.005;
     /// Its "yes" past the same line.
     pub(crate) const SURE_YES: f64 = 0.995;
@@ -1027,7 +992,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn in_between_is_an_unsure_row_and_the_note_stays() {
+    async fn in_between_is_left_and_the_note_stays() {
         let mut core = test_core().await;
         let dec = deciding(&mut core, 0.3);
         let ids = seed(&core, &["half a fact"]).await;
@@ -1036,33 +1001,57 @@ mod tests {
         let report = run(&core).await.unwrap();
         assert_eq!((report.judged, report.reaped, report.rescued), (1, 0, 0));
         let d = decision(&core, &ids[0], None).await;
-        assert_eq!((d.band, d.state), (Band::Ask, State::Open));
-        let buttons = ReapApplier.buttons(&core, &d).await.unwrap();
-        assert_eq!(
-            buttons,
-            vec![
-                ("yes".to_string(), "Valuable".to_string()),
-                ("no".to_string(), "Worthless".to_string())
-            ]
-        );
+        assert_eq!((d.band, d.state), (Band::Leave, State::Done));
         assert_eq!(ReapApplier.label(), "Worth keeping?");
-        let subjects = ReapApplier.subjects(&core, &d).await.unwrap();
-        assert_eq!(subjects.len(), 1);
-        assert_eq!(subjects[0].0, ids[0]);
         assert_eq!(
             core.store.get_artifact(&ids[0]).await.unwrap().text,
             "half a fact"
         );
         assert!(!core.store.live_job(Stage::Rescue, &ids[0]).await.unwrap());
+        assert!(core.store.graveyard_row(&ids[0]).await.unwrap().is_none());
 
-        // Asked once: an open question is not asked again by the next sweep.
+        // Left once: nothing waits, and the next sweep does not ask again.
         run(&core).await.unwrap();
+        assert_eq!(crate::jobs::decisions::run(&core).await.unwrap().applied, 0);
         assert_eq!(dec.calls(), 1);
-        assert_eq!(core.store.open_ask_count().await.unwrap(), 1);
     }
 
     #[tokio::test]
-    async fn the_burial_line_is_the_higher_one() {
+    async fn the_base_buries_alone_from_ninety_and_leaves_what_is_under_it() {
+        let mut core = test_core().await;
+        // "no" at 0.93 and at 0.88, against the built-in line.
+        deciding(&mut core, 0.07);
+        let ids = seed(&core, &["a fact the live base has"]).await;
+        crate::jobs::embed::run(&core, &ids[0]).await.unwrap();
+        deprecate_long_ago(&core, &ids[0]).await;
+        assert_eq!(run(&core).await.unwrap().reaped, 1);
+        let d = decision(&core, &ids[0], None).await;
+        assert_eq!((d.pick.as_str(), d.band), ("no", Band::Act));
+        // The text is in the graveyard, and the burial is journaled for its undo.
+        let (text, ..) = core
+            .store
+            .graveyard_row(&ids[0])
+            .await
+            .unwrap()
+            .expect("a grave");
+        assert!(text.contains("a fact the live base has"));
+        assert_eq!(
+            core.store.decision_action_ids(&d.id).await.unwrap().len(),
+            1
+        );
+
+        deciding(&mut core, 0.12);
+        let ids = seed(&core, &["a fact it mostly has"]).await;
+        crate::jobs::embed::run(&core, &ids[0]).await.unwrap();
+        deprecate_long_ago(&core, &ids[0]).await;
+        assert_eq!(run(&core).await.unwrap().reaped, 0);
+        let d = decision(&core, &ids[0], None).await;
+        assert_eq!((d.pick.as_str(), d.band), ("no", Band::Leave));
+        assert!(core.store.graveyard_row(&ids[0]).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_no_under_a_line_the_file_sets_higher_is_left() {
         let mut core = test_core().await;
         core.decide_cfg.bands.per.insert(
             "reap_worth".into(),
@@ -1078,33 +1067,8 @@ mod tests {
         let report = run(&core).await.unwrap();
         assert_eq!(report.reaped, 0);
         let d = decision(&core, &ids[0], None).await;
-        assert_eq!((d.pick.as_str(), d.band), ("no", Band::Ask));
+        assert_eq!((d.pick.as_str(), d.band), ("no", Band::Leave));
         assert!(core.store.graveyard_row(&ids[0]).await.unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn a_person_pressing_worthless_buries_past_the_cap() {
-        let mut core = test_core().await;
-        deciding(&mut core, 0.7);
-        core.evolve.autonomous = crate::config::Autonomy::Full;
-        core.evolve.max_actions_per_day = 0;
-        let ids = seed(&core, &["a fact a person reads"]).await;
-        crate::jobs::embed::run(&core, &ids[0]).await.unwrap();
-        deprecate_long_ago(&core, &ids[0]).await;
-        run(&core).await.unwrap();
-        let d = decision(&core, &ids[0], None).await;
-        assert_eq!(d.state, State::Open);
-
-        let d = crate::core::judging::answer(&core, &d.id, Some("no"))
-            .await
-            .unwrap();
-
-        assert_eq!(d.outcome, Some(Outcome::Corrected));
-        assert!(core.store.graveyard_row(&ids[0]).await.unwrap().is_some());
-        assert_eq!(
-            core.store.decision_action_ids(&d.id).await.unwrap().len(),
-            1
-        );
     }
 
     #[tokio::test]
@@ -1384,43 +1348,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_lapsed_row_is_not_asked_again_in_the_era() {
-        let mut core = test_core().await;
-        let dec = deciding(&mut core, 0.3);
-        let ids = seed(&core, &["nobody answered this"]).await;
-        deprecate_long_ago(&core, &ids[0]).await;
-        run(&core).await.unwrap();
-        let d = decision(&core, &ids[0], None).await;
-        assert_eq!(d.state, State::Open);
-        // runtime: test-only backdating of when the row was seated.
-        sqlx::query("UPDATE decisions SET opened_at = opened_at - ? WHERE id = ?")
-            .bind(31 * 86_400)
-            .bind(&d.id)
-            .execute(&core.store.pool)
-            .await
-            .unwrap();
-        assert_eq!(crate::jobs::decisions::run(&core).await.unwrap().lapsed, 1);
-
-        for _ in 0..2 {
-            // However much time passes: the question ages past the note's retirement stamp.
-            // runtime: test-only backdating.
-            sqlx::query("UPDATE decisions SET decided_at = decided_at - ? WHERE id = ?")
-                .bind(400 * 86_400)
-                .bind(&d.id)
-                .execute(&core.store.pool)
-                .await
-                .unwrap();
-            backdate_retired_at(&core, &ids[0], 100 * 86_400).await;
-            run(&core).await.unwrap();
-        }
-        assert_eq!(dec.calls(), 1);
-    }
-
-    #[tokio::test]
-    async fn questions_waiting_at_the_head_do_not_take_the_next_notes_slots() {
+    async fn notes_left_at_the_head_do_not_take_the_next_notes_slots() {
         let mut core = test_core().await;
         core.reap.max_judged_per_run = 2;
-        core.decide_cfg.ask_open_max = 1;
         let dec = deciding(&mut core, 0.7);
         let ids = seed(&core, &["oldest", "older", "next in line"]).await;
         for (i, id) in ids.iter().enumerate() {
@@ -1432,8 +1362,9 @@ mod tests {
         }
         run(&core).await.unwrap();
         assert_eq!(dec.calls(), 2);
-        assert_eq!(decision(&core, &ids[0], None).await.state, State::Open);
-        assert_eq!(decision(&core, &ids[1], None).await.state, State::Waiting);
+        for id in &ids[..2] {
+            assert_eq!(decision(&core, id, None).await.band, Band::Leave);
+        }
 
         let (cands, _) = nominees(&core).await.unwrap();
         assert_eq!(
@@ -1446,7 +1377,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_person_s_valuable_is_never_overruled_by_a_later_sure_no() {
+    async fn a_valuable_a_person_once_gave_is_never_overruled_by_a_later_sure_no() {
         let mut core = test_core().await;
         core.generator = None;
         deciding(&mut core, 0.7);
@@ -1455,9 +1386,15 @@ mod tests {
         deprecate_long_ago(&core, &ids[0]).await;
         run(&core).await.unwrap();
         let asked = decision(&core, &ids[0], None).await;
-        crate::core::judging::answer(&core, &asked.id, Some("yes"))
-            .await
-            .unwrap();
+        // runtime: test-only, the row as the migrator leaves one a person answered "yes".
+        sqlx::query(
+            "UPDATE decisions SET band = 'act', state = 'done', reason = NULL,
+                    outcome = 'confirmed', answered_pick = 'yes' WHERE id = ?",
+        )
+        .bind(&asked.id)
+        .execute(&core.store.pool)
+        .await
+        .unwrap();
 
         // The same era: not put to the model again.
         let dec = deciding(&mut core, SURE_NO);
@@ -1498,45 +1435,13 @@ mod tests {
             .unwrap();
         let d = core.store.logged(&id).await.unwrap().unwrap();
         backdate_retired_at(&core, &ids[0], 400 * 86_400).await;
-        let rows = ReapApplier
-            .apply(&core, &d, "no", crate::store::pairs::DecidedBy::Model)
-            .await
-            .unwrap();
+        let rows = ReapApplier.apply(&core, &d, "no").await.unwrap();
         assert!(rows.is_empty());
         assert!(core.store.graveyard_row(&ids[0]).await.unwrap().is_none());
         assert_eq!(
             core.store.get_artifact(&ids[0]).await.unwrap().text,
             "a person keeps this"
         );
-    }
-
-    #[tokio::test]
-    async fn ask_again_on_an_answered_row_puts_the_note_back() {
-        let mut core = test_core().await;
-        core.generator = None;
-        let dec = deciding(&mut core, 0.7);
-        let ids = seed(&core, &["asked again by hand"]).await;
-        deprecate_long_ago(&core, &ids[0]).await;
-        run(&core).await.unwrap();
-        let d = decision(&core, &ids[0], None).await;
-        crate::core::judging::answer(&core, &d.id, Some("yes"))
-            .await
-            .unwrap();
-        let retired = core.store.get_artifact(&ids[0]).await.unwrap().retired_at;
-        crate::core::judging::ask_again(&core, &d.id).await.unwrap();
-
-        // In its own place in the queue: asking again does not restart the note's age.
-        assert_eq!(
-            core.store.get_artifact(&ids[0]).await.unwrap().retired_at,
-            retired
-        );
-        let (cands, _) = nominees(&core).await.unwrap();
-        assert_eq!(
-            cands.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
-            vec![ids[0].as_str()]
-        );
-        run(&core).await.unwrap();
-        assert_eq!(dec.calls(), 2);
     }
 
     #[tokio::test]
@@ -1598,28 +1503,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_act_itself_holds_a_model_s_burial_while_the_reap_is_off_and_not_a_person_s() {
+    async fn the_act_itself_holds_a_burial_while_the_reap_is_off() {
         let mut core = test_core().await;
-        deciding(&mut core, 0.3);
-        let ids = seed(&core, &["a fact a person reads"]).await;
+        deciding(&mut core, SURE_NO);
+        core.evolve.autonomous = crate::config::Autonomy::Full;
+        core.evolve.max_actions_per_day = 0;
+        let ids = seed(&core, &["a fact nobody reads"]).await;
         crate::jobs::embed::run(&core, &ids[0]).await.unwrap();
         deprecate_long_ago(&core, &ids[0]).await;
         run(&core).await.unwrap();
         let d = decision(&core, &ids[0], None).await;
-        assert_eq!((d.pick.as_str(), d.state), ("no", State::Open));
+        assert_eq!((d.pick.as_str(), d.state), ("no", State::Waiting));
         core.reap.enabled = false;
 
-        let rows = ReapApplier
-            .apply(&core, &d, "no", DecidedBy::Model)
-            .await
-            .unwrap();
+        let rows = ReapApplier.apply(&core, &d, "no").await.unwrap();
         assert!(rows.is_empty());
         assert!(core.store.graveyard_row(&ids[0]).await.unwrap().is_none());
-
-        crate::core::judging::answer(&core, &d.id, Some("no"))
-            .await
-            .unwrap();
-        assert!(core.store.graveyard_row(&ids[0]).await.unwrap().is_some());
+        assert_eq!(decision(&core, &ids[0], None).await.state, State::Waiting);
     }
 
     #[tokio::test]
@@ -1658,7 +1558,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn more_questions_than_a_page_at_the_head_still_let_the_next_note_through() {
+    async fn more_notes_left_than_a_page_at_the_head_still_let_the_next_note_through() {
         let core = test_core().await;
         // One more than `nominees` reads in a page at the configured cap.
         let page = core.reap.max_judged_per_run as i64 * OVERFETCH;
@@ -1678,7 +1578,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(head.len() as i64, page + 1);
-        // Each with its question waiting for a seat, as a run leaves it.
+        // Each left, as a run leaves it.
         for c in &head {
             core.store
                 .log_decision(&crate::store::decision_log::NewLogged {
@@ -1694,9 +1594,9 @@ mod tests {
                     top: 0.7,
                     pick: "yes".into(),
                     swapped_agree: None,
-                    band: Band::Ask,
+                    band: Band::Leave,
                     reason: None,
-                    state: State::Waiting,
+                    state: State::Done,
                 })
                 .await
                 .unwrap();
@@ -1712,7 +1612,7 @@ mod tests {
         assert_eq!(
             cands.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
             vec![next[0].as_str()],
-            "the questions at the head filled the page"
+            "the notes left at the head filled the page"
         );
     }
 

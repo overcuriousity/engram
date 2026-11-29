@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE decisions SET band = 'leave', state = 'done', reason = ?\n              WHERE id = ? AND band = 'act' AND state = 'waiting'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "6528248259386cea19398164b54a37cc8bf5f06ebc2cff1c7f3eaa56c7fa02cf"
+}

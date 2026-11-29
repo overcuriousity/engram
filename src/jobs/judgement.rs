@@ -1630,50 +1630,21 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_torn_neighbour_is_an_unsure_row_and_a_pick_creates_the_link() {
+        async fn a_torn_neighbour_is_left_and_gets_no_link() {
             let mut core = test_core().await;
             core.decider = linking("example", "background");
             let (anchor, neighbour) = captured_beside_a_neighbour(&mut core).await;
+            let d = decision(&core, &anchor, &neighbour).await.expect("asked");
+            assert_eq!(d.band, crate::core::judging::band::Band::Leave);
+            assert_eq!(d.state, crate::store::decision_log::State::Done);
+            assert_eq!(d.subject_kind, "shown");
             assert!(
                 core.store
                     .get_link(&anchor, &neighbour)
                     .await
                     .unwrap()
-                    .is_none()
-            );
-            let d = decision(&core, &anchor, &neighbour).await.expect("asked");
-            assert_eq!(d.band, crate::core::judging::band::Band::Ask);
-            assert_eq!(
-                d.state,
-                crate::store::decision_log::State::Open,
-                "an Unsure row"
-            );
-            assert!(
-                crate::core::judging::Applier::unchanged(
-                    &crate::jobs::associate::LinkApplier,
-                    &core,
-                    &d
-                )
-                .await
-                .unwrap(),
-                "no link row yet is not a change"
-            );
-
-            crate::core::judging::answer(&core, &d.id, Some("alternative"))
-                .await
-                .unwrap();
-            let l = core
-                .store
-                .get_link(&anchor, &neighbour)
-                .await
-                .unwrap()
-                .expect("the pick made the link");
-            assert_eq!(l.state, LinkState::Related);
-            assert_eq!(l.kind, Some(LinkKind::Alternative));
-            assert!(
-                l.weight >= core.associate.show_min * 2.0,
-                "shown above the floor: {}",
-                l.weight
+                    .is_none(),
+                "only an act makes the link"
             );
         }
 

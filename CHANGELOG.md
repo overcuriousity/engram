@@ -5,6 +5,17 @@ Versions are CalVer (`YYYY.MMDD.N`); the release workflow turns `[Unreleased]` i
 
 ## [Unreleased]
 
+### Changed
+- Background judgement has two bands: from a question's line the base acts, below it it leaves, and nobody is asked. A sure pick whose swapped read disagreed is left. A sure pick on a pair that may not be acted on alone, or a duplicate nothing can write, is left and the pair stays pending.
+- A line moves from undos and near misses: more than `undo_target` of what was acted on undone raises it a step; under half of that, with a read left less than a step under the line, lowers it. `ask_at` stays as a plain lower cut-off for decisions, search labels and the pursuit gate, and nothing moves it.
+- Burials act alone from 0.90 (`reap_worth`, before 0.99): a burial keeps the text in the graveyard, is journaled with its undo, and evidence exhumes it.
+- A rescue that cannot be written is refused and nothing is asked; the note stays retired and unburied.
+- Existing bases are rewritten at start: a question nobody answered is left and its subject judged afresh; one you answered counts as an act that was carried out. A note you once called valuable is still never buried.
+- The replay reports "would act · leave" and suggests an act line only.
+
+### Removed
+- The Unsure list: its block on Insights, `GET /api/v1/unsure`, `POST /api/v1/unsure/{id}/answer` and `/again`, `unsure` in `GET /api/v1/status` and in `engram status`, and `decide.ask_open_max` and `decide.ask_lapse_days`. A config that still sets the two keys loads; they are ignored.
+
 ## [2026.1129.1] - 2026-11-29
 
 ### Changed

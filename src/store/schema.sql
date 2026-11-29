@@ -1037,14 +1037,14 @@ CREATE TABLE IF NOT EXISTS decisions (
   top REAL NOT NULL,
   pick TEXT NOT NULL,
   swapped_agree INTEGER,
-  band TEXT NOT NULL,              -- act | ask | leave
+  band TEXT NOT NULL,              -- act | leave
   reason TEXT,                     -- too_long, restricted, ...
-  state TEXT NOT NULL,             -- waiting | open | done | lapsed
+  state TEXT NOT NULL,             -- waiting | done
   outcome TEXT,                    -- kept | undone | confirmed | corrected | refused
   outcome_at INTEGER,
-  answered_pick TEXT,              -- what a person chose, on an ask row
+  answered_pick TEXT,              -- what a person chose, while the base still asked
   decided_at INTEGER NOT NULL,
-  opened_at INTEGER                -- when an ask row was seated; its lapse runs from here
+  opened_at INTEGER                -- unused: when a question to a person was seated
 );
 CREATE INDEX IF NOT EXISTS idx_decisions_subject ON decisions(question_id, subject_a, subject_b, era);
 CREATE INDEX IF NOT EXISTS idx_decisions_band ON decisions(band, state, top DESC);
@@ -1062,11 +1062,11 @@ CREATE TABLE IF NOT EXISTS decision_thresholds (
   ask_at REAL NOT NULL,
   reason TEXT NOT NULL,
   moved_at INTEGER NOT NULL,
-  -- Which line this row moved: each line's evidence is counted from its own last move.
+  -- 0 on a row from when `ask_at` was tuned that moved only it: the act line's evidence is
+  -- counted from the last row with 1. `ask_at` is a plain lower cut-off now and nothing moves it.
   act_moved INTEGER NOT NULL DEFAULT 1,
-  ask_moved INTEGER NOT NULL DEFAULT 1,
-  -- 1: no line moved. Rows lapsed while the ask line was already a step under the act line, and
-  -- its evidence starts over here all the same (`ask_moved` is 1); no list of moves shows the row.
+  ask_moved INTEGER NOT NULL DEFAULT 1,   -- unused
+  -- 1 on a row from then that moved no line; nothing reads such a row as a line or a move.
   held INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_corpus_actions_open

@@ -1,0 +1,35 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COALESCE(SUM(band = 'act' AND state = 'done'\n                                   AND outcome IN ('kept', 'undone', 'confirmed', 'corrected')), 0)\n                        AS \"acted!: i64\",\n                      COALESCE(SUM(band = 'act' AND state = 'done'\n                                   AND outcome IN ('undone', 'corrected')), 0) AS \"undone!: i64\",\n                      COALESCE(SUM(band = 'leave' AND top >= ? AND top < ?\n                                   AND swapped_agree IS NOT 0\n                                   AND COALESCE(reason, '') NOT IN\n                                       ('restricted', 'no_writer', 'too_long')), 0)\n                        AS \"near!: i64\"\n                 FROM decisions\n                WHERE question_id = ? AND era = ? AND decided_at > ?\n                  AND subject_kind NOT IN ('write', 'pursuit')",
+  "describe": {
+    "columns": [
+      {
+        "name": "acted!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "undone!: i64",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "near!: i64",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "08d94c1fa78c730edac306aa416492d2e46ae2ea9877fe6cd3aeb38b896b99cd"
+}

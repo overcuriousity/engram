@@ -8,7 +8,7 @@ use crate::core::judging::{self, Applier, Subjects, catalogue, state};
 use crate::error::{Error, Result};
 use crate::store::actions::{Job, Kind, NewAction};
 use crate::store::artifacts::{Chunk, Provenance};
-use crate::store::decision_log::{Logged, Outcome};
+use crate::store::decision_log::Logged;
 use crate::store::jobs::Stage;
 use crate::store::pairs::{ArtifactPair, DecidedBy, PairState};
 use async_trait::async_trait;
@@ -283,15 +283,16 @@ pub async fn run(core: &Core, pair_id: &str) -> Result<()> {
         rev_b: Some(b.embed_rev),
     };
     let d = judging::ask(core, &asked, subjects, s.as_deref()).await?;
-    // Below the review line, or put forward by similarity or a judged decision alone: a person's.
+    // Below the review line, or put forward by similarity or a judged decision alone: left, and
+    // the pair stays pending.
     let d = if d.band == Band::Act
         && !acts_alone_when_restricted(&d.pick)
         && restricted_now(core, &p)
     {
-        judging::demote_to_ask(core, d, "restricted").await?
-    // Nothing can write a merge: a sure duplicate is a person's to resolve, keeping one.
+        judging::demote_to_leave(core, d, "restricted").await?
+    // Nothing can write a merge: a sure duplicate is left as it is.
     } else if d.band == Band::Act && d.pick == "duplicate" && core.pair_synthesizer.is_none() {
-        judging::demote_to_ask(core, d, "no_writer").await?
+        judging::demote_to_leave(core, d, "no_writer").await?
     } else {
         d
     };
@@ -299,16 +300,14 @@ pub async fn run(core: &Core, pair_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// What a pick does to a pair, guards included. Returns the journal rows written.
+/// What the model's pick does to a pair, guards included. Returns the journal rows written.
 pub(crate) async fn carry_out(
     core: &Core,
     pair: &ArtifactPair,
     pick: &str,
-    by: DecidedBy,
     decision_id: &str,
 ) -> Result<Vec<String>> {
-    // The guards stand between the model and the base; a person's verdict wins.
-    let model = by == DecidedBy::Model;
+    let by = DecidedBy::Model;
     match pick {
         "distinct" => {
             settle_as(core, pair, PairState::NoConflict, None, by).await?;
@@ -332,19 +331,17 @@ pub(crate) async fn carry_out(
             };
             // Newest wins: a direction is trusted only when the note it retires is the older;
             // otherwise it is a disagreement.
-            if model {
-                let older = core.store.get_artifact(obsolete).await?.created_at
-                    <= core.store.get_artifact(winner).await?.created_at;
-                if !older {
-                    settle_as(core, pair, PairState::Contradiction, None, by).await?;
-                    return Ok(vec![]);
-                }
+            let older = core.store.get_artifact(obsolete).await?.created_at
+                <= core.store.get_artifact(winner).await?.created_at;
+            if !older {
+                settle_as(core, pair, PairState::Contradiction, None, by).await?;
+                return Ok(vec![]);
             }
-            replace(core, pair, obsolete, winner, by, decision_id).await
+            replace(core, pair, obsolete, winner, decision_id).await
         }
         // The writer writes, checks for losses and journals; this only asks it to.
         "duplicate" => {
-            if model && taken_back_before(core, Kind::Merge, &[&pair.a_id, &pair.b_id]).await? {
+            if taken_back_before(core, Kind::Merge, &[&pair.a_id, &pair.b_id]).await? {
                 leave_both(core, pair, TAKEN_BACK, by).await?;
                 return Ok(vec![]);
             }
@@ -374,9 +371,9 @@ async fn replace(
     pair: &ArtifactPair,
     obsolete: &str,
     winner: &str,
-    by: DecidedBy,
     decision_id: &str,
 ) -> Result<Vec<String>> {
+    let by = DecidedBy::Model;
     // Fresh status: either side can be retired while the decision waits.
     let live = |id: String| async move {
         match core.store.get_artifact(&id).await {
@@ -410,7 +407,7 @@ async fn replace(
         .await?;
         return Ok(vec![]);
     }
-    if by == DecidedBy::Model && taken_back_before(core, Kind::Supersede, &[obsolete]).await? {
+    if taken_back_before(core, Kind::Supersede, &[obsolete]).await? {
         leave_both(core, pair, TAKEN_BACK, by).await?;
         return Ok(vec![]);
     }
@@ -465,38 +462,6 @@ impl Applier for PairApplier {
         Some(Job::Dedupe)
     }
 
-    async fn buttons(&self, core: &Core, _: &Logged) -> Result<Vec<(String, String)>> {
-        // With nothing to write a merge, "the same" is answered by keeping one.
-        let mut b = match core.pair_synthesizer {
-            Some(_) => vec![("duplicate", "Duplicate")],
-            None => vec![("keep_a", "Keep A"), ("keep_b", "Keep B")],
-        };
-        b.extend([
-            ("b_replaces_a", "Replaced ←"),
-            ("a_replaces_b", "Replaced →"),
-            ("conflict", "Conflict"),
-            ("distinct", "Distinct"),
-        ]);
-        Ok(b.into_iter()
-            .map(|(p, l)| (p.to_string(), l.to_string()))
-            .collect())
-    }
-
-    async fn subjects(&self, core: &Core, d: &Logged) -> Result<Vec<(String, String)>> {
-        let Some(p) = pair_of(core, d).await? else {
-            return Ok(vec![]);
-        };
-        let mut out = Vec::new();
-        for id in [&p.a_id, &p.b_id] {
-            match core.store.get_artifact(id).await {
-                Ok(c) => out.push((c.id.clone(), crate::web::ui::row_label(&c).text)),
-                Err(Error::NotFound) => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(out)
-    }
-
     async fn unchanged(&self, core: &Core, d: &Logged) -> Result<bool> {
         let Some(p) = pair_of(core, d).await? else {
             return Ok(false);
@@ -522,13 +487,7 @@ impl Applier for PairApplier {
         Ok(true)
     }
 
-    async fn apply(
-        &self,
-        core: &Core,
-        d: &Logged,
-        pick: &str,
-        by: DecidedBy,
-    ) -> Result<Vec<String>> {
+    async fn apply(&self, core: &Core, d: &Logged, pick: &str) -> Result<Vec<String>> {
         let Some(p) = pair_of(core, d).await? else {
             return Ok(vec![]);
         };
@@ -538,12 +497,12 @@ impl Applier for PairApplier {
             return Ok(vec![]);
         }
         // Asked for writing since: the model may only repeat that ask, as a retry does.
-        if by == DecidedBy::Model && p.synthesis_asked && pick != "duplicate" {
+        if p.synthesis_asked && pick != "duplicate" {
             return Ok(vec![]);
         }
         // `run` demotes these before `settle`; nothing else may act on them as the model either.
-        // Put back to be asked again, where it becomes an ask row.
-        if by == DecidedBy::Model && !acts_alone_when_restricted(pick) && restricted_now(core, &p) {
+        // Put back to be asked again, where it is left as restricted.
+        if !acts_alone_when_restricted(pick) && restricted_now(core, &p) {
             tracing::warn!(
                 pair = p.id,
                 decision = d.id,
@@ -553,81 +512,32 @@ impl Applier for PairApplier {
             core.store.set_decision_reason(&d.id, "changed").await?;
             return Ok(vec![]);
         }
-        carry_out(core, &p, pick, by, &d.id).await
+        carry_out(core, &p, pick, &d.id).await
     }
 
     async fn reopen(&self, core: &Core, d: &Logged) -> Result<()> {
         let Some(p) = pair_of(core, d).await? else {
             return Ok(());
         };
-        if p.state != PairState::Pending {
-            // Settled since. Only what a person's answer on this very row settled is taken back.
-            if settled_by_answer(d, &p) {
-                core.store.reopen_pair(p.id).await?;
-            }
+        // Settled since, or asked for writing, which is the merge unit's: left as it is.
+        if p.state != PairState::Pending || p.synthesis_asked {
             return Ok(());
-        }
-        if p.synthesis_asked {
-            // Someone else's ask is the merge unit's. This row's own means asked, not written.
-            if p.synthesis_by == Some(DecidedBy::Model) || !answered_with(d, "duplicate") {
-                return Ok(());
-            }
-            core.store.clear_pair_synthesis(p.id).await?;
         }
         core.store.requeue_pending_pair(p.id).await?;
         Ok(())
     }
-
-    fn agrees(&self, d: &Logged, pick: &str) -> bool {
-        does_the_same(&d.pick, pick)
-    }
 }
 
-/// Whether a person answered `d` with `pick`.
-fn answered_with(d: &Logged, pick: &str) -> bool {
-    matches!(d.outcome, Some(Outcome::Confirmed | Outcome::Corrected))
-        && d.answered_pick.as_deref() == Some(pick)
-}
-
-/// Whether this ask for a merge came from `d`: the model's own sure `duplicate`, or the Unsure row
-/// a person answered with it. A press on the pair itself came from no decision.
+/// Whether this ask for a merge came from `d`: the model's own sure `duplicate`, or a row from
+/// before the two bands that a person answered with it. A press on the pair itself came from no
+/// decision.
 pub(crate) fn asked_for_merge(d: &Logged, by: DecidedBy) -> bool {
     match by {
-        DecidedBy::Model => d.band == Band::Act && d.pick == "duplicate",
-        // By the pick alone: the merge can run before the answer's outcome is written.
-        DecidedBy::Operator => {
-            d.band == Band::Ask && d.answered_pick.as_deref() == Some("duplicate")
+        DecidedBy::Model => {
+            d.band == Band::Act && d.pick == "duplicate" && d.answered_pick.is_none()
         }
+        DecidedBy::Operator => d.answered_pick.as_deref() == Some("duplicate"),
         DecidedBy::Evidence => false,
-    }
-}
-
-/// Whether the pair still stands as a person's answer on `d` left it with nothing journaled: a
-/// settlement made since by anything else, a merge above all, is not this row's to take back.
-fn settled_by_answer(d: &Logged, p: &ArtifactPair) -> bool {
-    let answered = matches!(d.outcome, Some(Outcome::Confirmed | Outcome::Corrected));
-    if !answered || p.decided_by != Some(DecidedBy::Operator) || p.merged_into.is_some() {
-        return false;
-    }
-    match d.answered_pick.as_deref() {
-        Some("conflict") => p.state == PairState::Contradiction,
-        // `duplicate`: the writer refused the merge and both were left.
-        Some("distinct" | "duplicate") => p.state == PairState::NoConflict,
-        // A replacement without a journal row was settled by a member leaving results.
-        _ => false,
-    }
-}
-
-/// Whether a person's `answer` does what the model's `pick` would have. "Keep one" stands for a
-/// duplicate nothing can write, and does what the replacement that way does; no answer retires
-/// both, so none agrees with `vacuous`.
-fn does_the_same(pick: &str, answer: &str) -> bool {
-    match pick {
-        "duplicate" => matches!(answer, "duplicate" | "keep_a" | "keep_b"),
-        "a_replaces_b" => matches!(answer, "a_replaces_b" | "keep_a"),
-        "b_replaces_a" => matches!(answer, "b_replaces_a" | "keep_b"),
-        "conflict" | "distinct" => answer == pick,
-        _ => false,
     }
 }
 
@@ -1439,7 +1349,7 @@ pub(crate) mod tests {
         // Hidden after the model was asked and before the verdict is applied.
         core.deprecate(&winner).await.unwrap();
 
-        carry_out(&core, &pair, "b_replaces_a", DecidedBy::Model, "d")
+        carry_out(&core, &pair, "b_replaces_a", "d")
             .await
             .expect("a survivor that left results is a settlement, not a failure");
 
@@ -2045,7 +1955,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_torn_pair_becomes_an_unsure_row_and_stays_pending() {
+    async fn a_torn_pair_is_left_and_stays_pending() {
         let mut core = test_core().await;
         deciding(&mut core, "b_replaces_a", 0.7);
         let ids = disagreeing(&core).await;
@@ -2053,22 +1963,21 @@ pub(crate) mod tests {
 
         run(&core, &pair.to_string()).await.unwrap();
 
-        let open = core.store.open_asks(10).await.unwrap();
-        assert_eq!(open.len(), 1);
-        assert_eq!(open[0].subject_a, pair.to_string());
+        let d = decision(&core, pair).await;
+        assert_eq!(
+            (d.band, d.state, d.reason),
+            (Band::Leave, State::Done, None)
+        );
         assert!(core.store.recent_actions(10).await.unwrap().is_empty());
         assert_eq!(
             core.store.get_pair(pair).await.unwrap().state,
             PairState::Pending
         );
-        let subjects = PairApplier.subjects(&core, &open[0]).await.unwrap();
-        let named: Vec<&str> = subjects.iter().map(|(id, _)| id.as_str()).collect();
-        assert_eq!(named.len(), 2, "both notes are named on the row");
-        assert!(named.contains(&ids[0].as_str()) && named.contains(&ids[1].as_str()));
+        assert!(superseded_by(&core, &ids[0]).await.is_none());
     }
 
     #[tokio::test]
-    async fn a_sure_pick_whose_reversed_read_disagrees_asks_instead_of_acting() {
+    async fn a_sure_pick_whose_reversed_read_disagrees_is_left_instead_of_acting() {
         let mut core = test_core().await;
         core.decider = Arc::new(RuleDecider::new(rule(
             "b_replaces_a",
@@ -2081,7 +1990,8 @@ pub(crate) mod tests {
         run(&core, &pair.to_string()).await.unwrap();
 
         let d = decision(&core, pair).await;
-        assert_eq!((d.band, d.state), (Band::Ask, State::Open));
+        assert_eq!((d.band, d.state), (Band::Leave, State::Done));
+        assert_eq!(d.reason.as_deref(), Some("order"));
         assert_eq!(d.swapped_agree, Some(false));
         assert!(superseded_by(&core, &ids[0]).await.is_none());
         assert_eq!(
@@ -2178,7 +2088,6 @@ pub(crate) mod tests {
             superseded_by(&core, &ids[0]).await.is_none(),
             "a note was superseded though the day was spent"
         );
-        assert_eq!(core.store.open_ask_count().await.unwrap(), 0);
         run(&core, &pair.to_string()).await.unwrap();
         assert_eq!(dec.calls(), 1, "a waiting decision was asked again");
 
@@ -2242,7 +2151,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_duplicate_with_no_writer_becomes_an_unsure_row_with_keep_one_buttons() {
+    async fn a_sure_duplicate_with_no_writer_is_left_and_the_pair_stays_pending() {
         let mut core = test_core().await;
         core.pair_synthesizer = None;
         deciding(&mut core, "duplicate", 0.95);
@@ -2252,123 +2161,20 @@ pub(crate) mod tests {
         run(&core, &pair.to_string()).await.unwrap();
 
         let d = decision(&core, pair).await;
-        assert_eq!((d.band, d.state), (Band::Ask, State::Open));
+        assert_eq!((d.band, d.state), (Band::Leave, State::Done));
         assert_eq!(d.reason.as_deref(), Some("no_writer"));
-        let buttons: Vec<String> = PairApplier
-            .buttons(&core, &d)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|(_, l)| l)
-            .collect();
-        assert!(buttons.contains(&"Keep A".to_string()), "{buttons:?}");
-        assert!(buttons.contains(&"Keep B".to_string()), "{buttons:?}");
-        assert!(!buttons.contains(&"Duplicate".to_string()), "{buttons:?}");
-        assert!(!core.store.get_pair(pair).await.unwrap().synthesis_asked);
-    }
-
-    #[tokio::test]
-    async fn with_a_writer_the_row_offers_duplicate_and_both_directions() {
-        let mut core = test_core().await;
-        core.pair_synthesizer = Some(Arc::new(ScriptedCompleter::new(vec![])));
-        deciding(&mut core, "duplicate", 0.7);
-        let ids = disagreeing(&core).await;
-        let pair = queue_pair(&core, &ids[0], &ids[1]).await;
-
-        run(&core, &pair.to_string()).await.unwrap();
-
-        let d = decision(&core, pair).await;
-        let buttons = PairApplier.buttons(&core, &d).await.unwrap();
-        let want: Vec<(String, String)> = [
-            ("duplicate", "Duplicate"),
-            ("b_replaces_a", "Replaced ←"),
-            ("a_replaces_b", "Replaced →"),
-            ("conflict", "Conflict"),
-            ("distinct", "Distinct"),
-        ]
-        .iter()
-        .map(|(p, l)| (p.to_string(), l.to_string()))
-        .collect();
-        assert_eq!(buttons, want);
-    }
-
-    #[tokio::test]
-    async fn keep_a_from_a_person_supersedes_b_past_the_cap() {
-        let mut core = test_core().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
-        core.evolve.max_actions_per_day = 0;
-        deciding(&mut core, "duplicate", 0.7);
-        let ids = disagreeing(&core).await;
-        let pair = queue_pair(&core, &ids[0], &ids[1]).await;
-        run(&core, &pair.to_string()).await.unwrap();
         let p = core.store.get_pair(pair).await.unwrap();
-        let d = decision(&core, pair).await;
-        assert_eq!(d.state, State::Open);
-
-        let d = crate::core::judging::answer(&core, &d.id, Some("keep_a"))
-            .await
-            .unwrap();
-
-        assert_eq!(
-            superseded_by(&core, &p.b_id).await.as_deref(),
-            Some(p.a_id.as_str())
+        assert_eq!((p.state, p.synthesis_asked), (PairState::Pending, false));
+        assert!(core.store.recent_actions(10).await.unwrap().is_empty());
+        // Left with a reason: the sweep finds nothing waiting, and the pair is not asked again.
+        assert_eq!(crate::jobs::decisions::run(&core).await.unwrap().applied, 0);
+        assert!(
+            core.store
+                .pairs_to_judge(&pair_era(&core), 10)
+                .await
+                .unwrap()
+                .is_empty()
         );
-        assert!(core.store.get_artifact(&p.a_id).await.unwrap().in_results());
-        let settled = core.store.get_pair(pair).await.unwrap();
-        assert_eq!(settled.decided_by, Some(DecidedBy::Operator));
-        assert_eq!(
-            d.outcome,
-            Some(Outcome::Confirmed),
-            "keeping one of a duplicate was counted as correcting the model"
-        );
-    }
-
-    #[tokio::test]
-    async fn an_answer_agrees_only_when_it_does_what_the_models_pick_would_have() {
-        let mut core = test_core().await;
-        deciding(&mut core, "duplicate", 0.7);
-        let ids = disagreeing(&core).await;
-        let pair = queue_pair(&core, &ids[0], &ids[1]).await;
-        run(&core, &pair.to_string()).await.unwrap();
-        let mut d = decision(&core, pair).await;
-        let agreeing: [(&str, &[&str]); 6] = [
-            ("duplicate", &["duplicate", "keep_a", "keep_b"]),
-            ("a_replaces_b", &["a_replaces_b", "keep_a"]),
-            ("b_replaces_a", &["b_replaces_a", "keep_b"]),
-            ("conflict", &["conflict"]),
-            ("distinct", &["distinct"]),
-            // Nothing a person can press retires both.
-            ("vacuous", &[]),
-        ];
-        let mut offered = std::collections::BTreeSet::new();
-        for writer in [false, true] {
-            core.pair_synthesizer = None;
-            if writer {
-                core.pair_synthesizer = Some(Arc::new(ScriptedCompleter::new(vec![])));
-            }
-            for (button, _) in PairApplier.buttons(&core, &d).await.unwrap() {
-                for (pick, same) in agreeing {
-                    d.pick = pick.to_string();
-                    assert_eq!(
-                        PairApplier.agrees(&d, &button),
-                        same.contains(&button.as_str()),
-                        "the model said {pick}, the person pressed {button}"
-                    );
-                }
-                offered.insert(button);
-            }
-        }
-        // Every answer `buttons` can offer was covered, with and without a writer.
-        let all = [
-            "a_replaces_b",
-            "b_replaces_a",
-            "conflict",
-            "distinct",
-            "duplicate",
-            "keep_a",
-            "keep_b",
-        ];
-        assert_eq!(offered.iter().map(String::as_str).collect::<Vec<_>>(), all);
     }
 
     #[tokio::test]
@@ -2391,36 +2197,6 @@ pub(crate) mod tests {
             Some(DecidedBy::Operator),
             "what a person's press came to was recorded as the model's decision"
         );
-    }
-
-    #[tokio::test]
-    async fn a_person_answering_distinct_closes_the_pair_and_can_ask_again() {
-        let mut core = test_core().await;
-        deciding(&mut core, "duplicate", 0.7);
-        let ids = disagreeing(&core).await;
-        let pair = queue_pair(&core, &ids[0], &ids[1]).await;
-        run(&core, &pair.to_string()).await.unwrap();
-        let d = decision(&core, pair).await;
-
-        crate::core::judging::answer(&core, &d.id, Some("distinct"))
-            .await
-            .unwrap();
-
-        let p = core.store.get_pair(pair).await.unwrap();
-        assert_eq!(p.state, PairState::NoConflict);
-        assert_eq!(p.decided_by, Some(DecidedBy::Operator));
-
-        crate::core::judging::ask_again(&core, &d.id).await.unwrap();
-        assert_eq!(
-            core.store.get_pair(pair).await.unwrap().state,
-            PairState::Pending
-        );
-        let back = core
-            .store
-            .pairs_to_judge(&pair_era(&core), 10)
-            .await
-            .unwrap();
-        assert_eq!(back.len(), 1, "asked again, but not queued to be asked");
     }
 
     #[tokio::test]
@@ -2606,9 +2382,10 @@ pub(crate) mod tests {
         core.store.pair_between(a, b).await.unwrap().unwrap().id
     }
 
-    async fn asked_restricted(core: &Core, pair: i64) -> Logged {
+    /// The decision on `pair` was sure and left because the pair may not be acted on alone.
+    async fn left_restricted(core: &Core, pair: i64) -> Logged {
         let d = decision(core, pair).await;
-        assert_eq!((d.band, d.state), (Band::Ask, State::Open));
+        assert_eq!((d.band, d.state), (Band::Leave, State::Done));
         assert_eq!(d.reason.as_deref(), Some("restricted"));
         assert_eq!(
             core.store.get_pair(pair).await.unwrap().state,
@@ -2638,7 +2415,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_sure_duplicate_in_the_wide_net_is_asked_and_nothing_is_merged() {
+    async fn a_sure_duplicate_in_the_wide_net_is_left_and_nothing_is_merged() {
         let mut core = test_core().await;
         core.pair_synthesizer = Some(Arc::new(ScriptedCompleter::new(vec![])));
         deciding(&mut core, "duplicate", 0.95);
@@ -2647,7 +2424,7 @@ pub(crate) mod tests {
 
         run(&core, &pair.to_string()).await.unwrap();
 
-        asked_restricted(&core, pair).await;
+        left_restricted(&core, pair).await;
         assert!(!core.store.get_pair(pair).await.unwrap().synthesis_asked);
         assert!(
             !core
@@ -2660,7 +2437,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_sure_replacement_in_the_wide_net_is_asked_and_nothing_is_superseded() {
+    async fn a_sure_replacement_in_the_wide_net_is_left_and_nothing_is_superseded() {
         let mut core = test_core().await;
         deciding(&mut core, "b_replaces_a", 0.95);
         let ids = disagreeing(&core).await;
@@ -2668,7 +2445,7 @@ pub(crate) mod tests {
 
         run(&core, &pair.to_string()).await.unwrap();
 
-        asked_restricted(&core, pair).await;
+        left_restricted(&core, pair).await;
         for id in &ids {
             assert!(superseded_by(&core, id).await.is_none());
         }
@@ -2676,7 +2453,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_sure_vacuous_in_the_wide_net_is_asked_and_nothing_is_discarded() {
+    async fn a_sure_vacuous_in_the_wide_net_is_left_and_nothing_is_discarded() {
         let mut core = test_core().await;
         deciding(&mut core, "vacuous", 0.95);
         let ids = disagreeing(&core).await;
@@ -2684,7 +2461,7 @@ pub(crate) mod tests {
 
         run(&core, &pair.to_string()).await.unwrap();
 
-        asked_restricted(&core, pair).await;
+        left_restricted(&core, pair).await;
         for id in &ids {
             assert_eq!(
                 core.store.get_artifact(id).await.unwrap().status,
@@ -2718,32 +2495,30 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_person_may_still_merge_a_wide_net_pair_from_the_unsure_row() {
+    async fn a_restricted_pair_that_was_left_stays_pending_and_is_not_asked_again() {
         let mut core = test_core().await;
         core.pair_synthesizer = Some(Arc::new(ScriptedCompleter::new(vec![])));
         deciding(&mut core, "duplicate", 0.95);
         let ids = disagreeing(&core).await;
         let pair = queue_wide(&core, &ids[0], &ids[1]).await;
         run(&core, &pair.to_string()).await.unwrap();
-        let d = asked_restricted(&core, pair).await;
-
-        crate::core::judging::answer(&core, &d.id, Some("duplicate"))
-            .await
-            .unwrap();
-
-        let p = core.store.get_pair(pair).await.unwrap();
-        assert!(p.synthesis_asked);
-        assert_eq!(p.synthesis_by, Some(DecidedBy::Operator));
+        left_restricted(&core, pair).await;
+        // Nothing waits and nothing asks the pair again.
+        assert_eq!(crate::jobs::decisions::run(&core).await.unwrap().applied, 0);
         assert!(
             core.store
-                .live_job(Stage::Merge, &pair.to_string())
+                .pairs_to_judge(&pair_era(&core), 10)
                 .await
                 .unwrap()
+                .is_empty()
         );
+        let p = core.store.get_pair(pair).await.unwrap();
+        assert_eq!((p.state, p.synthesis_asked), (PairState::Pending, false));
+        assert!(core.store.merged_artifacts(10).await.unwrap().is_empty());
     }
 
     #[tokio::test]
-    async fn a_pair_a_judged_decision_queued_is_asked_below_scan_min() {
+    async fn a_pair_a_judged_decision_queued_is_judged_below_scan_min_and_left() {
         let mut core = test_core().await;
         deciding(&mut core, "b_replaces_a", 0.95);
         let ids = disagreeing(&core).await;
@@ -2768,7 +2543,7 @@ pub(crate) mod tests {
 
         run(&core, &pair.to_string()).await.unwrap();
 
-        asked_restricted(&core, pair).await;
+        left_restricted(&core, pair).await;
         assert!(superseded_by(&core, &ids[0]).await.is_none());
     }
 
@@ -2798,7 +2573,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_plain_pair_below_the_live_review_line_is_asked_not_acted() {
+    async fn a_plain_pair_below_the_live_review_line_is_left_not_acted() {
         let mut core = test_core().await;
         deciding(&mut core, "b_replaces_a", 0.95);
         let ids = disagreeing(&core).await;
@@ -2817,7 +2592,7 @@ pub(crate) mod tests {
 
         run(&core, &p.id.to_string()).await.unwrap();
 
-        asked_restricted(&core, p.id).await;
+        left_restricted(&core, p.id).await;
         assert!(superseded_by(&core, &ids[0]).await.is_none());
     }
 
@@ -2859,7 +2634,7 @@ pub(crate) mod tests {
                 core.store.recent_actions(10).await.unwrap().is_empty(),
                 "{pick}"
             );
-            // Put back to be asked again, where it lands as an ask row.
+            // Put back to be asked again, where it is left as restricted.
             assert_eq!(
                 core.store
                     .pairs_to_judge(&pair_era(&core), 10)
@@ -2884,10 +2659,7 @@ pub(crate) mod tests {
         let d = decision(&core, pair).await;
         assert!(core.store.ask_pair_synthesis(pair).await.unwrap());
 
-        let rows = PairApplier
-            .apply(&core, &d, "b_replaces_a", DecidedBy::Model)
-            .await
-            .unwrap();
+        let rows = PairApplier.apply(&core, &d, "b_replaces_a").await.unwrap();
 
         assert!(rows.is_empty());
         for id in &ids {
@@ -3002,63 +2774,5 @@ pub(crate) mod tests {
         let p = core.store.get_pair(pair).await.unwrap();
         assert!(p.synthesis_asked, "a person's ask was dropped");
         assert_eq!(p.synthesis_by, Some(DecidedBy::Operator));
-    }
-
-    #[tokio::test]
-    async fn asking_again_after_answering_duplicate_drops_the_ask_that_answer_made() {
-        let mut core = test_core().await;
-        core.pair_synthesizer = Some(Arc::new(ScriptedCompleter::new(vec![])));
-        deciding(&mut core, "duplicate", 0.7);
-        let ids = disagreeing(&core).await;
-        let pair = queue_pair(&core, &ids[0], &ids[1]).await;
-        run(&core, &pair.to_string()).await.unwrap();
-        let d = decision(&core, pair).await;
-        crate::core::judging::answer(&core, &d.id, Some("duplicate"))
-            .await
-            .unwrap();
-        assert!(core.store.get_pair(pair).await.unwrap().synthesis_asked);
-
-        crate::core::judging::ask_again(&core, &d.id).await.unwrap();
-
-        let p = core.store.get_pair(pair).await.unwrap();
-        assert!(!p.synthesis_asked, "asked again, and still to be written");
-        assert_eq!(p.state, PairState::Pending);
-        assert_eq!(
-            core.store
-                .pairs_to_judge(&pair_era(&core), 10)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn asking_again_leaves_a_pair_something_else_has_settled_since_the_answer() {
-        let mut core = test_core().await;
-        deciding(&mut core, "duplicate", 0.7);
-        let ids = disagreeing(&core).await;
-        let pair = queue_pair(&core, &ids[0], &ids[1]).await;
-        run(&core, &pair.to_string()).await.unwrap();
-        let d = decision(&core, pair).await;
-        crate::core::judging::answer(&core, &d.id, Some("conflict"))
-            .await
-            .unwrap();
-        assert_eq!(
-            core.store.get_pair(pair).await.unwrap().state,
-            PairState::Contradiction
-        );
-        // The person then had the two written as one, on the pair itself.
-        let merged = merged_from(&core, "Rust", "engram needs Rust 1.30.0 to build.", &ids).await;
-        core.store
-            .set_pair_merged(pair, &merged, Some("theirs"), DecidedBy::Operator)
-            .await
-            .unwrap();
-
-        crate::core::judging::ask_again(&core, &d.id).await.unwrap();
-
-        let p = core.store.get_pair(pair).await.unwrap();
-        assert_eq!(p.state, PairState::NoConflict, "a merged pair was reopened");
-        assert_eq!(p.merged_into.as_deref(), Some(merged.as_str()));
     }
 }

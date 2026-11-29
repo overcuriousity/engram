@@ -215,12 +215,8 @@ pub struct DecideConfig {
     pub weak_take: usize,
     /// Notes a deep look asks about, at most.
     pub deep_max: usize,
-    /// When background judgement acts, asks or leaves; `[decide.bands.<id>]` overrides one question.
+    /// When background judgement acts or leaves; `[decide.bands.<id>]` overrides one question.
     pub bands: Bands,
-    /// Open questions to a person, at most, before the judge stops asking.
-    pub ask_open_max: usize,
-    /// Days an unanswered question stays open before it lapses.
-    pub ask_lapse_days: u32,
     /// Judgements per tick, at most.
     pub max_per_tick: usize,
     /// Minutes between ticks.
@@ -233,13 +229,15 @@ pub struct DecideConfig {
     pub label_agree_min: f64,
     /// The mean share of a search's candidates the model calls relevant, at most.
     pub label_select_max: f64,
-    /// Decisions a line needs, acted or answered since it last moved, before the tuner moves it.
+    /// Decisions a line needs, acted on since it last moved, before the tuner moves it.
     pub tune_min: usize,
     /// The undone share a line is held to: above it the line rises a step, under half of it it falls one.
     pub undo_target: f64,
 }
 
-/// Probability thresholds: from `act_at` the judge acts, from `ask_at` it asks a person.
+/// Probability thresholds: from `act_at` the judge acts and below it leaves. `ask_at` is a plain
+/// lower cut-off that no band hangs on: Decide's settled rows, a search's answers and the pursuit
+/// gate read it as "likely enough", and nothing moves it.
 #[derive(Debug, Deserialize, Clone)]
 #[serde(default)]
 pub struct Bands {
@@ -267,9 +265,9 @@ impl Default for Bands {
 
 /// Starting lines per question, fixed from the replay on a real base (2026-11-14); a `[decide.bands.<id>]` in the file wins.
 const DEFAULTS: &[(&str, f64, f64)] = &[
-    // No burial or rescue has ever been judged on the base it was measured on: it asks, it does not act.
-    ("reap_worth", 0.99, 0.60),
-    // The gate before a pursuit is written; it opens no Unsure row, so a high line would switch pursuits off. The owner's line.
+    // A burial keeps the text in the graveyard and evidence exhumes it, so the base may act alone (owner's decision 2026-11-29).
+    ("reap_worth", 0.90, 0.60),
+    // The gate before a pursuit is written; nothing waits on it, so a high line would switch pursuits off. The owner's line.
     ("answerable", 0.85, 0.60),
 ];
 
@@ -314,8 +312,6 @@ impl Default for DecideConfig {
             weak_take: 3,
             deep_max: 24,
             bands: Bands::default(),
-            ask_open_max: 20,
-            ask_lapse_days: 30,
             max_per_tick: 60,
             tick_mins: 15,
             refuse_below: 0.25,
@@ -2234,15 +2230,10 @@ impl Config {
             }
             if t.ask_at >= t.act_at {
                 return Err(ConfigError::Invalid(format!(
-                    "{key} ask_at ({}) must be below act_at ({}): else nothing would be asked",
+                    "{key} ask_at ({}) must be below act_at ({}): it is the lower cut-off",
                     t.ask_at, t.act_at
                 )));
             }
-        }
-        if dc.ask_open_max < 1 {
-            return Err(ConfigError::Invalid(
-                "decide.ask_open_max is 0: it must be at least 1, or nothing the base is unsure of could ever be asked".into(),
-            ));
         }
         if dc.tick_mins < 1 {
             return Err(ConfigError::Invalid(
@@ -3753,7 +3744,7 @@ mode = "off"
             ask_at: k,
         };
         let d = Config::load(Some(&write(&dir, MINIMAL))).unwrap().decide;
-        assert_eq!(d.bands.of("reap_worth"), t(0.99, 0.60));
+        assert_eq!(d.bands.of("reap_worth"), t(0.90, 0.60));
         assert_eq!(d.bands.of("answerable"), t(0.85, 0.60));
         for id in ["pair_relation", "link_kind", "answers_query", "unknown"] {
             assert_eq!(d.bands.of(id), t(0.90, 0.60), "{id}");
@@ -3763,16 +3754,16 @@ mode = "off"
         assert_eq!(d.bands.of("reap_worth"), t(0.97, 0.60));
         let body = format!("{MINIMAL}\n[decide.bands.reap_worth]\nask_at = 0.70\n");
         let d = Config::load(Some(&write(&dir, &body))).unwrap().decide;
-        assert_eq!(d.bands.of("reap_worth"), t(0.99, 0.70));
+        assert_eq!(d.bands.of("reap_worth"), t(0.90, 0.70));
     }
 
     #[test]
     fn an_ask_at_above_a_built_in_act_at_is_refused() {
         let _guard = env_guard();
         let dir = tempfile::tempdir().unwrap();
-        let body = format!("{MINIMAL}\n[decide.bands.reap_worth]\nask_at = 0.995\n");
+        let body = format!("{MINIMAL}\n[decide.bands.answerable]\nask_at = 0.87\n");
         match Config::load(Some(&write(&dir, &body))) {
-            Err(ConfigError::Invalid(m)) => assert!(m.contains("decide.bands.reap_worth"), "{m}"),
+            Err(ConfigError::Invalid(m)) => assert!(m.contains("decide.bands.answerable"), "{m}"),
             other => panic!("expected Invalid, got {other:?}"),
         }
     }
@@ -3825,15 +3816,16 @@ mode = "off"
         let _guard = env_guard();
         let dir = tempfile::tempdir().unwrap();
         let d = Config::load(Some(&write(&dir, MINIMAL))).unwrap().decide;
-        assert_eq!(
-            (
-                d.ask_open_max,
-                d.ask_lapse_days,
-                d.max_per_tick,
-                d.tick_mins
-            ),
-            (20, 30, 60, 15)
-        );
+        assert_eq!((d.max_per_tick, d.tick_mins), (60, 15));
+    }
+
+    #[test]
+    fn a_config_that_still_sets_the_unsure_lists_keys_loads() {
+        let _guard = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let body = format!("{MINIMAL}\n[decide]\nask_open_max = 0\nask_lapse_days = 30\n");
+        let d = Config::load(Some(&write(&dir, &body))).unwrap().decide;
+        assert_eq!((d.max_per_tick, d.tick_mins), (60, 15));
     }
 
     #[test]
@@ -3861,29 +3853,17 @@ mode = "off"
     }
 
     #[test]
-    fn a_zero_seat_count_or_a_zero_tick_is_refused_naming_its_own_key() {
+    fn a_zero_tick_is_refused_naming_its_key() {
         let _guard = env_guard();
         let dir = tempfile::tempdir().unwrap();
-        for (line, key, other) in [
-            (
-                "ask_open_max = 0",
-                "decide.ask_open_max",
-                "decide.tick_mins",
-            ),
-            ("tick_mins = 0", "decide.tick_mins", "decide.ask_open_max"),
-        ] {
-            let body = format!("{MINIMAL}\n[decide]\n{line}\n");
-            match Config::load(Some(&write(&dir, &body))) {
-                Err(ConfigError::Invalid(m)) => {
-                    assert!(m.contains(key), "{m}");
-                    assert!(!m.contains(other), "the key that is fine is named: {m}");
-                }
-                other => panic!("expected Invalid for {key}, got {other:?}"),
-            }
+        let body = format!("{MINIMAL}\n[decide]\ntick_mins = 0\n");
+        match Config::load(Some(&write(&dir, &body))) {
+            Err(ConfigError::Invalid(m)) => assert!(m.contains("decide.tick_mins"), "{m}"),
+            other => panic!("expected Invalid, got {other:?}"),
         }
-        let body = format!("{MINIMAL}\n[decide]\nask_open_max = 1\ntick_mins = 1\n");
+        let body = format!("{MINIMAL}\n[decide]\ntick_mins = 1\n");
         let d = Config::load(Some(&write(&dir, &body))).unwrap().decide;
-        assert_eq!((d.ask_open_max, d.tick_mins), (1, 1));
+        assert_eq!(d.tick_mins, 1);
     }
 
     #[test]

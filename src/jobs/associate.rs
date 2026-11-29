@@ -273,9 +273,9 @@ use crate::error::Error;
 use crate::infer::decide::decide_swapped;
 use crate::store::actions::Job;
 use crate::store::artifacts::{Chunk, Provenance};
-use crate::store::decision_log::{Logged, Outcome};
+use crate::store::decision_log::Logged;
 use crate::store::links::{Link, LinkKind, LinkState};
-use crate::store::pairs::{DecidedBy, Net};
+use crate::store::pairs::Net;
 use async_trait::async_trait;
 
 fn day(at: i64) -> Option<String> {
@@ -306,7 +306,7 @@ fn waiting_weight(core: &Core) -> f64 {
 }
 
 /// After a judged capture: ask `link_kind` between the anchor and each neighbour it was shown;
-/// only an act makes the link here, an Unsure row's pick makes it later. A neighbour the tick has
+/// only an act makes the link; a read that is left makes none. A neighbour the tick has
 /// no call left for, or whose question failed, waits as a learning link. Returns the links made.
 pub async fn link_shown(core: &Core, anchor_id: &str, shown: &[String]) -> Result<usize> {
     let anchor = core.store.get_artifact(anchor_id).await?;
@@ -637,34 +637,6 @@ impl Applier for LinkApplier {
         None
     }
 
-    async fn buttons(&self, _: &Core, _: &Logged) -> Result<Vec<(String, String)>> {
-        Ok([
-            ("continues", "Next step"),
-            ("example", "Example"),
-            ("alternative", "Alternative"),
-            ("background", "Background"),
-            ("contradicts", "Contradicts"),
-            ("duplicate", "Duplicate"),
-            ("unrelated", "Unrelated"),
-        ]
-        .into_iter()
-        .map(|(p, l)| (p.to_string(), l.to_string()))
-        .collect())
-    }
-
-    async fn subjects(&self, core: &Core, d: &Logged) -> Result<Vec<(String, String)>> {
-        let mut out = Vec::new();
-        for id in [Some(&d.subject_a), d.subject_b.as_ref()]
-            .into_iter()
-            .flatten()
-        {
-            if let Some(c) = artifact(core, id).await? {
-                out.push((c.id.clone(), crate::web::ui::row_label(&c).text));
-            }
-        }
-        Ok(out)
-    }
-
     async fn unchanged(&self, core: &Core, d: &Logged) -> Result<bool> {
         let Some(b_id) = d.subject_b.as_deref() else {
             return Ok(false);
@@ -689,13 +661,7 @@ impl Applier for LinkApplier {
         Ok(true)
     }
 
-    async fn apply(
-        &self,
-        core: &Core,
-        d: &Logged,
-        pick: &str,
-        by: DecidedBy,
-    ) -> Result<Vec<String>> {
+    async fn apply(&self, core: &Core, d: &Logged, pick: &str) -> Result<Vec<String>> {
         let kind = LinkKind::parse(pick)
             .ok_or_else(|| Error::Validation(format!("no link kind is called {pick:?}")))?;
         let Some(b_id) = d.subject_b.as_deref() else {
@@ -707,9 +673,8 @@ impl Applier for LinkApplier {
             if !shown {
                 return left_alone(core, d).await;
             }
-            // A shown neighbour the model calls unrelated leaves no row. A person's answer keeps
-            // one, as a searched link does: it is what asking again puts back.
-            if kind == LinkKind::Unrelated && by == DecidedBy::Model {
+            // A shown neighbour the model calls unrelated leaves no row.
+            if kind == LinkKind::Unrelated {
                 return Ok(vec![]);
             }
         }
@@ -746,21 +711,9 @@ impl Applier for LinkApplier {
             return Ok(());
         };
         match core.store.get_link(&d.subject_a, b_id).await? {
-            // Only what this decision's own answer set is taken back, read off the revisions it
-            // stamped. A link still learning is open already; one a person dismissed, or anything
-            // ruled on it since, stays.
-            Some(l) => {
-                let own = matches!(d.outcome, Some(Outcome::Confirmed | Outcome::Corrected))
-                    && d.reason.as_deref() != Some("changed")
-                    && matches!(l.state, LinkState::Related | LinkState::Unrelated)
-                    && (l.judged_rev_a, l.judged_rev_b) == (d.rev_a, d.rev_b);
-                if !own {
-                    return Ok(());
-                }
-                core.store
-                    .set_link_kind(&d.subject_a, b_id, LinkState::Learning, None, None, None)
-                    .await
-            }
+            // A link still learning is open already; one a person dismissed, or anything ruled
+            // on it since, stays.
+            Some(_) => Ok(()),
             // A shown neighbour whose question was never answered has no row for the sweep to
             // find: one is recorded while both notes are still in results.
             None if d.subject_kind == SHOWN => {
@@ -1772,7 +1725,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_torn_link_is_an_unsure_row_and_stays_learning() {
+    async fn a_torn_link_is_left_and_stays_learning() {
         let mut core = test_core().await;
         on(&mut core).await;
         deciding(
@@ -1787,52 +1740,12 @@ mod tests {
         judge(&core, &link_target(&ids[0], &ids[1])).await.unwrap();
 
         let d = decision(&core, &ids).await;
-        assert_eq!(d.band, Band::Ask);
-        assert_eq!(d.state, State::Open, "the row is seated");
+        assert_eq!((d.band, d.state), (Band::Leave, State::Done));
+        assert_eq!(d.reason.as_deref(), Some("order"));
         assert_eq!(d.subject_kind, "link");
         let l = link_of(&core, &ids).await;
         assert_eq!(l.state, LinkState::Learning);
         assert_eq!(l.kind, None);
-    }
-
-    #[tokio::test]
-    async fn a_person_picking_a_kind_sets_it_and_can_ask_again() {
-        let mut core = test_core().await;
-        on(&mut core).await;
-        deciding(
-            &mut core,
-            Says {
-                kind_twin: Some("alternative"),
-                ..says("unrelated")
-            },
-        );
-        let ids = bound(&core).await;
-        judge(&core, &link_target(&ids[0], &ids[1])).await.unwrap();
-        let d = decision(&core, &ids).await;
-        assert_eq!(d.state, State::Open);
-        let applier = core.appliers.get("link_kind").expect("registered");
-        assert_eq!(applier.label(), "Related how?");
-        assert!(applier.job().is_none());
-
-        crate::core::judging::answer(&core, &d.id, Some("alternative"))
-            .await
-            .unwrap();
-
-        let l = link_of(&core, &ids).await;
-        assert_eq!(l.state, LinkState::Related);
-        assert_eq!(l.kind, Some(crate::store::links::LinkKind::Alternative));
-        assert_eq!(
-            line_from(&core, &ids[0]).await.as_deref(),
-            Some("Another way to do this")
-        );
-        assert!(to_judge(&core).await.is_empty());
-
-        crate::core::judging::ask_again(&core, &d.id).await.unwrap();
-
-        let l = link_of(&core, &ids).await;
-        assert_eq!(l.state, LinkState::Learning);
-        assert_eq!((l.kind, l.first_is_a), (None, None));
-        assert_eq!(to_judge(&core).await.len(), 1, "asked again means asked");
     }
 
     #[tokio::test]
@@ -2310,7 +2223,7 @@ mod tests {
             .find(|l| l.starts_with("Found together by these searches:"))
     }
 
-    /// A decider torn on the kind, so the question becomes an Unsure row.
+    /// A decider torn on the kind, so the read is left.
     fn torn(kind: &'static str) -> Says {
         Says {
             kind_twin: Some(if kind == "unrelated" {
@@ -2433,40 +2346,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_person_confirming_a_directional_kind_stores_the_direction_the_reads_found() {
+    async fn a_directional_kind_that_is_left_spends_no_exchanged_request() {
         let mut core = test_core().await;
         on(&mut core).await;
         let decider = deciding(&mut core, torn("continues"));
         let ids = bound(&core).await;
         judge(&core, &link_target(&ids[0], &ids[1])).await.unwrap();
         let d = decision(&core, &ids).await;
-        assert_eq!((d.band, d.state), (Band::Ask, State::Open));
-        assert_eq!(decider.calls(), 2, "an asked direction is exchanged too");
+        assert_eq!((d.band, d.state), (Band::Leave, State::Done));
+        assert_eq!(decider.calls(), 1, "only an act's direction is exchanged");
         let l = link_of(&core, &ids).await;
         assert_eq!((l.state, l.first_is_a), (LinkState::Learning, None));
-
-        crate::core::judging::answer(&core, &d.id, Some("continues"))
-            .await
-            .unwrap();
-
-        let l = link_of(&core, &ids).await;
-        assert_eq!(l.state, LinkState::Related);
-        assert_eq!(l.kind, Some(LinkKind::Continues));
-        let (a, _) = crate::store::links::canonical(&ids[0], &ids[1]);
-        assert_eq!(
-            l.first_is_a,
-            Some(a == ids[0]),
-            "t0 comes first, as the reads stored it"
-        );
-        assert_eq!(
-            line_from(&core, &ids[0]).await.as_deref(),
-            Some("The next step after this")
-        );
-        assert_eq!(
-            line_from(&core, &ids[1]).await.as_deref(),
-            Some("The step before this")
-        );
-        assert_eq!(decider.calls(), 2, "a person's answer asks nothing");
     }
 
     #[tokio::test]
@@ -2650,13 +2540,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_shown_neighbour_answered_later_is_still_handed_over_restricted() {
+    async fn a_shown_neighbour_whose_read_is_left_makes_no_link_and_hands_nothing_over() {
         let mut core = test_core().await;
         deciding(&mut core, torn("duplicate"));
         let ids = seed(&core, 2).await;
         assert_eq!(link_shown(&core, &ids[0], &ids[1..]).await.unwrap(), 0);
         let d = decision(&core, &ids).await;
-        assert_eq!((d.band, d.state), (Band::Ask, State::Open));
+        assert_eq!((d.band, d.state), (Band::Leave, State::Done));
         assert_eq!(d.subject_kind, SHOWN);
         assert!(
             core.store
@@ -2665,14 +2555,16 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-
-        crate::core::judging::answer(&core, &d.id, Some("duplicate"))
-            .await
-            .unwrap();
-
-        let pair = pair_of(&core, &ids).await;
-        assert_eq!(pair.net, Some(Net::Shown), "the source was lost on the way");
-        assert!(crate::jobs::dedupe::restricted(&pair, 0.0));
+        assert!(
+            core.store
+                .get_link(&ids[0], &ids[1])
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // Left in this era: not asked about again at the next capture.
+        assert_eq!(link_shown(&core, &ids[0], &ids[1..]).await.unwrap(), 0);
+        assert_eq!(crate::jobs::decisions::run(&core).await.unwrap().applied, 0);
     }
 
     #[tokio::test]
@@ -2730,40 +2622,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_persons_unrelated_on_a_shown_neighbour_keeps_a_row_to_ask_again_from() {
-        let mut core = test_core().await;
-        deciding(&mut core, torn("alternative"));
-        let ids = seed(&core, 2).await;
-        assert_eq!(link_shown(&core, &ids[0], &ids[1..]).await.unwrap(), 0);
-        let d = decision(&core, &ids).await;
-        assert_eq!((d.band, d.state), (Band::Ask, State::Open));
-        assert!(
-            core.store
-                .get_link(&ids[0], &ids[1])
-                .await
-                .unwrap()
-                .is_none()
-        );
-
-        crate::core::judging::answer(&core, &d.id, Some("unrelated"))
-            .await
-            .unwrap();
-
-        let l = link_of(&core, &ids).await;
-        assert_eq!(
-            (l.state, l.kind),
-            (LinkState::Unrelated, Some(LinkKind::Unrelated)),
-            "stored as a searched link's unrelated is"
-        );
-
-        crate::core::judging::ask_again(&core, &d.id).await.unwrap();
-
-        let l = link_of(&core, &ids).await;
-        assert_eq!((l.state, l.kind), (LinkState::Learning, None));
-        assert_eq!(to_judge(&core).await.len(), 1, "asked again means asked");
-    }
-
-    #[tokio::test]
     async fn a_link_ruled_on_or_dismissed_since_is_no_longer_what_was_asked_about() {
         let mut core = test_core().await;
         on(&mut core).await;
@@ -2771,7 +2629,6 @@ mod tests {
         let ids = bound(&core).await;
         judge(&core, &link_target(&ids[0], &ids[1])).await.unwrap();
         let d = decision(&core, &ids).await;
-        assert_eq!(d.state, State::Open);
         assert!(LinkApplier.unchanged(&core, &d).await.unwrap());
 
         // A sibling ruled on it, reading the same texts.
@@ -2805,7 +2662,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_answer_reaching_a_link_dismissed_since_carries_nothing_out_and_says_so() {
+    async fn an_act_reaching_a_link_dismissed_since_carries_nothing_out_and_says_so() {
         let mut core = test_core().await;
         on(&mut core).await;
         deciding(&mut core, torn("alternative"));
@@ -2814,10 +2671,7 @@ mod tests {
         let d = decision(&core, &ids).await;
         core.store.dismiss_link(&ids[0], &ids[1]).await.unwrap();
 
-        let rows = LinkApplier
-            .apply(&core, &d, "alternative", DecidedBy::Operator)
-            .await
-            .unwrap();
+        let rows = LinkApplier.apply(&core, &d, "alternative").await.unwrap();
 
         assert!(rows.is_empty());
         let l = link_of(&core, &ids).await;
