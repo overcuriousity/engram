@@ -28,6 +28,7 @@
   "cues": [],
   "retired_at": null,
   "reaped_at": null,
+  "protected": false,
   "source": {
     "id": "01a0b430-ba83-70b7-ab5c-24045ffab157",
     "title": "Qdrant notes",

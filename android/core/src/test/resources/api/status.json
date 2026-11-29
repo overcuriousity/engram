@@ -33,6 +33,7 @@
   "vision": true,
   "learn": true,
   "recommend": false,
+  "frozen": false,
   "waiting_generation": 0,
   "unsure": 0,
   "held": {

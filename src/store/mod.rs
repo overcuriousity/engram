@@ -127,7 +127,7 @@ impl Store {
         let mut missing = missing_columns(&self.pool, SCHEMA).await?;
         // Columns safe to add in place: their default (or NULL) is true of every existing row.
         // Named one by one; any other missing column still refuses.
-        const ADDITIVE: [(&str, &str, &str); 37] = [
+        const ADDITIVE: [(&str, &str, &str); 39] = [
             (
                 "artifacts",
                 "trashed_at",
@@ -327,6 +327,18 @@ impl Store {
                 "decide_events",
                 "weak",
                 "ALTER TABLE decide_events ADD COLUMN weak INTEGER NOT NULL DEFAULT 0",
+            ),
+            // 0: nobody had marked a note before there was a mark.
+            (
+                "artifacts",
+                "protected",
+                "ALTER TABLE artifacts ADD COLUMN protected INTEGER NOT NULL DEFAULT 0",
+            ),
+            // NULL: never audited, so every rewrite standing is due once.
+            (
+                "artifacts",
+                "audited_era",
+                "ALTER TABLE artifacts ADD COLUMN audited_era TEXT",
             ),
         ];
         apply_additive(&self.pool, &ADDITIVE, &mut missing).await?;

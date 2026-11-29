@@ -489,7 +489,7 @@ pub async fn condense_candidates(
         let Ok(owner) = core.store.get_artifact(&probe.artifact_id).await else {
             continue;
         };
-        if owner.provenance == crate::store::artifacts::Provenance::Passage || !owner.in_results() {
+        if !crate::jobs::condense::rewritable(core, &owner).await? {
             continue;
         }
         if core
@@ -1161,5 +1161,30 @@ mod tests {
         assert_eq!(r.retired, 1);
         assert_eq!(r.reminted, 0);
         assert_eq!(core.store.live_rehearsal_count().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_note_a_person_marked_or_edited_is_no_condense_candidate() {
+        for theirs in ["marked", "edited", "neither"] {
+            let (mut core, a1, _a2, b) = two_corpora().await;
+            core.evolve.autonomous = crate::config::Autonomy::Full;
+            core.promote.activation_above = 0.0;
+            match theirs {
+                "marked" => core.store.set_protected(&a1, true).await.unwrap(),
+                "edited" => core
+                    .store
+                    .update_artifact_title(&a1, Some("my own name for it"))
+                    .await
+                    .unwrap(),
+                _ => {}
+            }
+            let live = live_generation(&core).await;
+            let pids = two_probes_on(&core, &a1).await;
+            outranked(&core, &pids, &live.id, std::slice::from_ref(&b)).await;
+            let (armed, _) = condense_candidates(&core, &live, crate::store::now())
+                .await
+                .unwrap();
+            assert_eq!(armed, usize::from(theirs == "neither"), "{theirs}");
+        }
     }
 }

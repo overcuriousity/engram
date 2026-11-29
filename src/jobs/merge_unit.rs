@@ -90,7 +90,13 @@ pub async fn run(core: &Core, pair_id: &str) -> Result<()> {
     let Some(Members { members, .. }) = members_of(core, &p, by).await? else {
         return Ok(());
     };
-    write(core, &p, members, &Ask { by, decision }).await
+    let ask = Ask { by, decision };
+    // Marked since the model asked: a merge would hide it behind a rewrite.
+    if by == DecidedBy::Model && members.iter().any(|m| m.protected) {
+        leave_both(core, &p, super::dedupe::PROTECTED, by).await?;
+        return ask.refused(core).await;
+    }
+    write(core, &p, members, &ask).await
 }
 
 /// The tail is `write_merge`, so a model's and a person's merge leave the base in one shape.
@@ -1504,5 +1510,59 @@ mod tests {
                 "an original is missing from the lineage"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_note_marked_after_the_model_asked_is_not_merged_away() {
+        let mut core = test_core().await;
+        let w = writing(&mut core, &[POOL]);
+        deciding(&mut core, "duplicate", 0.95);
+        let (ids, pair) = pool_pair(&core).await;
+        dedupe::run(&core, &pair.to_string()).await.unwrap();
+        core.store.set_protected(&ids[0], true).await.unwrap();
+
+        run(&core, &pair.to_string()).await.unwrap();
+
+        assert_eq!(
+            w.calls(),
+            0,
+            "the writer was asked for a merge of a marked note"
+        );
+        let p = core.store.get_pair(pair).await.unwrap();
+        assert!(p.merged_into.is_none());
+        assert_eq!(p.detail.as_deref(), Some(dedupe::PROTECTED));
+        for id in &ids {
+            assert!(core.store.get_artifact(id).await.unwrap().in_results());
+        }
+        assert_eq!(decision(&core, pair).await.outcome, Some(Outcome::Refused));
+    }
+
+    #[tokio::test]
+    async fn a_frozen_base_writes_no_merge_the_model_asked_for() {
+        let mut core = test_core().await;
+        let w = writing(&mut core, &[POOL]);
+        deciding(&mut core, "duplicate", 0.95);
+        let (_ids, pair) = pool_pair(&core).await;
+        dedupe::run(&core, &pair.to_string()).await.unwrap();
+        core.set_frozen(true).await.unwrap();
+
+        run(&core, &pair.to_string()).await.unwrap();
+        assert_eq!(w.calls(), 0);
+        let p = core.store.get_pair(pair).await.unwrap();
+        assert!(
+            p.merged_into.is_none() && p.synthesis_asked,
+            "the ask stands"
+        );
+
+        core.set_frozen(false).await.unwrap();
+        run(&core, &pair.to_string()).await.unwrap();
+        assert!(
+            core.store
+                .get_pair(pair)
+                .await
+                .unwrap()
+                .merged_into
+                .is_some()
+        );
     }
 }

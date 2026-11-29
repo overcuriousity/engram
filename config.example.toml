@@ -398,6 +398,8 @@ give_up_window_secs = 300
 max_actions_per_day = 20
 # Quiet seconds before the base sleeps.
 idle_secs = 1800
+# Model-written notes re-checked against their sources per quiet pass; 0 turns the audit off.
+audit_per_run = 5
 
 [capture]
 # Seconds a server-side fetch may take.

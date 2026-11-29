@@ -33,6 +33,15 @@ pub async fn run(core: &Core, artifact_id: &str) -> Result<()> {
         tracing::info!(artifact_id = %c.id, "no generator model to rewrite it with; the rescue is not written");
         return Ok(());
     }
+    // Frozen since the model asked: its decision waits again, and the sweep arms this after.
+    if core.frozen().await?
+        && let Some(d) = asked_by_model(core, &c).await?
+    {
+        core.store
+            .set_decision_state(&d.id, State::Done, State::Waiting)
+            .await?;
+        return Ok(());
+    }
     match rescue_one(core, &c).await {
         Ok(new_id) => {
             tracing::info!(artifact_id = %c.id, new_id, "rescued a retired artifact into a rewrite");
@@ -741,5 +750,28 @@ mod tests {
         let asked = core.store.open_asks(10).await.unwrap();
         assert_eq!(asked.len(), 1, "the model's yes ended with the unit");
         assert_eq!(asked[0].subject_a, ids[0]);
+    }
+
+    #[tokio::test]
+    async fn a_rescue_armed_before_a_freeze_waits_and_is_written_once_thawed() {
+        let mut core = test_core().await;
+        deciding(&mut core, SURE_YES);
+        let w = writing(&mut core, &[RESCUE_REPLY]);
+        let ids = seed(&core, &["the admin port is 8443"]).await;
+        deprecate_long_ago(&core, &ids[0]).await;
+        assert_eq!(crate::jobs::reap::run(&core).await.unwrap().rescued, 1);
+        core.set_frozen(true).await.unwrap();
+
+        run(&core, &ids[0]).await.unwrap();
+        assert_eq!(w.calls(), 0, "a frozen base wrote a rescue");
+        let d = decision(&core, &ids[0], None).await;
+        assert_eq!(d.state, State::Waiting, "the model's yes waits again");
+
+        core.set_frozen(false).await.unwrap();
+        assert_eq!(crate::jobs::decisions::run(&core).await.unwrap().applied, 1);
+        run(&core, &ids[0]).await.unwrap();
+        assert_eq!(w.calls(), 1);
+        let old = core.store.get_artifact(&ids[0]).await.unwrap();
+        assert!(old.superseded_by.is_some(), "the rescue stands in for it");
     }
 }

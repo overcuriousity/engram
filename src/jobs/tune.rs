@@ -27,7 +27,7 @@ pub struct Pass {
     pub integrated: crate::jobs::sleep::Integrated,
     pub replayed: crate::jobs::sleep::Replayed,
     pub refused: Option<String>,
-    /// `suspended`, `no_evidence` or `activity`; empty for a pass that ran to the end.
+    /// `suspended`, `no_evidence`, `activity` or `frozen`; empty for a pass that ran to the end.
     pub stopped: &'static str,
 }
 
@@ -116,9 +116,12 @@ pub async fn pass(core: &Core) -> Result<Pass> {
     if !core.evolve.autonomous.moves_ranking() {
         return Ok(Pass::default());
     }
+    // Frozen: probes are still rehearsed and evidence undos still run, since they record and put
+    // back; no line moves and no generation is adopted or reverted.
+    let frozen = core.frozen().await?;
     // The judgement lines rest on undos and answers, not on the ranking's evidence: they move
     // whatever the ranking half decides below.
-    if let Err(e) = tune_questions(core).await {
+    if !frozen && let Err(e) = tune_questions(core).await {
         tracing::warn!(error = %e, "could not tune the judgement lines");
     }
     let Some(live) = core.store.live_generation().await? else {
@@ -193,6 +196,10 @@ pub async fn pass(core: &Core) -> Result<Pass> {
     };
 
     // Under `learning` the ranking stays put, so the harness can measure an unmoved ranking.
+    if frozen {
+        out.stopped = "frozen";
+        return Ok(out);
+    }
     if !core.moves_ranking() {
         return Ok(out);
     }
@@ -2900,5 +2907,58 @@ mod question_tests {
                 ask_at: 0.89
             }
         );
+    }
+
+    #[tokio::test]
+    async fn a_frozen_base_adopts_nothing_until_it_is_thawed() {
+        let (mut core, before) = super::tests::seeded_with_observations().await;
+        core.evolve.autonomous = Autonomy::Full;
+        core.set_frozen(true).await.unwrap();
+
+        let p = pass(&core).await.unwrap();
+        assert!(p.adopted.is_none() && p.reverted.is_none(), "{p:?}");
+        assert_eq!(p.stopped, "frozen");
+        assert_eq!(
+            core.store.live_generation().await.unwrap().unwrap().id,
+            before
+        );
+
+        core.set_frozen(false).await.unwrap();
+        let p = pass(&core).await.unwrap();
+        assert!(
+            p.adopted.is_some(),
+            "thawed, the same evidence moves it: {p:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_frozen_pass_moves_no_judgement_line() {
+        use crate::store::decisions::test_support::unjudged;
+        use crate::store::deep_looks::{DeepKind, DeepSource};
+        let core = full().await;
+        let (decider, version) = (
+            core.decider.model().to_string(),
+            catalogue::answers_query("").version,
+        );
+        for i in 0..31 {
+            let id = unjudged(&core.store, &decider, "split", false, true, &["a"]).await;
+            let s = DeepSource {
+                kind: DeepKind::Gap(crate::store::gaps::GapKind::Decide),
+                id,
+            };
+            let yes = if i < 4 { 0.99 } else { 0.01 };
+            core.store
+                .put_deep_look(&s, &[("a".into(), yes)], version, &decider)
+                .await
+                .unwrap();
+        }
+        let before = core.bears_at().await;
+        core.set_frozen(true).await.unwrap();
+        pass(&core).await.unwrap();
+        assert_eq!(core.bears_at().await, before, "a frozen pass moved a line");
+
+        core.set_frozen(false).await.unwrap();
+        pass(&core).await.unwrap();
+        assert_eq!(core.bears_at().await, 0.48);
     }
 }

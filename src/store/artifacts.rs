@@ -111,6 +111,11 @@ impl Provenance {
     pub fn is_source_text(&self) -> bool {
         !self.is_model_written()
     }
+    /// Text a model wrote. A `Passage` is the source verbatim and a `Note` is what a person typed
+    /// beside a capture; `Captured` is the window writer's rewrite, at capture or on promotion.
+    pub fn is_a_rewrite(&self) -> bool {
+        !matches!(self, Provenance::Passage | Provenance::Note)
+    }
     /// A `Passage` title is its section's heading and a `Note` has none; everything else was
     /// named by the model that wrote it. Not the same split as `is_model_written`.
     pub fn names_its_own_text(&self) -> bool {
@@ -208,6 +213,9 @@ pub struct Chunk {
     pub retired_at: Option<i64>,
     /// A stub, links intact and text gone, never a candidate again.
     pub reaped_at: Option<i64>,
+    /// A person's "keep as written": the base never rewrites, merges, supersedes, retires or
+    /// buries it on its own. What a person does to it by hand is theirs.
+    pub protected: bool,
 }
 
 /// The one spelling of "active and not hidden" every consolidation decision gates on;
@@ -337,6 +345,9 @@ pub(crate) struct ArtifactRow {
     pub trashed_from: Option<String>,
     #[allow(dead_code, reason = "filled by query_as!, not carried by Chunk")]
     pub category_by: Option<String>,
+    pub protected: i64,
+    #[allow(dead_code, reason = "filled by query_as!, not carried by Chunk")]
+    pub audited_era: Option<String>,
 }
 
 impl From<ArtifactRow> for Chunk {
@@ -367,6 +378,7 @@ impl From<ArtifactRow> for Chunk {
             cues: json(&r.cues),
             retired_at: r.retired_at,
             reaped_at: r.reaped_at,
+            protected: r.protected != 0,
         }
     }
 }
@@ -439,6 +451,7 @@ impl Store {
             cues: cues.to_vec(),
             retired_at: None,
             reaped_at: None,
+            protected: false,
         };
         sqlx::query!(
             "INSERT INTO artifacts (id, corpus_id, provenance, source_count, ordinal, text, corpus_span, title, category, tags, embed_state, embed_model, created_at, segment_idx, caveats, status, last_verified_at, activation, activated_at, cues)
@@ -633,6 +646,7 @@ async fn insert_into(
                 cues: vec![],
                 retired_at: None,
                 reaped_at: None,
+                protected: false,
             };
             sqlx::query!(
                 "INSERT INTO artifacts (id, corpus_id, provenance, ordinal, text, corpus_span, title, category, tags, embed_state, embed_model, created_at, segment_idx, caveats, status, last_verified_at, activation, activated_at)
@@ -1495,6 +1509,70 @@ impl Store {
         self.set_artifact_flags(id, &[], None).await
     }
 
+    /// Whether the text or title changed after it was written: a person's edit, or a
+    /// condensation and its undo. `updated_at` is stamped by nothing else on a rewrite.
+    pub async fn artifact_edited(&self, id: &str) -> Result<bool> {
+        Ok(
+            sqlx::query_scalar!("SELECT updated_at FROM artifacts WHERE id = ?", id)
+                .fetch_optional(&self.pool)
+                .await?
+                .ok_or(Error::NotFound)?
+                > 0,
+        )
+    }
+
+    /// A person's mark; see `Chunk::protected`.
+    pub async fn set_protected(&self, id: &str, on: bool) -> Result<()> {
+        let res = sqlx::query!("UPDATE artifacts SET protected = ? WHERE id = ?", on, id)
+            .execute(&self.pool)
+            .await?;
+        self.expect_updated(res)
+    }
+
+    /// What the self-audit has yet to pass under `era`, oldest first after `after`: live merges,
+    /// condensed and promoted notes, rescues, and anything stored `unchecked`.
+    pub async fn audit_due(
+        &self,
+        era: &str,
+        after: &super::Cursor,
+        limit: i64,
+    ) -> Result<Vec<Chunk>> {
+        let rows = sqlx::query_as!(
+            ArtifactRow,
+            r#"SELECT a.* FROM artifacts a
+              WHERE a.status = 'active' AND a.superseded_by IS NULL AND a.reaped_at IS NULL
+                AND a.provenance NOT IN ('passage', 'note')
+                AND a.audited_era IS NOT ?
+                AND (a.created_at > ? OR (a.created_at = ? AND a.id > ?))
+                AND (a.provenance = 'merged'
+                     OR a.flags LIKE '%"unchecked"%'
+                     OR a.cues LIKE '%"reap rescue%'
+                     OR EXISTS (SELECT 1 FROM corpus_actions c
+                                 WHERE c.undone_at IS NULL
+                                   AND ((c.kind = 'condense' AND c.subject_id = a.id)
+                                     OR (c.kind = 'promote'
+                                         AND c.subject_id = a.corpus_id || '#' || a.segment_idx))))
+              ORDER BY a.created_at, a.id LIMIT ?"#,
+            era,
+            after.at,
+            after.at,
+            &after.id,
+            limit
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(row_to_artifact).collect())
+    }
+
+    /// The audit's verdict stands for `era`: the row is not due again until the judge or a check
+    /// question changes.
+    pub async fn set_audited(&self, id: &str, era: &str) -> Result<()> {
+        sqlx::query!("UPDATE artifacts SET audited_era = ? WHERE id = ?", era, id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Two columns, not the full row: `arm_dedupe` checks 200 pairs per tick. `None` means gone.
     pub async fn artifact_in_results(&self, id: &str) -> Result<Option<bool>> {
         let row = sqlx::query!(
@@ -1526,6 +1604,7 @@ impl Store {
     /// `artifacts` again, and a merged candidate's corpora come from `artifact_sources`.
     const REAPABLE: &str = "(art.status != 'active' OR art.superseded_by IS NOT NULL)
                 AND art.status != 'trashed'
+                AND art.protected = 0
                 AND art.reaped_at IS NULL
                 AND art.retired_at IS NOT NULL AND art.retired_at < ?
                 AND NOT EXISTS (SELECT 1 FROM moments m

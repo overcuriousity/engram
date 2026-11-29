@@ -190,7 +190,8 @@ pub async fn supersede_covered(
     let rows = core.store.artifacts_for_segment(corpus_id, idx).await?;
     let passages: Vec<(String, CorpusSpan)> = rows
         .iter()
-        .filter(|c| c.provenance == Provenance::Passage && c.in_results())
+        // A passage a person marked is never hidden: it stays in results beside the rewrite.
+        .filter(|c| c.provenance == Provenance::Passage && c.in_results() && !c.protected)
         .filter_map(|c| Some((c.id.clone(), c.corpus_span.clone()?)))
         .collect();
     let artifacts: Vec<(String, i64, CorpusSpan)> = written
@@ -1304,5 +1305,71 @@ mod tests {
         for p in &passages {
             assert!(core.store.get_artifact(&p.id).await.unwrap().in_results());
         }
+    }
+
+    #[tokio::test]
+    async fn a_marked_passage_stays_in_results_beside_the_rewrite_of_its_window() {
+        let (core, corpus, passages, written) = promoted_fixture().await;
+        core.store
+            .set_protected(&passages[0].id, true)
+            .await
+            .unwrap();
+        let n = supersede_covered(&core, &corpus, 0, &written, 2_000)
+            .await
+            .unwrap();
+        assert_eq!(n, 1, "only the unmarked covered passage went dark");
+        let p0 = core.store.get_artifact(&passages[0].id).await.unwrap();
+        let p1 = core.store.get_artifact(&passages[1].id).await.unwrap();
+        assert!(p0.in_results(), "a marked passage was hidden");
+        assert_eq!(p1.superseded_by.as_deref(), Some(written[0].id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn the_audit_takes_back_a_promotion_whose_rewrite_adds_to_its_window() {
+        use crate::store::actions::{Job, Kind, NewAction, UndoneBy};
+        let (mut core, corpus, passages, written) = promoted_fixture().await;
+        core.store
+            .record_action(&NewAction {
+                job: Job::Promote,
+                kind: Kind::Promote,
+                subject_id: window_key(&corpus, 0),
+                survivor_id: None,
+                detail: None,
+                evidence: serde_json::json!({ "passage": passages[1].id }),
+                pair_score: None,
+            })
+            .await
+            .unwrap();
+        supersede_covered(&core, &corpus, 0, &written, 2_000)
+            .await
+            .unwrap();
+        let d = std::sync::Arc::new(crate::core::judging::check::test_support::judge(0.9, 0.03));
+        core.decider = d.clone();
+
+        let out = crate::jobs::audit::run(&core).await.unwrap();
+
+        assert_eq!((out.audited, out.undone, out.kept), (1, 1, 0), "{out:?}");
+        // Read against the window's own text, and asked only whether it adds anything.
+        let (state, questions) = &d.requests()[0];
+        assert!(state.contains("l1\nl2\nl3"), "{state}");
+        assert_eq!(questions.len(), 1);
+        assert_eq!(questions[0].key, "adds_nothing");
+        for p in &passages {
+            assert!(core.store.get_artifact(&p.id).await.unwrap().in_results());
+        }
+        for w in &written {
+            assert!(!core.store.get_artifact(&w.id).await.unwrap().in_results());
+        }
+        let rows = core.store.recent_actions(10).await.unwrap();
+        let row = rows.iter().find(|r| r.kind == Kind::Promote).unwrap();
+        assert_eq!(row.undone_by, Some(UndoneBy::Evidence));
+        assert_eq!(
+            row.undone_reason.as_deref(),
+            Some(crate::jobs::audit::REASON)
+        );
+        assert!(
+            core.store.segment_no_promote(&corpus, 0).await.unwrap(),
+            "the window is not promoted again by the next open"
+        );
     }
 }

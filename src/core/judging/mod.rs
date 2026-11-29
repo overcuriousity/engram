@@ -411,7 +411,8 @@ pub(crate) async fn settle_counted(core: &Core, d: Logged) -> Result<(Logged, bo
             let Some(applier) = core.appliers.get(&d.question_id) else {
                 return Ok((logged(core, &d.id).await?, false));
             };
-            if !applier.armed(core) {
+            // Frozen: a sure decision waits, whatever its question, and the sweep applies it after.
+            if !applier.armed(core) || core.frozen().await? {
                 return Ok((logged(core, &d.id).await?, false));
             }
             if let Some(job) = applier.job()

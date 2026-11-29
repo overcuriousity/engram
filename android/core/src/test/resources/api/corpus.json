@@ -43,7 +43,8 @@
       "last_verified_at": 1789726323,
       "cues": [],
       "retired_at": null,
-      "reaped_at": null
+      "reaped_at": null,
+      "protected": false
     },
     {
       "id": "01a0b400-7420-708c-930a-8f8b932ef942",
@@ -74,7 +75,8 @@
       "last_verified_at": 1789726323,
       "cues": [],
       "retired_at": null,
-      "reaped_at": null
+      "reaped_at": null,
+      "protected": false
     }
   ]
 }

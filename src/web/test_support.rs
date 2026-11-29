@@ -787,6 +787,7 @@ pub(crate) fn chunk_fixture(title: Option<&str>, text: &str) -> crate::store::ar
         cues: vec![],
         retired_at: None,
         reaped_at: None,
+        protected: false,
     }
 }
 
