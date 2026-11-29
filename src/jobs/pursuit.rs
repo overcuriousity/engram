@@ -258,7 +258,7 @@ enum Gate {
 }
 
 impl Gate {
-    /// The band and reason it is logged with: no Unsure row, so in between is `leave`, `unsure`.
+    /// The band and reason it is logged with: under the line is `leave`, in between with `unsure`.
     fn logged_as(&self) -> (crate::core::judging::band::Band, Option<&'static str>) {
         use crate::core::judging::band::Band;
         match self {
@@ -1627,15 +1627,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_gate_opens_no_unsure_row() {
+    async fn the_gate_leaves_nothing_waiting() {
         let full = test_core().await.decide_cfg.max_per_tick;
         for yes in [0.3, 0.7, 0.9] {
             let (core, _, _, _, pid) = gated(yes).await;
             generate(&core, &pid).await.unwrap();
             gate_row(&core, &pid).await;
-            assert_eq!(core.store.open_ask_count().await.unwrap(), 0, "{yes}");
-            assert_eq!(core.store.waiting_ask_count().await.unwrap(), 0, "{yes}");
-            assert!(core.store.waiting_acts(10).await.unwrap().is_empty());
+            assert!(
+                core.store.waiting_acts(10).await.unwrap().is_empty(),
+                "{yes}"
+            );
             assert!(
                 core.store
                     .unsettled_acts(i64::MAX)

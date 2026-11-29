@@ -122,7 +122,7 @@ only withdraw a model trail.
 
 A trail goes after three misses over its matches: "nothing here" on a search it
 lifted a note in, or, for a model trail, the labeller rating that note under
-`answers_query`'s `ask_at` (0.60). "Nothing here" also takes back the model
+`answers_query`'s `ask_at` (0.60, a plain cut-off that nothing tunes). "Nothing here" also takes back the model
 trail made from that same search. Undoing the verdict removes its pairing, and
 a trail left with none is retired. A trail whose words a new embed model
 refuses is retired. A model trail is deleted after

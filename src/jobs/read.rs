@@ -1,6 +1,6 @@
 //! `Stage::Read`: every note is read once by the decision model after it is embedded — its kind,
 //! whether it records a decision, whether it will go out of date, whether it stands alone.
-//! Readings are stored at a fixed line; they are not decisions: no band, no Unsure row, no waiting.
+//! Readings are stored at a fixed line; they are not decisions: no band, no waiting.
 
 use crate::core::Core;
 use crate::core::judging::band::pick_and_top;

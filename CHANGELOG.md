@@ -9,8 +9,17 @@ Versions are CalVer (`YYYY.MMDD.N`); the release workflow turns `[Unreleased]` i
 - `engram --replay-searches --user SUBJECT` replays the searches you opened, confirmed or had cited under plain retrieval with the reranker, under the live ranking, and under the live ranking less one mechanism each (recency, priming, the sitting, trails, the per-source cap). It prints recall@10, MRR and where the answers landed for each, the searches placed better and worse with an exact sign test, and the recorded use by month. It changes nothing and runs beside the server; `--json` for JSON.
 
 ### Changed
+- Background judgement has two bands: from a question's line the base acts, below it it leaves, and nobody is asked. A sure pick whose swapped read disagreed is left. A sure pick on a pair that may not be acted on alone, or a duplicate nothing can write, is left and the pair stays pending.
+- A line moves from undos and near misses: more than `undo_target` of what was acted on undone raises it a step; under half of that, with a read left less than a step under the line, lowers it. `ask_at` stays as a plain lower cut-off for decisions, search labels and the pursuit gate, and nothing moves it.
+- Burials act alone from 0.90 (`reap_worth`, before 0.99): a burial keeps the text in the graveyard, is journaled with its undo, and evidence exhumes it.
+- A rescue that cannot be written is refused and nothing is asked; the note stays retired and unburied.
+- Existing bases are rewritten at start: a question nobody answered is left and its subject judged afresh; one you answered counts as an act that was carried out. A note you once called valuable is still never buried.
+- The replay reports "would act · leave" and suggests an act line only.
 - The idle pass adopts a ranking change only on an exact sign test: the searches it placed better against those it placed worse, at 0.05 divided by the number of candidates the pass scored. The same question asked several times counts once. Before, two net better searches were enough, with no correction for the twenty-odd candidates tried. Taking a change back is as easy as before.
 - `config.example.toml` carries a filled-in `[infer.rerank]` block and the README the one command that serves it. Starting without a reranker is logged as a warning that says what is lost.
+
+### Removed
+- The Unsure list: its block on Insights, `GET /api/v1/unsure`, `POST /api/v1/unsure/{id}/answer` and `/again`, `unsure` in `GET /api/v1/status` and in `engram status`, and `decide.ask_open_max` and `decide.ask_lapse_days`. A config that still sets the two keys loads; they are ignored.
 
 ## [2026.1129.1] - 2026-11-29
 

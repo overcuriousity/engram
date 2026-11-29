@@ -5,7 +5,7 @@ use crate::core::Core;
 use crate::error::Result;
 use crate::eval::lived::{holds_up, lived, settled};
 use crate::eval::sweep;
-use crate::store::decision_log::{ActRecord, AskRecord};
+use crate::store::decision_log::ActRecord;
 use crate::store::decisions::BearsEvidence;
 use crate::store::generations::{Generation, GenerationParams, NewGeneration};
 
@@ -763,8 +763,6 @@ async fn adopt(
 pub const STEP: f64 = 0.02;
 /// Where an act line may move to.
 const ACT_BOUNDS: (f64, f64) = (0.80, 0.99);
-/// The floor of an ask line; its ceiling is a step under the act line.
-const ASK_FLOOR: f64 = 0.50;
 /// Where Decide's `settled_at` may move to.
 const SETTLED_BOUNDS: (f64, f64) = (0.70, 0.95);
 /// Where Decide's bearing line may move to.
@@ -776,7 +774,8 @@ fn two_places(x: f64) -> f64 {
 }
 
 /// With `tune_min` acted, an undone share above `undo_target` raises the line a step; under half of
-/// it, with rows in the ask band a lower line would act on, lowers it. Never past `lo` or `hi`.
+/// it, with reads left a step under the line that a lower one would act on, lowers it. Never
+/// past `lo` or `hi`.
 pub fn next_act_at(
     current: f64,
     r: ActRecord,
@@ -792,7 +791,7 @@ pub fn next_act_at(
     // A step that would cross a bound stops at it; at the bound, nothing moves.
     if share > undo_target && current < hi - 1e-9 {
         Some(two_places(current + STEP).min(hi))
-    } else if share < undo_target / 2.0 && r.asks_open > 0 && current > lo + 1e-9 {
+    } else if share < undo_target / 2.0 && r.near_misses > 0 && current > lo + 1e-9 {
         Some(two_places(current - STEP).max(lo))
     } else {
         None
@@ -819,78 +818,19 @@ pub fn next_bears_at(current: f64, e: BearsEvidence, tune_min: usize, target: f6
     }
 }
 
-/// A step up when a row lapsed since the ask line last moved; a step down when none lapsed, some
-/// were answered and rows wait. Never under 0.50 by its own move; a rise stops a step under
-/// `act_at`, and an act line that came down this pass (`act_moved`) takes it along.
-pub fn next_ask_at(current: f64, act_at: f64, act_moved: bool, r: AskRecord) -> Option<f64> {
-    let ceiling = two_places(act_at - STEP);
-    let own = if r.lapsed_since_move > 0 {
-        two_places(current + STEP).min(ceiling).max(current)
-    } else if keeping_up(r) && current > ASK_FLOOR + 1e-9 {
-        two_places(current - STEP).max(ASK_FLOOR)
+/// Why an act line moved: up on its undos, down on what it left a step under itself.
+fn act_reason(r: ActRecord, lowered: bool) -> String {
+    let undone = format!("{} of {} acted were undone", r.undone, r.acted);
+    if lowered {
+        format!("{undone}, and {} left a step under the line", r.near_misses)
     } else {
-        current
-    };
-    let next = if act_moved { own.min(ceiling) } else { own };
-    ((next - current).abs() > 1e-9).then_some(next)
-}
-
-fn acted_reason(r: ActRecord) -> String {
-    format!(
-        "{} of {} acted or answered were undone or corrected",
-        r.undone, r.acted
-    )
-}
-
-/// Since the ask line last moved: none lapsed, some answered, and rows wait for a seat.
-fn keeping_up(r: AskRecord) -> bool {
-    r.lapsed_since_move == 0 && r.answered_since_move > 0 && r.waiting > 0
-}
-
-fn lapsed_reason(lapsed: usize) -> String {
-    match lapsed {
-        1 => "a row lapsed unanswered".into(),
-        n => format!("{n} rows lapsed unanswered"),
+        undone
     }
 }
 
-/// What the ask line's own evidence says, worded to stand alone or after the act line's reason;
-/// `None` when it has none.
-fn ask_reason(r: AskRecord) -> Option<String> {
-    match r.lapsed_since_move {
-        0 if keeping_up(r) => Some(format!(
-            "{} answered with none lapsed and {} waiting",
-            r.answered_since_move, r.waiting
-        )),
-        0 => None,
-        n => Some(lapsed_reason(n)),
-    }
-}
-
-/// One line for one pass: the act line's reason, then the ask line's where its own evidence
-/// moved it. `None` when neither line moved; an ask line the act line took down says nothing of
-/// its own.
-fn move_reason(
-    t: crate::core::judging::band::Thresholds,
-    act: Option<f64>,
-    ask: Option<f64>,
-    acted: ActRecord,
-    asked: AskRecord,
-) -> Option<String> {
-    let act_at = act.unwrap_or(t.act_at);
-    let own = ask.is_some() && ask == next_ask_at(t.ask_at, act_at, false, asked);
-    let why = if own { ask_reason(asked) } else { None };
-    match (act, ask, why) {
-        (None, None, _) => None,
-        (Some(_), _, Some(why)) => Some(format!("{}, and {why}", acted_reason(acted))),
-        (Some(_), _, None) => Some(acted_reason(acted)),
-        (None, Some(_), why) => why,
-    }
-}
-
-/// Moves each line one step at most, for every question an applier carries out and for Decide's
-/// `settled_at` and `bears_min`; nothing while the base may not act on its own. Returns the
-/// moves made.
+/// Moves each act line one step at most, for every question an applier carries out and for
+/// Decide's `settled_at` and `bears_min`. `ask_at` is a cut-off nothing moves. Nothing while the
+/// base may not act on its own. Returns the moves made.
 pub async fn tune_questions(core: &Core) -> Result<usize> {
     use crate::core::judging::band::{Thresholds, era};
     if !core.evolve.autonomous.acts_on_corpus() {
@@ -905,29 +845,16 @@ pub async fn tune_questions(core: &Core) -> Result<usize> {
         }
         let era = era(model, a.version);
         let t = core.thresholds(&a).await?;
-        let acted = core.store.act_record(a.id, &era).await?;
-        let act = next_act_at(t.act_at, acted, min, target, ACT_BOUNDS.0, ACT_BOUNDS.1);
-        let act_at = act.unwrap_or(t.act_at);
-        let asked = core.store.ask_record(a.id, &era).await?;
-        let ask = next_ask_at(t.ask_at, act_at, act.is_some(), asked);
-        let to = Thresholds {
-            act_at,
-            ask_at: ask.unwrap_or(t.ask_at),
-        };
-        if let Some(reason) = move_reason(t, act, ask, acted, asked) {
-            core.store.move_lines(a.id, &era, t, to, &reason).await?;
-            tracing::info!(question = a.id, %era, act_at = to.act_at, ask_at = to.ask_at, %reason, "a judgement line moved");
+        let acted = core
+            .store
+            .act_record(a.id, &era, two_places(t.act_at - STEP), t.act_at)
+            .await?;
+        if let Some(n) = next_act_at(t.act_at, acted, min, target, ACT_BOUNDS.0, ACT_BOUNDS.1) {
+            let reason = act_reason(acted, n < t.act_at);
+            let to = Thresholds { act_at: n, ..t };
+            core.store.move_thresholds(a.id, &era, to, &reason).await?;
+            tracing::info!(question = a.id, %era, act_at = n, %reason, "a judgement line moved");
             moved += 1;
-        }
-        // Lapses the ask line could not rise on stand for the line as it is: left counted, they
-        // would keep it from ever coming down. Its evidence starts over; nothing moved.
-        if ask.is_none() && asked.lapsed_since_move > 0 {
-            let reason = format!(
-                "{}, the ask line already a step under the act line",
-                lapsed_reason(asked.lapsed_since_move)
-            );
-            core.store.hold_ask_line(a.id, &era, to, &reason).await?;
-            tracing::info!(question = a.id, %era, ask_at = to.ask_at, %reason, "the ask line was held");
         }
     }
 
@@ -939,12 +866,12 @@ pub async fn tune_questions(core: &Core) -> Result<usize> {
     let r = ActRecord {
         acted: judged,
         undone: wrong,
-        asks_open: leaning,
+        near_misses: leaning,
     };
     let current = core.settled_at().await;
     if let Some(n) = next_act_at(current, r, min, target, SETTLED_BOUNDS.0, SETTLED_BOUNDS.1) {
         let reason = format!("{wrong} of {judged} settled were judged wrong");
-        // Decide has no ask line; the column holds the settled line again.
+        // Decide has no lower cut-off; the column holds the settled line again.
         let to = Thresholds {
             act_at: n,
             ask_at: n,
@@ -2448,20 +2375,11 @@ mod question_tests {
     const LO: f64 = 0.80;
     const HI: f64 = 0.99;
 
-    fn act(acted: usize, undone: usize, asks_open: usize) -> ActRecord {
+    fn act(acted: usize, undone: usize, near_misses: usize) -> ActRecord {
         ActRecord {
             acted,
             undone,
-            asks_open,
-        }
-    }
-
-    fn ask(lapsed: usize, answered: usize, open: usize, waiting: usize) -> AskRecord {
-        AskRecord {
-            lapsed_since_move: lapsed,
-            answered_since_move: answered,
-            open,
-            waiting,
+            near_misses,
         }
     }
 
@@ -2567,7 +2485,7 @@ mod question_tests {
     }
 
     #[test]
-    fn under_half_the_target_with_rows_waiting_lowers_it_one_step() {
+    fn under_half_the_target_with_a_near_miss_lowers_it_one_step() {
         assert_eq!(
             next_act_at(0.90, act(60, 1, 3), 30, 0.05, LO, HI),
             Some(0.88)
@@ -2580,96 +2498,22 @@ mod question_tests {
     }
 
     #[test]
-    fn under_half_the_target_with_no_ask_band_stays() {
+    fn under_half_the_target_with_no_near_miss_stays() {
         assert_eq!(next_act_at(0.90, act(60, 1, 0), 30, 0.05, LO, HI), None);
         assert_eq!(next_act_at(0.90, act(60, 0, 0), 30, 0.05, LO, HI), None);
     }
 
-    #[test]
-    fn a_lapsed_row_raises_ask_at_and_a_cleared_table_with_rows_waiting_lowers_it() {
-        assert_eq!(next_ask_at(0.60, 0.90, false, ask(1, 0, 5, 0)), Some(0.62));
-        assert_eq!(next_ask_at(0.60, 0.90, false, ask(1, 4, 0, 3)), Some(0.62));
-        assert_eq!(next_ask_at(0.60, 0.90, false, ask(0, 4, 0, 3)), Some(0.58));
-        // Rows still open do not keep it up: answered, none lapsed and rows waiting brings it down.
-        assert_eq!(next_ask_at(0.60, 0.90, false, ask(0, 4, 20, 3)), Some(0.58));
-        // Nothing waiting, or nothing answered: it stays.
-        assert_eq!(next_ask_at(0.60, 0.90, false, ask(0, 4, 0, 0)), None);
-        assert_eq!(next_ask_at(0.60, 0.90, false, ask(0, 0, 0, 3)), None);
-    }
-
-    #[test]
-    fn ask_at_stays_under_act_at_and_above_a_half() {
-        assert_eq!(next_ask_at(0.88, 0.90, false, ask(1, 0, 0, 0)), None);
-        // A lowered act line takes the ask line with it, whatever the ask band did.
-        assert_eq!(
-            next_ask_at(0.88, 0.88, true, AskRecord::default()),
-            Some(0.86)
-        );
-        assert_eq!(next_ask_at(0.88, 0.88, true, ask(1, 0, 0, 0)), Some(0.86));
-        assert_eq!(next_ask_at(0.50, 0.90, false, ask(0, 4, 0, 3)), None);
-        assert_eq!(next_ask_at(0.51, 0.90, false, ask(0, 4, 20, 3)), Some(0.50));
-        assert_eq!(next_ask_at(0.89, 0.92, true, ask(1, 0, 20, 0)), Some(0.90));
-    }
-
-    #[test]
-    fn an_ask_line_nearer_than_a_step_stays_until_evidence_or_the_act_line_moves_it() {
-        // Put a hundredth under the act line and nothing happened: nothing moves.
-        assert_eq!(next_ask_at(0.89, 0.90, false, AskRecord::default()), None);
-        // A lapse cannot raise it and never lowers it.
-        assert_eq!(next_ask_at(0.89, 0.90, false, ask(1, 0, 0, 0)), None);
-        // Its own evidence brings it down a whole step.
-        assert_eq!(next_ask_at(0.89, 0.90, false, ask(0, 4, 0, 3)), Some(0.87));
-        // An act line that came down takes it a step under.
-        assert_eq!(
-            next_ask_at(0.89, 0.88, true, AskRecord::default()),
-            Some(0.86)
-        );
-    }
-
-    #[test]
-    fn one_pass_that_moves_both_lines_gives_one_reason() {
-        let t = Thresholds {
-            act_at: 0.90,
-            ask_at: 0.60,
-        };
-        let acted = act(41, 3, 0);
-        assert_eq!(
-            move_reason(t, Some(0.92), Some(0.62), acted, ask(2, 0, 0, 0)).as_deref(),
-            Some(
-                "3 of 41 acted or answered were undone or corrected, and 2 rows lapsed unanswered"
-            )
-        );
-        assert_eq!(
-            move_reason(t, None, Some(0.62), acted, ask(1, 0, 0, 0)).as_deref(),
-            Some("a row lapsed unanswered")
-        );
-        assert_eq!(
-            move_reason(t, None, Some(0.58), acted, ask(0, 4, 0, 3)).as_deref(),
-            Some("4 answered with none lapsed and 3 waiting")
-        );
-        // An ask line the act line took down says nothing of its own, lapses or not.
-        let near = Thresholds {
-            act_at: 0.90,
-            ask_at: 0.88,
-        };
-        assert_eq!(
-            move_reason(near, Some(0.88), Some(0.86), acted, ask(1, 0, 0, 0)).as_deref(),
-            Some("3 of 41 acted or answered were undone or corrected")
-        );
-        assert_eq!(move_reason(t, None, None, acted, ask(0, 4, 0, 0)), None);
-    }
-
-    #[tokio::test]
-    async fn a_move_is_recorded_and_is_in_force_at_the_next_decision() {
+    /// A core whose decider says "no" to everything at `top`.
+    async fn saying_no_at(top: f64) -> Core {
         let mut core = full().await;
-        core.decider = std::sync::Arc::new(crate::infer::fake::RuleDecider::new(|_, qs| {
+        core.decider = std::sync::Arc::new(crate::infer::fake::RuleDecider::new(move |_, qs| {
             Ok(crate::infer::decide::Answers {
                 answers: qs
                     .iter()
                     .map(|q| {
                         (
                             q.key.clone(),
-                            crate::infer::decide::Answer::Noul { yes: 0.02 },
+                            crate::infer::decide::Answer::Noul { yes: 1.0 - top },
                         )
                     })
                     .collect(),
@@ -2677,25 +2521,36 @@ mod question_tests {
                 input_tokens: 0,
             })
         }));
-        let reap = catalogue::reap_worth();
-        let subjects = |a: &str| Subjects {
+        core
+    }
+
+    fn a_note(a: &str) -> Subjects {
+        Subjects {
             kind: "artifact",
             a: a.into(),
             b: None,
             rev_a: Some(1),
             rev_b: None,
-        };
-        // "no" at 0.98: under the starting line of 0.99, an ask.
-        let before = crate::core::judging::ask(&core, &reap, subjects("x"), Some("s"))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_near_miss_lets_the_line_fall_and_the_move_is_in_force_at_the_next_decision() {
+        let core = saying_no_at(0.89).await;
+        let reap = catalogue::reap_worth();
+        let config = core.decide_cfg.bands.of(reap.id);
+        assert_eq!(config.act_at, 0.90);
+        // "no" at 0.89: a step under the line, left.
+        let before = crate::core::judging::ask(&core, &reap, a_note("x"), Some("s"))
             .await
             .unwrap();
-        assert_eq!(before.band, Band::Ask);
+        assert_eq!((before.band, before.state), (Band::Leave, State::Done));
         seed(
             &core,
             &reap,
-            Band::Ask,
+            Band::Act,
             State::Done,
-            Some(Outcome::Confirmed),
+            Some(Outcome::Kept),
             30,
         )
         .await;
@@ -2707,13 +2562,13 @@ mod question_tests {
             (moves[0].question_id.as_str(), moves[0].era.as_str()),
             ("reap_worth", "rule-decider/v1")
         );
-        // The row asked above waits, none lapsed: the ask line comes down too.
-        assert_eq!((moves[0].act_at, moves[0].ask_at), (0.97, 0.58));
+        // Only the act line: the lower cut-off is where the file put it.
+        assert_eq!((moves[0].act_at, moves[0].ask_at), (0.88, config.ask_at));
         assert_eq!(
             moves[0].reason,
-            "0 of 30 acted or answered were undone or corrected, and 30 answered with none lapsed and 1 waiting"
+            "0 of 30 acted were undone, and 1 left a step under the line"
         );
-        let after = crate::core::judging::ask(&core, &reap, subjects("y"), Some("s"))
+        let after = crate::core::judging::ask(&core, &reap, a_note("y"), Some("s"))
             .await
             .unwrap();
         assert_eq!(after.band, Band::Act);
@@ -2722,24 +2577,37 @@ mod question_tests {
     }
 
     #[tokio::test]
-    async fn a_persons_answers_move_a_line_the_model_never_acted_on() {
-        let core = full().await;
+    async fn no_near_miss_holds_the_line() {
+        // "no" at 0.85: left, and more than a step under the line.
+        let core = saying_no_at(0.85).await;
         let reap = catalogue::reap_worth();
+        let far = crate::core::judging::ask(&core, &reap, a_note("x"), Some("s"))
+            .await
+            .unwrap();
+        assert_eq!(far.band, Band::Leave);
         seed(
             &core,
             &reap,
-            Band::Ask,
+            Band::Act,
             State::Done,
-            Some(Outcome::Confirmed),
+            Some(Outcome::Kept),
             30,
         )
         .await;
-        seed(&core, &reap, Band::Ask, State::Waiting, None, 2).await;
+        assert_eq!(tune_questions(&core).await.unwrap(), 0);
+        assert!(core.store.threshold_moves(10).await.unwrap().is_empty());
+        assert_eq!(core.thresholds(&reap).await.unwrap().act_at, 0.90);
+    }
+
+    #[tokio::test]
+    async fn answers_a_person_gave_before_the_two_bands_still_raise_a_line() {
+        let core = full().await;
         let pair = catalogue::pair_relation();
+        // As the migrator leaves an answered row: an act, done, confirmed or corrected.
         seed(
             &core,
             &pair,
-            Band::Ask,
+            Band::Act,
             State::Done,
             Some(Outcome::Confirmed),
             26,
@@ -2748,21 +2616,13 @@ mod question_tests {
         seed(
             &core,
             &pair,
-            Band::Ask,
+            Band::Act,
             State::Done,
             Some(Outcome::Corrected),
             4,
         )
         .await;
-        assert_eq!(tune_questions(&core).await.unwrap(), 2);
-        // Answered, none lapsed and two waiting: the ask line comes down a step too.
-        assert_eq!(
-            core.thresholds(&reap).await.unwrap(),
-            Thresholds {
-                act_at: 0.97,
-                ask_at: 0.58
-            }
-        );
+        assert_eq!(tune_questions(&core).await.unwrap(), 1);
         assert_eq!(
             core.thresholds(&pair).await.unwrap(),
             Thresholds {
@@ -2770,22 +2630,9 @@ mod question_tests {
                 ask_at: 0.60
             }
         );
-        let moves = core.store.threshold_moves(10).await.unwrap();
-        let reason = |id: &str| {
-            moves
-                .iter()
-                .find(|m| m.question_id == id)
-                .unwrap()
-                .reason
-                .clone()
-        };
         assert_eq!(
-            reason("pair_relation"),
-            "4 of 30 acted or answered were undone or corrected"
-        );
-        assert_eq!(
-            reason("reap_worth"),
-            "0 of 30 acted or answered were undone or corrected, and 30 answered with none lapsed and 2 waiting"
+            core.store.threshold_moves(1).await.unwrap()[0].reason,
+            "4 of 30 acted were undone"
         );
     }
 
@@ -2799,7 +2646,7 @@ mod question_tests {
         assert_eq!(core.thresholds(&pair).await.unwrap().act_at, 0.92);
         assert_eq!(
             core.store.threshold_moves(1).await.unwrap()[0].reason,
-            "3 of 41 acted or answered were undone or corrected"
+            "3 of 41 acted were undone"
         );
         // A new wording is a new era as well.
         let mut reworded = pair.clone();
@@ -2829,165 +2676,5 @@ mod question_tests {
         three_of_41_undone(&core).await;
         pass(&core).await.unwrap();
         assert_eq!(core.store.threshold_moves(10).await.unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn an_ask_only_move_leaves_the_act_lines_evidence() {
-        let core = full().await;
-        let reap = catalogue::reap_worth();
-        let back = |secs: i64| {
-            let store = core.store.clone();
-            async move {
-                // runtime: test-only backdating.
-                sqlx::query(
-                    "UPDATE decisions SET decided_at = ?, outcome_at = COALESCE(outcome_at, ?)",
-                )
-                .bind(crate::store::now() - secs)
-                .bind(crate::store::now() - secs)
-                .execute(&store.pool)
-                .await
-                .unwrap();
-            }
-        };
-        seed(
-            &core,
-            &reap,
-            Band::Ask,
-            State::Done,
-            Some(Outcome::Confirmed),
-            25,
-        )
-        .await;
-        seed(&core, &reap, Band::Ask, State::Lapsed, None, 1).await;
-        // runtime: test-only stamp: the row lapsed now.
-        sqlx::query("UPDATE decisions SET outcome_at = ? WHERE state = 'lapsed'")
-            .bind(crate::store::now())
-            .execute(&core.store.pool)
-            .await
-            .unwrap();
-        back(100).await;
-        assert_eq!(tune_questions(&core).await.unwrap(), 1);
-        assert_eq!(
-            core.thresholds(&reap).await.unwrap(),
-            Thresholds {
-                act_at: 0.99,
-                ask_at: 0.62
-            }
-        );
-        // runtime: test-only backdating of that move.
-        sqlx::query("UPDATE decision_thresholds SET moved_at = ?")
-            .bind(crate::store::now() - 50)
-            .execute(&core.store.pool)
-            .await
-            .unwrap();
-        seed(
-            &core,
-            &reap,
-            Band::Ask,
-            State::Done,
-            Some(Outcome::Confirmed),
-            5,
-        )
-        .await;
-        seed(&core, &reap, Band::Ask, State::Waiting, None, 1).await;
-        assert_eq!(tune_questions(&core).await.unwrap(), 1);
-        assert_eq!(core.thresholds(&reap).await.unwrap().act_at, 0.97);
-    }
-
-    /// `reap_worth` configured to act from `act_at` and ask from `ask_at`.
-    async fn reap_lines(act_at: f64, ask_at: f64) -> Core {
-        let mut core = full().await;
-        core.decide_cfg.bands.per.insert(
-            "reap_worth".into(),
-            crate::config::BandOverride {
-                act_at: Some(act_at),
-                ask_at: Some(ask_at),
-            },
-        );
-        core
-    }
-
-    /// Every row the tuner wrote, moves and holds alike.
-    async fn threshold_rows(core: &Core) -> i64 {
-        sqlx::query_scalar!("SELECT COUNT(*) FROM decision_thresholds")
-            .fetch_one(&core.store.pool)
-            .await
-            .unwrap()
-    }
-
-    #[tokio::test]
-    async fn lapses_at_the_ceiling_start_the_ask_lines_evidence_over_so_it_can_come_down_later() {
-        let core = reap_lines(0.90, 0.88).await;
-        let reap = catalogue::reap_worth();
-        let at = |act_at, ask_at| Thresholds { act_at, ask_at };
-        seed(&core, &reap, Band::Ask, State::Lapsed, None, 2).await;
-        // runtime: test-only stamp: the rows lapsed a while ago.
-        sqlx::query("UPDATE decisions SET outcome_at = ? WHERE state = 'lapsed'")
-            .bind(crate::store::now() - 100)
-            .execute(&core.store.pool)
-            .await
-            .unwrap();
-        // The line cannot rise: nothing moves, and the lapses are held against it once.
-        assert_eq!(tune_questions(&core).await.unwrap(), 0);
-        assert_eq!(core.thresholds(&reap).await.unwrap(), at(0.90, 0.88));
-        assert!(core.store.threshold_moves(10).await.unwrap().is_empty());
-        assert_eq!(threshold_rows(&core).await, 1);
-        assert_eq!(tune_questions(&core).await.unwrap(), 0);
-        assert_eq!(threshold_rows(&core).await, 1, "not on every pass");
-        // runtime: test-only backdating of the hold.
-        sqlx::query("UPDATE decision_thresholds SET moved_at = ?")
-            .bind(crate::store::now() - 50)
-            .execute(&core.store.pool)
-            .await
-            .unwrap();
-        seed(
-            &core,
-            &reap,
-            Band::Ask,
-            State::Done,
-            Some(Outcome::Confirmed),
-            5,
-        )
-        .await;
-        seed(&core, &reap, Band::Ask, State::Waiting, None, 1).await;
-        // Answers since, none lapsed, a row waiting: the line comes down.
-        assert_eq!(tune_questions(&core).await.unwrap(), 1);
-        assert_eq!(core.thresholds(&reap).await.unwrap(), at(0.90, 0.86));
-        assert_eq!(
-            core.store.threshold_moves(10).await.unwrap()[0].reason,
-            "5 answered with none lapsed and 1 waiting"
-        );
-    }
-
-    #[tokio::test]
-    async fn nothing_is_recorded_at_the_ceiling_when_nothing_lapsed() {
-        let core = reap_lines(0.90, 0.88).await;
-        let reap = catalogue::reap_worth();
-        seed(
-            &core,
-            &reap,
-            Band::Ask,
-            State::Done,
-            Some(Outcome::Confirmed),
-            5,
-        )
-        .await;
-        assert_eq!(tune_questions(&core).await.unwrap(), 0);
-        assert_eq!(threshold_rows(&core).await, 0);
-    }
-
-    #[tokio::test]
-    async fn an_ask_line_configured_nearer_than_a_step_is_not_moved_without_evidence() {
-        let core = reap_lines(0.90, 0.89).await;
-        let reap = catalogue::reap_worth();
-        assert_eq!(tune_questions(&core).await.unwrap(), 0);
-        assert_eq!(threshold_rows(&core).await, 0);
-        assert_eq!(
-            core.thresholds(&reap).await.unwrap(),
-            Thresholds {
-                act_at: 0.90,
-                ask_at: 0.89
-            }
-        );
     }
 }

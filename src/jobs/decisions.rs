@@ -1,9 +1,9 @@
-//! `Stage::Decisions`: lapse unanswered rows, close outcome windows, apply waiting acts, seat waiting asks,
+//! `Stage::Decisions`: close outcome windows, apply waiting acts, and
 //! while the base is quiet, queue readings for the notes that have none, and queue relevance labels
 //! for recorded searches, and while it stays quiet, queue deep looks at what searches left out.
 
 use crate::core::Core;
-use crate::core::judging::{reask_changed, settle_counted};
+use crate::core::judging::settle_counted;
 use crate::error::Result;
 use crate::store::decision_log::{Logged, State};
 use crate::store::deep_looks::{DeepKind, DeepSource};
@@ -18,8 +18,6 @@ const OUTCOME_WINDOW_SECS: i64 = 30 * 86_400;
 pub struct Report {
     pub applied: u64,
     pub reasked: u64,
-    pub seated: u64,
-    pub lapsed: u64,
     pub kept: u64,
     pub scanned: u64,
     pub labelled: u64,
@@ -29,10 +27,6 @@ pub struct Report {
 pub async fn run(core: &Core) -> Result<Report> {
     let now = crate::store::now();
     let mut r = Report {
-        lapsed: core
-            .store
-            .lapse_asks(now - i64::from(core.decide_cfg.ask_lapse_days) * 86_400)
-            .await?,
         kept: core
             .store
             .close_outcome_windows(now - OUTCOME_WINDOW_SECS)
@@ -120,30 +114,6 @@ pub async fn run(core: &Core) -> Result<Report> {
             }
         }
     }
-    let max = i64::try_from(core.decide_cfg.ask_open_max).unwrap_or(i64::MAX);
-    // Before the seats are counted: a row closed here gives its seat to one that waits.
-    for d in core.store.open_asks(max).await? {
-        if changed(core, &d).await == Some(true) {
-            r.reasked += 1;
-        }
-    }
-    let free = max - core.store.open_ask_count().await?;
-    if free > 0 {
-        for d in core.store.waiting_asks(free).await? {
-            match changed(core, &d).await {
-                Some(true) => r.reasked += 1,
-                // Not shown as it is; the next sweep looks again.
-                Some(false) => {}
-                None => {
-                    if wrote(&d, "seat an ask", core.store.seat_ask(&d.id, max).await)
-                        .unwrap_or(false)
-                    {
-                        r.seated += 1;
-                    }
-                }
-            }
-        }
-    }
     // One reading for both: what the scan arms holds its share at once, and the labels' quarter
     // is of the tick, not of what the scan left.
     let left = core.judging_budget().await?;
@@ -185,27 +155,6 @@ async fn close_unanswerable(core: &Core, d: &Logged) {
         "close an act no applier answers",
         core.store.close_waiting_act(&d.id, "no_applier").await,
     );
-}
-
-/// Whether an ask is about something that is no longer so. `Some(true)`: closed and its subject
-/// put back to be asked again. `Some(false)`: changed or unreadable, and left to the next sweep.
-/// `None`: it stands, as does an ask whose question nothing here answers.
-async fn changed(core: &Core, d: &Logged) -> Option<bool> {
-    let applier = core.appliers.get(&d.question_id)?;
-    match applier.unchanged(core, d).await {
-        Ok(true) => None,
-        Ok(false) => match reask_changed(core, applier.as_ref(), d).await {
-            Ok(closed) => Some(closed),
-            Err(e) => {
-                tracing::warn!(decision = %d.id, error = %e, "could not ask a changed subject again");
-                Some(false)
-            }
-        },
-        Err(e) => {
-            tracing::warn!(decision = %d.id, error = %e, "could not read a decision's subjects");
-            Some(false)
-        }
-    }
 }
 
 /// Searches looked at per sweep for labelling. All of them can run: the store leaves out a search
@@ -753,9 +702,6 @@ mod tests {
     async fn an_empty_base_reports_no_work() {
         let core = crate::core::test_support::test_core().await;
         let r = run(&core).await.unwrap();
-        assert_eq!(
-            (r.applied, r.reasked, r.seated, r.lapsed, r.kept),
-            (0, 0, 0, 0, 0)
-        );
+        assert_eq!((r.applied, r.reasked, r.kept), (0, 0, 0));
     }
 }

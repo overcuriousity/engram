@@ -618,7 +618,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_replacement_that_would_retire_the_note_a_person_confirmed_becomes_an_unsure_row() {
+    async fn a_replacement_that_would_retire_the_note_a_person_confirmed_is_left() {
         let mut core = test_core().await;
         let (ids, id) = keep_or_switch(&core).await;
         core.judge_decision(&id, AskVerdict::Right, None)
@@ -646,7 +646,7 @@ mod tests {
         let d = crate::jobs::dedupe::tests::decision(&core, p.id).await;
         assert_eq!(
             (d.state, d.reason.as_deref()),
-            (State::Open, Some("restricted"))
+            (State::Done, Some("restricted"))
         );
         assert!(core.store.get_artifact(&ids[0]).await.unwrap().in_results());
     }
@@ -683,7 +683,7 @@ mod tests {
         let d = crate::jobs::dedupe::tests::decision(&core, p.id).await;
         assert_eq!(
             (d.state, d.reason.as_deref()),
-            (State::Open, Some("restricted"))
+            (State::Done, Some("restricted"))
         );
         assert!(core.store.get_artifact(&ids[0]).await.unwrap().in_results());
     }

@@ -498,8 +498,6 @@ const SWEEP_WORDS: &[(&str, &str, &str)] = &[
     ("pursuit", "pursuits", "pursuits opened"),
     ("decisions", "applied", "decisions applied"),
     ("decisions", "reasked", "changed, asked again"),
-    ("decisions", "seated", "questions put to you"),
-    ("decisions", "lapsed", "questions lapsed"),
     ("decisions", "kept", "decisions kept"),
 ];
 

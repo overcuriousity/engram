@@ -296,9 +296,7 @@ impl Store {
     /// (a `wrong` verdict does not say where the line was, nor does a decision nothing held).
     pub async fn bears_verdicts(&self, model: &str) -> Result<BearsEvidence> {
         let era = crate::core::decide::settled_era(model);
-        let since = self
-            .moved_at(crate::core::decide::BEARS_ID, &era, false)
-            .await?;
+        let since = self.moved_at(crate::core::decide::BEARS_ID, &era).await?;
         let mut e = BearsEvidence::default();
         for r in self.decides_since(model, since).await? {
             match (r.held, r.weak, r.verdict) {
@@ -327,9 +325,7 @@ impl Store {
             return Ok(e);
         }
         let era = crate::core::decide::settled_era(model);
-        let since = self
-            .moved_at(crate::core::decide::BEARS_ID, &era, false)
-            .await?;
+        let since = self.moved_at(crate::core::decide::BEARS_ID, &era).await?;
         let version = crate::core::judging::catalogue::answers_query("").version;
         let rows = sqlx::query!(
             r#"SELECT e.weak AS "weak!: i64",
@@ -428,9 +424,7 @@ impl Store {
 
     async fn decides_since_move(&self, model: &str) -> Result<Vec<DecideRow>> {
         let era = crate::core::decide::settled_era(model);
-        let since = self
-            .moved_at(crate::core::decide::SETTLED_ID, &era, false)
-            .await?;
+        let since = self.moved_at(crate::core::decide::SETTLED_ID, &era).await?;
         self.decides_since(model, since).await
     }
 

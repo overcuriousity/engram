@@ -1,17 +1,18 @@
-//! The act, ask or leave rule: a probability, and whether the swapped read agreed, in; a band out.
+//! The act or leave rule: a probability, and whether the swapped read agreed, in; a band out.
 
 use crate::infer::decide::{Answer, Kind, Question};
 
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct Thresholds {
     pub act_at: f64,
+    /// A plain lower cut-off, moved by nothing: what Decide's settled rows, a search's answers and
+    /// the pursuit gate read as "likely enough". No band hangs on it.
     pub ask_at: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Band {
     Act,
-    Ask,
     Leave,
 }
 
@@ -19,7 +20,6 @@ impl Band {
     pub fn as_str(self) -> &'static str {
         match self {
             Band::Act => "act",
-            Band::Ask => "ask",
             Band::Leave => "leave",
         }
     }
@@ -79,13 +79,8 @@ pub fn pick_and_top(q: &Question, a: &Answer) -> (String, f64) {
 
 /// A choice acts only when its swapped read agreed; `None` means no swapped read applies.
 pub fn band(top: f64, swapped_agree: Option<bool>, t: Thresholds) -> Band {
-    if swapped_agree == Some(false) && top >= t.act_at {
-        return Band::Ask;
-    }
-    if top >= t.act_at {
+    if top >= t.act_at && swapped_agree != Some(false) {
         Band::Act
-    } else if top >= t.ask_at {
-        Band::Ask
     } else {
         Band::Leave
     }
@@ -101,19 +96,17 @@ mod tests {
     };
 
     #[test]
-    fn ninety_acts_sixty_asks_and_below_is_left() {
+    fn ninety_acts_and_below_is_left() {
         assert_eq!(band(0.90, None, T), Band::Act);
-        assert_eq!(band(0.899, None, T), Band::Ask);
-        assert_eq!(band(0.60, None, T), Band::Ask);
-        assert_eq!(band(0.599, None, T), Band::Leave);
+        assert_eq!(band(0.899, None, T), Band::Leave);
+        assert_eq!(band(0.60, None, T), Band::Leave);
     }
 
     #[test]
     fn a_choice_acts_only_when_its_swapped_read_agreed() {
-        assert_eq!(band(0.99, Some(false), T), Band::Ask);
+        assert_eq!(band(0.99, Some(false), T), Band::Leave);
         assert_eq!(band(0.99, Some(true), T), Band::Act);
-        assert_eq!(band(0.50, Some(false), T), Band::Leave);
-        assert_eq!(band(0.75, Some(false), T), Band::Ask);
+        assert_eq!(band(0.75, Some(false), T), Band::Leave);
     }
 
     #[test]

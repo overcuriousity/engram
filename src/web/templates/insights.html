@@ -61,7 +61,9 @@
 </h2>
 <div hx-get="/ui/queue" hx-trigger="load" hx-swap="outerHTML"></div>
 
-{% include "_unsure.html" %}
+{% for w in waiting_acts %}
+<p class="muted">{{ w.0 }} · {{ w.1 }} sure, not yet carried out</p>
+{% endfor %}
 
 {# One journal of what the base did on its own, each row with its undo. `web::insights::SetAsideRow` is the fold. #}
 {% if !set_aside.is_empty() %}

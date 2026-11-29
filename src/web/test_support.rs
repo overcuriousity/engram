@@ -228,25 +228,15 @@ pub(crate) async fn every_page() -> Vec<(String, String)> {
 
     use crate::core::judging::test_support::{CHOICE, TestApplier, by_state, core_with, seeded};
 
-    // An Unsure row with as many long answers as any question has.
-    let (core, _, _) = core_with(
-        TestApplier::new(CHOICE).with_buttons(&[
-            ("duplicate", "Duplicate of each other"),
-            ("replaced_a", "Replaced by the first one"),
-            ("replaced_b", "Replaced by the second one"),
-            ("conflict", "In conflict with each other"),
-            ("distinct", "Distinct and worth keeping apart"),
-        ]),
-        by_state,
-    )
-    .await;
+    // A sure decision not yet carried out, for its line on Insights.
+    let (core, _, _) = core_with(TestApplier::new(CHOICE), by_state).await;
     let (app, cookie) = app_with_cookie(core.clone()).await;
     seeded(
         &core,
         CHOICE,
         "a-subject-with-a-rather-long-unbroken-identifier",
-        serde_json::json!({"duplicate": 0.48, "distinct": 0.41, "replaced_a": 0.09, "conflict": 0.02}),
-        crate::core::judging::band::Band::Ask,
+        serde_json::json!({"same": 0.97, "different": 0.03}),
+        crate::core::judging::band::Band::Act,
     )
     .await;
     let doc = core
