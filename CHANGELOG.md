@@ -5,6 +5,10 @@ Versions are CalVer (`YYYY.MMDD.N`); the release workflow turns `[Unreleased]` i
 
 ## [Unreleased]
 
+### Changed
+- Releases are cut by hand (Actions → release → Run workflow on master) instead of after every green push. The version stays `YYYY.MMDD.N` until `2027.1.0`.
+- Follows manifest v2026.11.3; `AGENTS.md` lists deviations by rule ID.
+
 ## [2026.1129.2] - 2026-11-29
 
 ### Added

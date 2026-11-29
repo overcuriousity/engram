@@ -33,6 +33,7 @@ https://github.com/overcuriousity/overcuriousity-dev-manifest/tree/v2026.11.3/ma
 - `node --test assets/js/*.test.mjs extension/tests/*.test.mjs`
 - `cargo test --lib -- --ignored --skip vector::qdrant::tests::live` and `cargo test --test browser_ask -- --ignored` and `cargo test --test browser_decide -- --ignored` with `ENGRAM_CHROME` set (layout at 390–2560 px)
 - `cargo test --test integration_qdrant -- --ignored` and `cargo test --lib -- --ignored vector::qdrant::tests::live` with a Qdrant at `ENGRAM_TEST_QDRANT`
+- release: Actions → release → Run workflow on master, once `ci` is green on that commit.
 - `sh scripts/test-install.sh` after `cargo build`; `shellcheck install.sh build-lowmem.sh extension/pack.sh scripts/*.sh`
 
 ## Deviations

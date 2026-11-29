@@ -1,11 +1,8 @@
 name: release
 
-# After `ci` succeeds (`workflow_run`), building `workflow_run.head_sha`: the commit CI proved.
+# Cut by hand (Actions → release → Run workflow) on master; it builds the commit `ci` already proved.
 on:
-  workflow_run:
-    workflows: [ci]
-    types: [completed]
-    branches: [master]
+  workflow_dispatch:
 
 # Never cancel: an interrupted upload leaves a published version with missing binaries.
 concurrency:
@@ -21,10 +18,11 @@ permissions:
 jobs:
   version:
     name: version
-    # Failed, cancelled and skipped CI runs reach here too.
-    # A pull request's CI run from a fork's `master` matches `branches` too; only our own push releases.
-    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository
+    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
       version: ${{ steps.pick.outputs.version }}
       tag: ${{ steps.pick.outputs.tag }}
@@ -32,9 +30,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ github.sha }}
           # The counter reads today's tags; the docs-only check reads back to the last one.
           fetch-depth: 0
+
+      - name: Require a green ci run on this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          c=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$GITHUB_SHA&event=push" --jq '[.workflow_runs[]|select(.name=="ci")][0].conclusion')
+          [ "$c" = success ] || { echo "::error::ci on $GITHUB_SHA is '$c', not success"; exit 1; }
 
       - name: Pick the version
         id: pick
@@ -96,7 +101,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ github.sha }}
 
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
@@ -159,7 +164,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ github.sha }}
 
       - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6
         with: { distribution: temurin, java-version: "21" }
@@ -254,7 +259,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -303,7 +308,7 @@ jobs:
           set -euo pipefail
           # `--prerelease` under 1.0: the tags are dates, not compatibility promises.
           gh release create "${{ needs.version.outputs.tag }}" \
-            --target "${{ github.event.workflow_run.head_sha }}" \
+            --target "${{ github.sha }}" \
             --title "${{ needs.version.outputs.tag }}" \
             --prerelease \
             --notes-file notes.md \
