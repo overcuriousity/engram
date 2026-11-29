@@ -1,4 +1,5 @@
 pub mod associate;
+pub mod audit;
 pub mod condense;
 pub mod consolidate;
 pub mod context;

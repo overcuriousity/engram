@@ -9,7 +9,7 @@ use crate::core::judging::check::{Checked, Which, check, outage};
 use crate::core::judging::state::Note;
 use crate::error::{Error, Result};
 use crate::store::artifacts::Chunk;
-use crate::store::decision_log::{Logged, NewLogged, Outcome, State};
+use crate::store::decision_log::{Logged, Outcome};
 
 /// Where the judge's reason was: no text of the decision's reaches the writer.
 const LACKS: &str =
@@ -17,11 +17,9 @@ const LACKS: &str =
 /// The cue the rewrite is stored with.
 const CUE: &str = "reap rescue";
 
-/// The reason on a question put to a person because the model's rescue could not be written.
-const UNWRITTEN: &str = "rescue_refused";
-
-/// `Stage::Rescue`: an inference outage is the queue's to retry. Any other failure puts the
-/// model's ask to a person, or stands a person's down to the back of the reap queue.
+/// `Stage::Rescue`: an inference outage is the queue's to retry. Any other failure refuses the
+/// model's ask, or stands an ask nobody's decision can be found for down to the back of the reap
+/// queue.
 pub async fn run(core: &Core, artifact_id: &str) -> Result<()> {
     let c = core.store.get_artifact(artifact_id).await?;
     // Restored, buried or rescued since it was asked for: there is nothing left to rescue.
@@ -31,6 +29,19 @@ pub async fn run(core: &Core, artifact_id: &str) -> Result<()> {
     }
     if core.generator.is_none() {
         tracing::info!(artifact_id = %c.id, "no generator model to rewrite it with; the rescue is not written");
+        return Ok(());
+    }
+    // Frozen since the model asked: its decision waits again, and the sweep arms this after.
+    if core.frozen().await?
+        && let Some(d) = asked_by_model(core, &c).await?
+    {
+        core.store
+            .set_decision_state(
+                &d.id,
+                crate::store::decision_log::State::Done,
+                crate::store::decision_log::State::Waiting,
+            )
+            .await?;
         return Ok(());
     }
     match rescue_one(core, &c).await {
@@ -43,7 +54,7 @@ pub async fn run(core: &Core, artifact_id: &str) -> Result<()> {
             Ok(())
         }
         // An outage of a model or of a store is retried; a reply that will not do is not. At the
-        // ceiling the queue gives the unit up, and a model's ask must not end there unseen.
+        // ceiling the queue gives the unit up, and a model's ask must not end there unmarked.
         Err(
             e @ (Error::Inference { .. }
             | Error::InferenceBusy { .. }
@@ -59,7 +70,7 @@ pub async fn run(core: &Core, artifact_id: &str) -> Result<()> {
         }
         Err(e) => {
             tracing::warn!(artifact_id = %c.id, error = %e, "could not rescue a valuable artifact");
-            // Put to a person the note keeps its age: a restamp would close the question as changed.
+            // Refused, the note keeps its age: the decision keeps it out of the reap for the era.
             if !refused(core, &c).await? {
                 step_aside(core, &c.id).await;
             }
@@ -69,7 +80,7 @@ pub async fn run(core: &Core, artifact_id: &str) -> Result<()> {
 }
 
 /// The model's own decision that armed this rescue, while nothing has become of it. `c` is the
-/// note as it was before the rewrite; a person's answer is not the model's and stands as given.
+/// note as it was before the rewrite; a row a person once answered stands as given.
 async fn asked_by_model(core: &Core, c: &Chunk) -> Result<Option<Logged>> {
     let d = core
         .store
@@ -96,9 +107,9 @@ async fn kept(core: &Core, c: &Chunk) -> Result<()> {
     Ok(())
 }
 
-/// A model's ask that came to nothing: refused, and the same question put to a person, so the
-/// note is neither buried on the model's word nor out of sight for the era. False: it was a
-/// person's ask, or nobody's that can be found.
+/// A model's ask that came to nothing: refused, and nothing else is logged. The note stays
+/// retired and unburied: the refused decision keeps it from being nominated again in this era.
+/// False: no decision of the model's can be found for it.
 async fn refused(core: &Core, c: &Chunk) -> Result<bool> {
     let Some(d) = asked_by_model(core, c).await? else {
         return Ok(false);
@@ -106,30 +117,6 @@ async fn refused(core: &Core, c: &Chunk) -> Result<bool> {
     core.store
         .set_decision_outcome(&d.id, Outcome::Refused, None)
         .await?;
-    let id = core
-        .store
-        .log_decision(&NewLogged {
-            question_id: d.question_id.clone(),
-            question_version: u32::try_from(d.question_version).unwrap_or(0),
-            model: d.model.clone(),
-            subject_kind: "artifact",
-            subject_a: d.subject_a.clone(),
-            subject_b: d.subject_b.clone(),
-            rev_a: d.rev_a,
-            rev_b: d.rev_b,
-            answer: d.answer.clone(),
-            top: d.top,
-            pick: d.pick.clone(),
-            swapped_agree: d.swapped_agree,
-            band: Band::Ask,
-            reason: Some(UNWRITTEN.into()),
-            state: State::Waiting,
-        })
-        .await?;
-    // Seated if a row is free; else it waits for one as any question does.
-    if let Some(ask) = core.store.logged(&id).await? {
-        crate::core::judging::settle(core, ask).await?;
-    }
     Ok(true)
 }
 
@@ -291,22 +278,24 @@ async fn stand_in(core: &Core, c: &Chunk, made: String) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::judging::Applier;
     use crate::core::test_support::test_core;
     use crate::jobs::reap::test_support::{
         SURE_NO, SURE_YES, backdate_retired_at, deciding, decision, deprecate_long_ago, scripted,
         seed,
     };
     use crate::store::artifacts::{ArtifactStatus, NewMerged};
+    use crate::store::decision_log::State;
     use std::sync::Arc;
 
-    /// The one open question, which must be about `id`.
-    async fn open_question(core: &Core, id: &str) -> Logged {
-        let mut open = core.store.open_asks(10).await.unwrap();
-        assert_eq!(open.len(), 1, "one question is put to a person");
-        let row = open.remove(0);
-        assert_eq!(row.subject_a, id);
-        row
+    /// The model's ask about `id` was refused, and no second row was logged for the note.
+    async fn refused_and_nothing_more(core: &Core, id: &str, asked: &Logged) {
+        let last = decision(core, id, None).await;
+        assert_eq!(last.id, asked.id, "a second row was logged for the note");
+        assert_eq!(
+            (last.band, last.state, last.outcome),
+            (Band::Act, State::Done, Some(Outcome::Refused))
+        );
+        assert_eq!(crate::jobs::decisions::run(core).await.unwrap().applied, 0);
     }
 
     const RESCUE_REPLY: &str = r#"{"artifact":{"title":"Kept fact","text":"the port is 8443","category":null,"tags":[],"caveats":[]}}"#;
@@ -506,42 +495,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_person_pressing_valuable_arms_a_rescue_past_the_pacing() {
-        let mut core = test_core().await;
-        core.reap.max_rescues_per_run = 0;
-        deciding(&mut core, 0.3);
-        writing(&mut core, &[RESCUE_REPLY]);
-        let ids = seed(&core, &["the admin port is 8443"]).await;
-        deprecate_long_ago(&core, &ids[0]).await;
-        crate::jobs::reap::run(&core).await.unwrap();
-        let d = crate::jobs::reap::test_support::decision(&core, &ids[0], None).await;
-
-        crate::core::judging::answer(&core, &d.id, Some("yes"))
-            .await
-            .unwrap();
-        assert!(
-            core.store
-                .live_job(crate::store::jobs::Stage::Rescue, &ids[0])
-                .await
-                .unwrap()
-        );
-        run(&core, &ids[0]).await.unwrap();
-        assert!(
-            core.store
-                .get_artifact(&ids[0])
-                .await
-                .unwrap()
-                .superseded_by
-                .is_some()
-        );
-        // Theirs, as they gave it: the rescue being written does not make it the model's act.
-        assert_eq!(
-            core.store.logged(&d.id).await.unwrap().unwrap().outcome,
-            Some(Outcome::Corrected)
-        );
-    }
-
-    #[tokio::test]
     async fn a_model_s_rescue_that_was_written_is_kept_though_it_journals_nothing() {
         let mut core = test_core().await;
         deciding(&mut core, SURE_YES);
@@ -565,14 +518,14 @@ mod tests {
         );
         let record = core
             .store
-            .act_record("reap_worth", &reap_era(&core))
+            .act_record("reap_worth", &reap_era(&core), 0.88, 0.90)
             .await
             .unwrap();
         assert_eq!((record.acted, record.undone), (1, 0));
     }
 
     #[tokio::test]
-    async fn an_outage_is_retried_and_any_other_failure_puts_the_model_s_ask_to_a_person() {
+    async fn an_outage_is_retried_and_any_other_failure_refuses_the_model_s_ask() {
         let mut core = test_core().await;
         deciding(&mut core, SURE_YES);
         let ids = seed(&core, &["the admin port is 8443"]).await;
@@ -588,29 +541,19 @@ mod tests {
             core.store.get_artifact(&ids[0]).await.unwrap().retired_at,
             before
         );
-        assert!(core.store.open_asks(10).await.unwrap().is_empty());
+        assert_eq!(decision(&core, &ids[0], None).await.outcome, None);
 
         writing(&mut core, &["not a draft"]);
         run(&core, &ids[0]).await.unwrap();
-        assert_eq!(
-            core.store.logged(&asked.id).await.unwrap().unwrap().outcome,
-            Some(Outcome::Refused)
-        );
-        let row = open_question(&core, &ids[0]).await;
-        assert_ne!(row.id, asked.id);
-        assert_eq!(
-            (row.band, row.pick.as_str(), row.reason.as_deref()),
-            (Band::Ask, "yes", Some("rescue_refused"))
-        );
-        assert_eq!(
-            core.store.get_artifact(&ids[0]).await.unwrap().retired_at,
-            before,
-            "a restamp closes the person's question as changed"
-        );
+        refused_and_nothing_more(&core, &ids[0], &asked).await;
+        let note = core.store.get_artifact(&ids[0]).await.unwrap();
+        assert_eq!(note.retired_at, before, "the note keeps its age");
+        assert_eq!(note.text, "the admin port is 8443");
+        assert!(note.superseded_by.is_none());
     }
 
     #[tokio::test]
-    async fn a_note_whose_rescue_was_refused_stays_out_of_the_reap_and_is_a_person_s_to_bury() {
+    async fn a_note_whose_rescue_was_refused_stays_retired_and_unburied() {
         let mut core = test_core().await;
         let dec = deciding(&mut core, SURE_YES);
         writing(&mut core, &["not a draft"]);
@@ -618,33 +561,26 @@ mod tests {
         crate::jobs::embed::run(&core, &ids[0]).await.unwrap();
         deprecate_long_ago(&core, &ids[0]).await;
         crate::jobs::reap::run(&core).await.unwrap();
+        let asked = decision(&core, &ids[0], None).await;
         run(&core, &ids[0]).await.unwrap();
-        let row = open_question(&core, &ids[0]).await;
+        refused_and_nothing_more(&core, &ids[0], &asked).await;
         let calls = dec.calls();
 
-        // Not the model's again in this era, and still the note the question is about.
+        // Not the model's again in this era, however sure a later "no" would be.
+        deciding(&mut core, SURE_NO);
         let (cands, _) = crate::jobs::reap::nominees(&core).await.unwrap();
         assert!(cands.is_empty());
         crate::jobs::reap::run(&core).await.unwrap();
-        assert_eq!(dec.calls(), calls);
-        assert!(
-            crate::jobs::reap::ReapApplier
-                .unchanged(&core, &row)
-                .await
-                .unwrap()
-        );
         crate::jobs::decisions::run(&core).await.unwrap();
-        assert_eq!(open_question(&core, &ids[0]).await.id, row.id);
+        assert_eq!(dec.calls(), calls);
         assert!(core.store.graveyard_row(&ids[0]).await.unwrap().is_none());
-
-        crate::core::judging::answer(&core, &row.id, Some("no"))
-            .await
-            .unwrap();
-        assert!(core.store.graveyard_row(&ids[0]).await.unwrap().is_some());
+        let note = core.store.get_artifact(&ids[0]).await.unwrap();
+        assert_eq!(note.status, ArtifactStatus::Deprecated);
+        assert_eq!(note.text, "the admin port is 8443");
     }
 
     #[tokio::test]
-    async fn a_person_s_rescue_that_fails_stands_the_note_down_and_asks_nobody() {
+    async fn a_rescue_no_act_of_the_model_s_stands_behind_stands_the_note_down_when_it_fails() {
         let mut core = test_core().await;
         deciding(&mut core, 0.3);
         writing(&mut core, &["not a draft"]);
@@ -652,19 +588,14 @@ mod tests {
         deprecate_long_ago(&core, &ids[0]).await;
         crate::jobs::reap::run(&core).await.unwrap();
         let d = decision(&core, &ids[0], None).await;
-        crate::core::judging::answer(&core, &d.id, Some("yes"))
-            .await
-            .unwrap();
+        assert_eq!(d.band, Band::Leave);
         let before = core.store.get_artifact(&ids[0]).await.unwrap().retired_at;
 
         run(&core, &ids[0]).await.unwrap();
 
         assert!(core.store.get_artifact(&ids[0]).await.unwrap().retired_at > before);
-        assert!(core.store.open_asks(10).await.unwrap().is_empty());
-        assert_eq!(
-            core.store.logged(&d.id).await.unwrap().unwrap().outcome,
-            Some(Outcome::Corrected)
-        );
+        let last = decision(&core, &ids[0], None).await;
+        assert_eq!((last.id, last.outcome), (d.id, None));
     }
 
     #[tokio::test]
@@ -695,16 +626,8 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(
-            core.store.logged(&asked.id).await.unwrap().unwrap().outcome,
-            Some(Outcome::Refused)
-        );
-        // Judged valuable and not rewritten: a person's to answer, in its own place in the queue.
-        let row = open_question(&core, &ids[0]).await;
-        assert_eq!(
-            (row.band, row.reason.as_deref()),
-            (Band::Ask, Some("rescue_refused"))
-        );
+        // Judged valuable and not rewritten: refused, in its own place in the queue.
+        refused_and_nothing_more(&core, &ids[0], &asked).await;
         assert_eq!(old.retired_at, before);
     }
 
@@ -716,6 +639,7 @@ mod tests {
         let ids = seed(&core, &["the admin port is 8443"]).await;
         deprecate_long_ago(&core, &ids[0]).await;
         crate::jobs::reap::run(&core).await.unwrap();
+        let asked = decision(&core, &ids[0], None).await;
         let before = core.store.get_artifact(&ids[0]).await.unwrap().retired_at;
         core.decider = Arc::new(crate::infer::fake::RuleDecider::new(|_, _| {
             Err(Error::Inference {
@@ -729,7 +653,7 @@ mod tests {
         assert_eq!(old.retired_at, before);
         assert!(old.superseded_by.is_none());
 
-        // At the ceiling the queue drops the unit: the question goes to a person instead.
+        // At the ceiling the queue drops the unit: the model's ask is refused.
         sqlx::query!(
             "UPDATE jobs SET attempts = ? WHERE stage = 'rescue'",
             crate::store::jobs::MAX_ATTEMPTS
@@ -738,8 +662,29 @@ mod tests {
         .await
         .unwrap();
         run(&core, &ids[0]).await.unwrap();
-        let asked = core.store.open_asks(10).await.unwrap();
-        assert_eq!(asked.len(), 1, "the model's yes ended with the unit");
-        assert_eq!(asked[0].subject_a, ids[0]);
+        refused_and_nothing_more(&core, &ids[0], &asked).await;
+    }
+
+    #[tokio::test]
+    async fn a_rescue_armed_before_a_freeze_waits_and_is_written_once_thawed() {
+        let mut core = test_core().await;
+        deciding(&mut core, SURE_YES);
+        let w = writing(&mut core, &[RESCUE_REPLY]);
+        let ids = seed(&core, &["the admin port is 8443"]).await;
+        deprecate_long_ago(&core, &ids[0]).await;
+        assert_eq!(crate::jobs::reap::run(&core).await.unwrap().rescued, 1);
+        core.set_frozen(true).await.unwrap();
+
+        run(&core, &ids[0]).await.unwrap();
+        assert_eq!(w.calls(), 0, "a frozen base wrote a rescue");
+        let d = decision(&core, &ids[0], None).await;
+        assert_eq!(d.state, State::Waiting, "the model's yes waits again");
+
+        core.set_frozen(false).await.unwrap();
+        assert_eq!(crate::jobs::decisions::run(&core).await.unwrap().applied, 1);
+        run(&core, &ids[0]).await.unwrap();
+        assert_eq!(w.calls(), 1);
+        let old = core.store.get_artifact(&ids[0]).await.unwrap();
+        assert!(old.superseded_by.is_some(), "the rescue stands in for it");
     }
 }

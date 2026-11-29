@@ -5,7 +5,7 @@ use crate::tenants::Tenant;
 use askama::Template;
 use axum::Router;
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 
 use crate::error::Result;
 use crate::fmt::{ago, fmt_duration, fmt_elapsed, fmt_time};
@@ -115,7 +115,108 @@ const DEPRECATED_CAP: i64 = 50;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/ui/insights", get(page))
+        .route("/ui/insights/freeze", post(freeze))
         .route("/ui/ops", get(moved))
+}
+
+#[derive(serde::Deserialize)]
+struct FreezeForm {
+    frozen: bool,
+}
+
+/// The form names the state it wants, so a second press on a stale page changes nothing.
+async fn freeze(
+    tenant: Tenant,
+    axum::extract::Form(f): axum::extract::Form<FreezeForm>,
+) -> UiResult<Response> {
+    tenant.core.set_frozen(f.frozen).await?;
+    Ok(Redirect::to("/ui/insights").into_response())
+}
+
+/// The page's first line: the first of failing, frozen, suspended and working that holds.
+struct Health {
+    /// The kit's notice kind and its icon: symbol and colour together.
+    kind: &'static str,
+    icon: &'static str,
+    state: &'static str,
+    gloss: String,
+    /// Which way the switch beside it goes; said by the button even while a failure outranks it.
+    frozen: bool,
+}
+
+impl Health {
+    fn of(failures: usize, frozen: bool, suspended: bool) -> Self {
+        let (kind, icon, state, gloss) = match (failures, frozen, suspended) {
+            (1.., _, _) => (
+                "danger",
+                "circle-x",
+                "Something is failing",
+                format!(
+                    "{failures} run{} failed in the last day",
+                    if failures == 1 { "" } else { "s" }
+                ),
+            ),
+            (0, true, _) => (
+                "info",
+                "info",
+                "Frozen",
+                "nothing changes on its own · capture, search and ask continue".into(),
+            ),
+            (0, false, true) => (
+                "warning",
+                "triangle-alert",
+                "Suspended",
+                "its evidence no longer agrees with your verdicts".into(),
+            ),
+            (0, false, false) => (
+                "success",
+                "circle-check",
+                "Working on its own",
+                "nothing here needs you".into(),
+            ),
+        };
+        Self {
+            kind,
+            icon,
+            state,
+            gloss,
+            frozen,
+        }
+    }
+}
+
+/// "Checked 12 rewrites in the last day, took back 1"; absent when no audit pass ran.
+fn audit_line(day: &[crate::store::sweeps::SweepRun]) -> Option<String> {
+    let mut totals: Vec<(String, i64)> = Vec::new();
+    for r in day.iter().filter(|r| r.stage == crate::jobs::audit::STAGE) {
+        tally_sweep(&r.stage, &r.detail, &mut totals);
+    }
+    let n = |word: &str| {
+        totals
+            .iter()
+            .find(|(w, _)| w == word)
+            .map_or(0, |(_, n)| *n)
+    };
+    let (checked, undone, kept, unread) = (
+        n("rewrites checked"),
+        n("rewrites taken back"),
+        n("rewrites left standing"),
+        n("rewrites the judge would not read"),
+    );
+    if checked + unread == 0 {
+        return None;
+    }
+    let mut s = format!(
+        "Checked {checked} rewrite{} in the last day, took back {undone}",
+        if checked == 1 { "" } else { "s" }
+    );
+    if kept > 0 {
+        s.push_str(&format!(", left {kept} standing"));
+    }
+    if unread > 0 {
+        s.push_str(&format!(" · {unread} still to read"));
+    }
+    Some(s)
 }
 
 #[derive(serde::Serialize)]
@@ -178,6 +279,9 @@ pub(crate) struct SweepRunRow {
 #[derive(Template)]
 #[template(path = "insights.html")]
 struct InsightsTemplate {
+    health: Health,
+    /// See `audit_line`.
+    audit: Option<String>,
     held: crate::store::insights::Held,
     /// Bucketed in units of an open.
     used: Vec<crate::store::insights::Bucket>,
@@ -192,8 +296,9 @@ struct InsightsTemplate {
     artifact_count: i64,
     vector_count: u64,
     retrying: Vec<RetryingRow>,
-    /// What the base is torn on; renders nothing when empty.
-    unsure: crate::web::unsure::Unsure,
+    /// (question label, sure decisions not yet carried out): held by the daily cap, by a switch
+    /// that is off, or by a writer's pacing.
+    waiting_acts: Vec<(&'static str, i64)>,
     /// What the base did on its own and left an undo for; see [`SetAsideRow`].
     set_aside: Vec<SetAsideRow>,
     /// A cap was hit; said, since a list that stops silently reads as complete.
@@ -689,10 +794,7 @@ pub(crate) async fn report(tenant: &Tenant) -> Result<Report> {
     })
 }
 
-async fn page(
-    tenant: Tenant,
-    axum::extract::Query(said): axum::extract::Query<crate::web::unsure::Said>,
-) -> UiResult<Response> {
+async fn page(tenant: Tenant) -> UiResult<Response> {
     let artifact_count: i64 = sqlx::query_scalar!("SELECT COUNT(*) AS n FROM artifacts")
         .fetch_one(&tenant.core.store.pool)
         .await?;
@@ -780,10 +882,24 @@ async fn page(
         })
         .collect();
 
+    let evolve = evolve_view(&tenant.core).await?;
     Ok(HtmlTemplate(InsightsTemplate {
-        unsure: crate::web::unsure::unsure(&tenant).await?.saying(&said),
+        health: Health::of(
+            last_day_failures,
+            tenant.core.frozen().await?,
+            evolve.as_ref().is_some_and(|e| e.suspended.is_some()),
+        ),
+        audit: audit_line(&day),
+        waiting_acts: tenant
+            .core
+            .store
+            .waiting_counts()
+            .await?
+            .into_iter()
+            .filter_map(|(q, n)| Some((tenant.core.appliers.get(&q)?.label(), n)))
+            .collect(),
         sleep: sleep_view(&tenant.core).await?,
-        evolve: evolve_view(&tenant.core).await?,
+        evolve,
         held: tenant.core.store.held().await?,
         used: tenant
             .core
@@ -896,6 +1012,7 @@ fn sleep_sentence(r: &crate::store::sleep_runs::SleepRun) -> String {
         "no_evidence" => s.push_str("nothing moved: no evidence on either side. "),
         "activity" => s.push_str("stopped: you came back. "),
         "budget" => s.push_str("budget spent. "),
+        "frozen" => s.push_str("frozen: the ranking stayed as it was. "),
         _ => {}
     }
     s.push_str(&format!(
@@ -975,8 +1092,8 @@ pub(crate) async fn sleep_view(core: &crate::core::Core) -> Result<Option<SleepV
 pub(crate) struct EvolveView {
     /// Said before anything else.
     suspended: Option<String>,
-    /// Named in every mode, the default included.
-    mode: String,
+    /// What the base may move on its own, where it moves the ranking at all.
+    moves: Option<&'static str>,
     live: String,
     /// As one line of `name value` pairs, folded on the page.
     params: String,
@@ -995,7 +1112,7 @@ pub(crate) struct EvolveView {
     shares: Vec<String>,
 }
 
-/// `pair_relation · act 0.88 · ask 0.62 · moved 2026-12-02: 3 of 41 acted were undone`.
+/// `pair_relation · act 0.88 · moved 2026-12-02: 3 of 41 acted were undone`.
 async fn judgement_lines(core: &crate::core::Core) -> Result<(Vec<String>, Vec<String>)> {
     use crate::core::judging::{band::era, catalogue};
     let model = core.decider.model();
@@ -1019,13 +1136,7 @@ async fn judgement_lines(core: &crate::core::Core) -> Result<(Vec<String>, Vec<S
             .store
             .last_threshold_move(a.id, &era(model, a.version))
             .await?;
-        lines.push(format!(
-            "{} · act {:.2} · ask {:.2} · {}",
-            a.id,
-            t.act_at,
-            t.ask_at,
-            since(m)
-        ));
+        lines.push(format!("{} · act {:.2} · {}", a.id, t.act_at, since(m)));
     }
     let id = crate::core::decide::SETTLED_ID;
     let m = core
@@ -1083,6 +1194,11 @@ fn action_str(a: &crate::store::actions::Action) -> String {
         ),
     };
     let ended = match a.undone_by {
+        Some(UndoneBy::Evidence)
+            if a.undone_reason.as_deref() == Some(crate::jobs::audit::REASON) =>
+        {
+            " — taken back by the base's own check: the rewrite no longer passes it"
+        }
         Some(UndoneBy::Evidence) => " — taken back on evidence",
         Some(UndoneBy::Operator) => " — undone by you",
         None => "",
@@ -1165,27 +1281,11 @@ pub(crate) async fn evolve_view(core: &crate::core::Core) -> Result<Option<Evolv
         }
         _ => "set by hand or at boot.".to_string(),
     };
-    // Said in every mode, so "ranking" can be told from "off".
-    let mode = format!(
-        "Autonomy is {}: {}",
-        core.evolve.autonomous.as_str(),
-        match core.evolve.autonomous.moves_ranking() {
-            true => "the base may propose and adopt a ranking.",
-            false => "the config file is in force.",
-        }
+    // Not under `[learn] mode` below "full": the ranking stays put there.
+    let moves = core.tunes_ranking().then_some(
+        "The base may propose and adopt a ranking. It may also merge, hide, shorten and move \
+         the review threshold; taking a generation back does not undo those.",
     );
-    // Only "full" moves the review threshold and acts on the corpus; taking a generation back undoes neither.
-    let mode = match (
-        core.evolve.autonomous.moves_ranking(),
-        core.evolve.autonomous.acts_on_corpus(),
-    ) {
-        (true, true) => format!(
-            "{mode} It may also merge, hide, shorten and move the review threshold; \
-             taking a generation back does not undo those."
-        ),
-        (true, false) => format!("{mode} It changes nothing in the corpus."),
-        _ => mode,
-    };
     let rehearsed = crate::eval::rehearsed::rehearsed_live(core, &live.id).await?;
     let rehearsed = if rehearsed.probes == 0 {
         "No probe has been rehearsed under this generation yet.".to_string()
@@ -1244,7 +1344,7 @@ pub(crate) async fn evolve_view(core: &crate::core::Core) -> Result<Option<Evolv
         lines,
         shares,
         suspended,
-        mode,
+        moves,
         live: format!(
             "Live generation {} · since {}",
             short(&live.id),
@@ -1846,7 +1946,7 @@ mod tests {
         use crate::store::decisions::test_support::judged;
         let (core, _) = crate::jobs::tune::test_support::adopted_and_watching().await;
         let t = |act_at, ask_at| Thresholds { act_at, ask_at };
-        let reason = "3 of 41 acted or answered were undone or corrected";
+        let reason = "3 of 41 acted were undone";
         core.store
             .move_thresholds("pair_relation", "fake-decider/v1", t(0.92, 0.6), reason)
             .await
@@ -1867,16 +1967,16 @@ mod tests {
         assert!(body.contains("judgement lines (5)"), "{body}");
         assert!(
             body.contains(&format!(
-                "pair_relation · act 0.92 · ask 0.60 · moved {today}: {reason}"
+                "pair_relation · act 0.92 · moved {today}: {reason}"
             )),
             "{body}"
         );
         assert!(
-            body.contains("link_kind · act 0.90 · ask 0.60 · as configured"),
+            body.contains("link_kind · act 0.90 · as configured"),
             "{body}"
         );
         assert!(
-            body.contains("reap_worth · act 0.99 · ask 0.60 · as configured"),
+            body.contains("reap_worth · act 0.90 · as configured"),
             "{body}"
         );
         assert!(
@@ -1888,6 +1988,10 @@ mod tests {
             "{body}"
         );
         assert!(!body.contains("elsewhere"), "{body}");
+        assert!(
+            !body.contains("· ask "),
+            "only the act line is shown: {body}"
+        );
         assert!(body.contains("weak and right: 0 of 0"), "{body}");
         assert!(body.contains("split and right: 1 of 2"), "{body}");
         assert!(
@@ -1898,49 +2002,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_ask_line_that_was_only_held_is_not_shown_as_moved() {
-        use crate::core::judging::band::{Thresholds, era};
-        use crate::core::judging::catalogue;
-        let (mut core, _) = crate::jobs::tune::test_support::adopted_and_watching().await;
-        let t = |act_at, ask_at| Thresholds { act_at, ask_at };
-        let moved = "3 of 41 acted or answered were undone or corrected";
-        let held = "2 rows lapsed unanswered, the ask line already a step under the act line";
-        // Held after a move: the move is still the last. Held as configured: it never moved.
-        let pair = era("fake-decider", catalogue::pair_relation().version);
-        core.store
-            .move_thresholds("pair_relation", &pair, t(0.92, 0.90), moved)
-            .await
-            .unwrap();
-        core.store
-            .hold_ask_line("pair_relation", &pair, t(0.92, 0.90), held)
-            .await
-            .unwrap();
-        core.decide_cfg.bands.per.insert(
-            "link_kind".into(),
-            crate::config::BandOverride {
-                act_at: Some(0.90),
-                ask_at: Some(0.88),
-            },
-        );
-        let link = era("fake-decider", catalogue::link_kind().version);
-        core.store
-            .hold_ask_line("link_kind", &link, t(0.90, 0.88), held)
-            .await
-            .unwrap();
-
+    async fn sure_decisions_not_yet_carried_out_are_counted_per_question_and_nothing_is_asked() {
+        use crate::core::judging::band::Band;
+        use crate::core::judging::test_support::{
+            CHOICE, TestApplier, by_state, core_with, seeded,
+        };
+        let (core, _, _) = core_with(TestApplier::new(CHOICE), by_state).await;
+        let weights = serde_json::json!({"same": 0.97, "different": 0.03});
+        for a in ["a", "b"] {
+            seeded(&core, CHOICE, a, weights.clone(), Band::Act).await;
+        }
+        seeded(&core, CHOICE, "left", weights, Band::Leave).await;
         let body = insights(core).await;
-        let today = chrono::Utc::now().format("%Y-%m-%d");
         assert!(
-            body.contains(&format!(
-                "pair_relation · act 0.92 · ask 0.90 · moved {today}: {moved}"
-            )),
+            body.contains("Same thing? · 2 sure, not yet carried out"),
             "{body}"
         );
-        assert!(
-            body.contains("link_kind · act 0.90 · ask 0.88 · as configured"),
-            "{body}"
-        );
-        assert!(!body.contains("lapsed unanswered"), "{body}");
+        assert!(!body.contains("Unsure"), "{body}");
+        assert!(!body.contains("/ui/ops/unsure"), "{body}");
     }
 
     #[tokio::test]
@@ -2154,34 +2233,108 @@ mod tests {
     async fn a_suspended_base_says_so_before_anything_else() {
         let (core, _) = crate::jobs::tune::test_support::suspended().await;
         let body = insights(core).await;
-        let suspended_at = body.find("Not moving").expect("said");
-        let history_at = body.find("adopted").unwrap_or(usize::MAX);
+        let suspended_at = body.find("<b>Suspended</b>").expect("said");
+        let measures_at = body.find("What this memory is like").expect("the page");
+        assert!(suspended_at < measures_at, "the state is the first line");
+        assert!(body.contains("no better than chance"), "{body}");
+    }
+
+    #[test]
+    fn the_first_line_names_the_first_state_that_holds() {
+        use super::Health;
+        assert_eq!(Health::of(2, true, true).state, "Something is failing");
+        assert_eq!(Health::of(0, true, true).state, "Frozen");
+        assert_eq!(Health::of(0, false, true).state, "Suspended");
+        let working = Health::of(0, false, false);
+        assert_eq!(working.state, "Working on its own");
+        assert_eq!((working.kind, working.icon), ("success", "circle-check"));
         assert!(
-            suspended_at < history_at,
-            "the reason comes before the history"
+            Health::of(2, true, false).frozen,
+            "the switch still says which way it is"
         );
     }
 
     #[tokio::test]
-    async fn a_base_that_never_moved_says_the_file_is_in_force() {
-        let mut core = crate::core::test_support::test_core().await;
-        core.evolve.autonomous = crate::config::Autonomy::Off;
-        core.store
-            .insert_corpus("some text", "web", None)
-            .await
-            .unwrap();
-        let params = *core.ranking.read().unwrap();
-        core.store
-            .record_generation(&crate::store::generations::NewGeneration {
-                params: params.into(),
-                embed_recipe: "recipe-a".into(),
-                chat_model: "qwen".into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+    async fn the_switch_on_insights_freezes_the_base_and_resumes_it() {
+        use crate::web::test_support::{app_session_and_core, form, get_body};
+        let (app, cookie, core) = app_session_and_core().await;
+        let page = get_body(&app, &cookie, "/ui/insights").await;
+        assert!(page.contains("<b>Working on its own</b>"), "{page}");
+        assert!(page.contains(r#"name="frozen" value="true""#), "{page}");
+        assert!(page.contains(">Freeze</button>"), "{page}");
+        for (want, state, button) in [
+            (true, "Frozen", "Resume"),
+            (false, "Working on its own", "Freeze"),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(form(
+                    "/ui/insights/freeze",
+                    &cookie,
+                    &format!("frozen={want}"),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::SEE_OTHER);
+            assert_eq!(res.headers()["location"], "/ui/insights");
+            assert_eq!(core.frozen().await.unwrap(), want);
+            let page = get_body(&app, &cookie, "/ui/insights").await;
+            assert!(page.contains(&format!("<b>{state}</b>")), "{page}");
+            assert!(page.contains(&format!(">{button}</button>")), "{page}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_report_says_what_the_audit_checked_and_took_back() {
+        let core = crate::core::test_support::test_core().await;
+        let before = insights(core.clone()).await;
+        assert!(
+            !before.contains("Checked "),
+            "an audit that never ran was reported"
+        );
+        for detail in [
+            r#"{"audited":7,"passed":6,"undone":1,"kept":0,"unjudged":0}"#,
+            r#"{"audited":5,"passed":3,"undone":0,"kept":2,"unjudged":1}"#,
+        ] {
+            core.store
+                .record_sweep_run(crate::jobs::audit::STAGE, crate::store::now(), "ok", detail)
+                .await
+                .unwrap();
+        }
         let body = insights(core).await;
-        assert!(body.contains("Autonomy is off"), "{body}");
-        assert!(!body.contains("under watch"), "{body}");
+        assert!(
+            body.contains("Checked 12 rewrites in the last day, took back 1, left 2 standing · 1 still to read"),
+            "{body}"
+        );
+        assert!(
+            body.contains("Checking rewrites"),
+            "the sweep table names the stage: {body}"
+        );
+    }
+
+    #[test]
+    fn an_act_the_audit_took_back_says_so_in_the_journal() {
+        use crate::store::actions::{Action, Job, Kind, UndoneBy};
+        let row = |reason: &str| Action {
+            id: "a".into(),
+            at: 0,
+            job: Job::Sleep,
+            kind: Kind::Condense,
+            subject_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+            survivor_id: None,
+            detail: None,
+            evidence_json: "{}".into(),
+            pair_score: None,
+            undone_at: Some(1),
+            undone_by: Some(UndoneBy::Evidence),
+            undone_reason: Some(reason.into()),
+        };
+        let audited = super::action_str(&row(crate::jobs::audit::REASON));
+        assert!(
+            audited
+                .ends_with("taken back by the base's own check: the rewrite no longer passes it"),
+            "{audited}"
+        );
+        assert!(super::action_str(&row("use")).ends_with("taken back on evidence"));
     }
 }

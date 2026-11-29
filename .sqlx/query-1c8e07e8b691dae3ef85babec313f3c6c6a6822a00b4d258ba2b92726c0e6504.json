@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT COUNT(*) FROM decisions WHERE state = 'open'",
+  "query": "SELECT COUNT(*) FROM search_candidates",
   "describe": {
     "columns": [
       {
@@ -17,5 +17,5 @@
       false
     ]
   },
-  "hash": "ec070ee0029f9881687719a9334a32b3c66704220e7185e5fee4696d15eba280"
+  "hash": "1c8e07e8b691dae3ef85babec313f3c6c6a6822a00b4d258ba2b92726c0e6504"
 }

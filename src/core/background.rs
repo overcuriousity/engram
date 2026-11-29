@@ -83,9 +83,7 @@ pub fn periodic_units(core: &crate::core::Core) -> Vec<(crate::store::jobs::Stag
     if core.recommends() {
         out.push((Stage::Context, CONSOLIDATE_TARGET));
     }
-    // `acts_on_corpus()`, not `may_act()` (always true below `full`): burial destroys text,
-    // and `jobs::retract`, which undoes it, is itself gated on `acts_on_corpus()`.
-    if core.reap.enabled && core.evolve.autonomous.acts_on_corpus() && core.decides() {
+    if core.reap.enabled && core.decides() {
         out.push((Stage::Reap, CONSOLIDATE_TARGET));
     }
     // Always: waiting decisions are applied and seated whatever else is switched off.
@@ -512,13 +510,12 @@ mod tests {
     use std::time::Duration;
 
     #[tokio::test]
-    async fn the_reap_sweep_is_armed_only_when_enabled_and_it_may_act() {
+    async fn the_reap_sweep_is_armed_only_when_enabled_with_a_judge() {
         use crate::store::jobs::Stage;
-        let mut core = crate::core::test_support::test_core().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
+        let core = crate::core::test_support::test_core().await;
         assert!(
             periodic_units(&core).iter().any(|(s, _)| *s == Stage::Reap),
-            "on when a judge is configured and the base may act on the corpus"
+            "on when a judge is configured"
         );
         assert_eq!(
             periodic_period(&core, Stage::Reap),
@@ -526,7 +523,6 @@ mod tests {
         );
 
         let mut off = crate::core::test_support::test_core().await;
-        off.evolve.autonomous = crate::config::Autonomy::Full;
         off.reap.enabled = false;
         assert!(
             !periodic_units(&off).iter().any(|(s, _)| *s == Stage::Reap),
@@ -534,7 +530,6 @@ mod tests {
         );
 
         let mut judgeless = crate::core::test_support::test_core().await;
-        judgeless.evolve.autonomous = crate::config::Autonomy::Full;
         judgeless.decides = false;
         assert!(
             !periodic_units(&judgeless)
@@ -543,21 +538,6 @@ mod tests {
             "nothing to judge with, so nothing may be put before a judge"
         );
         assert_eq!(periodic_period(&judgeless, Stage::Reap), None);
-
-        for level in [
-            crate::config::Autonomy::Off,
-            crate::config::Autonomy::Ranking,
-        ] {
-            let mut below = crate::core::test_support::test_core().await;
-            below.evolve.autonomous = level;
-            assert!(
-                !periodic_units(&below)
-                    .iter()
-                    .any(|(s, _)| *s == Stage::Reap),
-                "the one sweep that destroys text needs the same permission as \
-                 the one that undoes it: {level:?}"
-            );
-        }
     }
 
     #[tokio::test]

@@ -78,7 +78,7 @@ pub async fn run(core: &Core, pair_id: &str) -> Result<()> {
         .filter(|d| asked_for_merge(d, by))
         .map(|d| d.id);
     // The model asked while the pair sat above the line, or before it was restricted: a person's
-    // now. The ask is dropped and the pair asked again, where it becomes an ask row.
+    // now. The ask is dropped and the pair asked again, where it is left as restricted.
     if by == DecidedBy::Model && restricted_now(core, &p) {
         tracing::warn!(pair = id, "refused a model's merge on a restricted pair");
         core.store.clear_pair_synthesis(p.id).await?;
@@ -90,7 +90,13 @@ pub async fn run(core: &Core, pair_id: &str) -> Result<()> {
     let Some(Members { members, .. }) = members_of(core, &p, by).await? else {
         return Ok(());
     };
-    write(core, &p, members, &Ask { by, decision }).await
+    let ask = Ask { by, decision };
+    // Marked since the model asked: a merge would hide it behind a rewrite.
+    if by == DecidedBy::Model && members.iter().any(|m| m.protected) {
+        leave_both(core, &p, super::dedupe::PROTECTED, by).await?;
+        return ask.refused(core).await;
+    }
+    write(core, &p, members, &ask).await
 }
 
 /// The tail is `write_merge`, so a model's and a person's merge leave the base in one shape.
@@ -309,7 +315,6 @@ fn prompt_name(c: &Chunk) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Autonomy;
     use crate::core::judging::check::test_support::{judge, not_checks};
     use crate::core::test_support::test_core;
     use crate::infer::fake::ScriptedCompleter;
@@ -358,16 +363,30 @@ mod tests {
             .map(str::to_string)
     }
 
-    /// A pick of `duplicate` short of the act band, answered `duplicate` by a person.
-    async fn a_person_picks_duplicate(core: &mut Core, pair: i64) -> String {
+    /// A row from before the two bands, as the migrator leaves it: a pick of `duplicate` short of
+    /// the act line that a person answered `duplicate`, with `outcome` or still without one, and
+    /// the merge that answer asked for still to be written.
+    async fn answered_duplicate(core: &mut Core, pair: i64, outcome: Option<&str>) -> String {
         deciding(core, "duplicate", 0.7);
         dedupe::run(core, &pair.to_string()).await.unwrap();
         let d = decision(core, pair).await;
-        assert_eq!(d.state, State::Open);
-        crate::core::judging::answer(core, &d.id, Some("duplicate"))
-            .await
-            .unwrap();
+        assert_eq!(d.state, State::Done);
+        // runtime: test-only, a row in a shape only an older base holds.
+        sqlx::query(
+            "UPDATE decisions SET band = 'act', outcome = ?, answered_pick = 'duplicate'
+              WHERE id = ?",
+        )
+        .bind(outcome)
+        .bind(&d.id)
+        .execute(&core.store.pool)
+        .await
+        .unwrap();
+        assert!(core.store.ask_pair_synthesis(pair).await.unwrap());
         d.id
+    }
+
+    async fn a_person_picks_duplicate(core: &mut Core, pair: i64) -> String {
+        answered_duplicate(core, pair, Some("confirmed")).await
     }
 
     #[tokio::test]
@@ -676,24 +695,10 @@ mod tests {
     async fn a_merge_running_before_the_answers_outcome_is_written_still_finds_its_decision() {
         let mut core = test_core().await;
         writing(&mut core, &[POOL]);
-        deciding(&mut core, "duplicate", 0.7);
         let (_ids, pair) = pool_pair(&core).await;
-        dedupe::run(&core, &pair.to_string()).await.unwrap();
-        let d = decision(&core, pair).await;
-        assert_eq!(d.state, State::Open);
-        // As `answer` leaves the row while the pick is carried out: claimed, the pick on it, no
-        // outcome yet. The merge it arms may be taken by an idle worker right here.
-        assert!(
-            core.store
-                .set_decision_state(&d.id, State::Open, State::Done)
-                .await
-                .unwrap()
-        );
-        core.store
-            .set_answered_pick(&d.id, Some("duplicate"))
-            .await
-            .unwrap();
-        core.store.ask_pair_synthesis(pair).await.unwrap();
+        // As an answer left the row while its pick was carried out: the pick on it, no outcome.
+        let id = answered_duplicate(&mut core, pair, None).await;
+        let d = core.store.logged(&id).await.unwrap().unwrap();
 
         run(&core, &pair.to_string()).await.unwrap();
 
@@ -713,7 +718,6 @@ mod tests {
     #[tokio::test]
     async fn a_merge_a_person_asked_for_is_written_past_the_daily_cap() {
         let mut core = test_core().await;
-        core.evolve.autonomous = Autonomy::Full;
         core.evolve.max_actions_per_day = 0;
         writing(&mut core, &[POOL]);
         let (_ids, pair) = pool_pair(&core).await;
@@ -735,7 +739,6 @@ mod tests {
     #[tokio::test]
     async fn a_merge_the_model_asked_for_waits_past_the_daily_cap() {
         let mut core = test_core().await;
-        core.evolve.autonomous = Autonomy::Full;
         core.evolve.max_actions_per_day = 0;
         let w = writing(&mut core, &[POOL]);
         let (_ids, pair) = pool_pair(&core).await;
@@ -782,7 +785,7 @@ mod tests {
         for id in &ids {
             assert!(core.store.get_artifact(id).await.unwrap().in_results());
         }
-        // Asked again, where it lands as an ask row.
+        // Asked again, where it is left as restricted.
         assert_eq!(
             core.store
                 .pairs_to_judge(&dedupe::pair_era(&core), 10)
@@ -1504,5 +1507,59 @@ mod tests {
                 "an original is missing from the lineage"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_note_marked_after_the_model_asked_is_not_merged_away() {
+        let mut core = test_core().await;
+        let w = writing(&mut core, &[POOL]);
+        deciding(&mut core, "duplicate", 0.95);
+        let (ids, pair) = pool_pair(&core).await;
+        dedupe::run(&core, &pair.to_string()).await.unwrap();
+        core.store.set_protected(&ids[0], true).await.unwrap();
+
+        run(&core, &pair.to_string()).await.unwrap();
+
+        assert_eq!(
+            w.calls(),
+            0,
+            "the writer was asked for a merge of a marked note"
+        );
+        let p = core.store.get_pair(pair).await.unwrap();
+        assert!(p.merged_into.is_none());
+        assert_eq!(p.detail.as_deref(), Some(dedupe::PROTECTED));
+        for id in &ids {
+            assert!(core.store.get_artifact(id).await.unwrap().in_results());
+        }
+        assert_eq!(decision(&core, pair).await.outcome, Some(Outcome::Refused));
+    }
+
+    #[tokio::test]
+    async fn a_frozen_base_writes_no_merge_the_model_asked_for() {
+        let mut core = test_core().await;
+        let w = writing(&mut core, &[POOL]);
+        deciding(&mut core, "duplicate", 0.95);
+        let (_ids, pair) = pool_pair(&core).await;
+        dedupe::run(&core, &pair.to_string()).await.unwrap();
+        core.set_frozen(true).await.unwrap();
+
+        run(&core, &pair.to_string()).await.unwrap();
+        assert_eq!(w.calls(), 0);
+        let p = core.store.get_pair(pair).await.unwrap();
+        assert!(
+            p.merged_into.is_none() && p.synthesis_asked,
+            "the ask stands"
+        );
+
+        core.set_frozen(false).await.unwrap();
+        run(&core, &pair.to_string()).await.unwrap();
+        assert!(
+            core.store
+                .get_pair(pair)
+                .await
+                .unwrap()
+                .merged_into
+                .is_some()
+        );
     }
 }

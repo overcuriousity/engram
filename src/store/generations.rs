@@ -366,38 +366,19 @@ pub async fn ensure_generation(
 /// How a boot tells an edited file from an unchanged one.
 const FILE_PARAMS_SEEN: &str = "evolve.file_params";
 
-/// Whether the loop chose this generation: a `run_id`, or a parent and a prediction (lived
-/// adoption). A model change copies its parent's params, so the question passes to the parent.
-async fn loop_moved(store: &Store, g: &Generation) -> Result<bool> {
-    let mut g = g.clone();
-    while g.run_id.is_none()
-        && g.predicted.is_none()
-        && let Some(parent_id) = g.parent_id.clone()
-        && let Some(parent) = store.generation(&parent_id).await?
-        && parent.params == g.params
-        && (parent.embed_recipe != g.embed_recipe || parent.chat_model != g.chat_model)
-    {
-        g = parent;
-    }
-    Ok(g.run_id.is_some() || (g.parent_id.is_some() && g.predicted.is_some()))
-}
-
-/// The file wins if edited since the last boot, or if autonomy is off and the loop moved the
-/// live generation; otherwise the live generation wins.
+/// The file wins if edited since the last boot; otherwise the live generation wins.
 pub async fn boot_generation(
     store: &Store,
     file: GenerationParams,
     embed_recipe: &str,
     chat_model: &str,
-    autonomous: bool,
 ) -> Result<Generation> {
     let seen: Option<GenerationParams> = match store.meta_get(FILE_PARAMS_SEEN).await? {
         Some(s) => Some(from_json(&s)?),
         None => None,
     };
     let mut live = ensure_generation(store, file, embed_recipe, chat_model).await?;
-    let file_wins = seen != Some(file) || (!autonomous && loop_moved(store, &live).await?);
-    if live.params != file && file_wins {
+    if live.params != file && seen != Some(file) {
         tracing::info!(
             recency_weight = file.recency_weight,
             per_source_cap = ?file.per_source_cap,
@@ -707,10 +688,10 @@ mod tests {
         }
     }
 
-    async fn moved_by_the_loop(autonomous: bool) -> (Store, String) {
+    async fn moved_by_the_loop() -> (Store, String) {
         let store = Store::memory().await.unwrap();
         let file = p(0.05, Some(3));
-        let first = boot_generation(&store, file, "recipe-a", "qwen", autonomous)
+        let first = boot_generation(&store, file, "recipe-a", "qwen")
             .await
             .unwrap();
         let mut adopted = sample();
@@ -727,8 +708,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_generation_the_loop_adopted_survives_a_restart() {
-        let (store, adopted) = moved_by_the_loop(true).await;
-        let g = boot_generation(&store, p(0.05, Some(3)), "recipe-a", "qwen", true)
+        let (store, adopted) = moved_by_the_loop().await;
+        let g = boot_generation(&store, p(0.05, Some(3)), "recipe-a", "qwen")
             .await
             .unwrap();
         assert_eq!(g.id, adopted);
@@ -741,8 +722,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_edited_file_wins_over_what_the_loop_adopted() {
-        let (store, adopted) = moved_by_the_loop(true).await;
-        let g = boot_generation(&store, p(0.0, Some(3)), "recipe-a", "qwen", true)
+        let (store, adopted) = moved_by_the_loop().await;
+        let g = boot_generation(&store, p(0.0, Some(3)), "recipe-a", "qwen")
             .await
             .unwrap();
         assert_ne!(g.id, adopted);
@@ -759,62 +740,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn switching_autonomy_off_returns_the_base_to_the_file() {
-        let (store, adopted) = moved_by_the_loop(true).await;
-        let g = boot_generation(&store, p(0.05, Some(3)), "recipe-a", "qwen", false)
-            .await
-            .unwrap();
-        assert_ne!(g.id, adopted);
-        assert_eq!(
-            g.params,
-            p(0.05, Some(3)),
-            "off leaves today's behaviour exactly"
-        );
-    }
-
-    #[tokio::test]
-    async fn switching_autonomy_off_returns_the_base_to_the_file_after_a_lived_adoption() {
+    async fn a_lived_adoption_survives_a_restart() {
         let store = Store::memory().await.unwrap();
         let file = p(0.05, Some(3));
-        let first = boot_generation(&store, file, "recipe-a", "qwen", true)
-            .await
-            .unwrap();
-        let mut adopted = sample();
-        adopted.parent_id = Some(first.id);
-        adopted.params = p(0.25, Some(3));
-        adopted.embed_recipe = "recipe-a".into();
-        let id = store
-            .adopt_generation_lived(&adopted, 0.62)
-            .await
-            .unwrap()
-            .expect("the parent is live");
-        assert!(
-            store
-                .generation(&id)
-                .await
-                .unwrap()
-                .unwrap()
-                .run_id
-                .is_none(),
-            "a lived adoption names no run, which is the whole trap"
-        );
-
-        let g = boot_generation(&store, file, "recipe-a", "qwen", false)
-            .await
-            .unwrap();
-        assert_ne!(g.id, id);
-        assert_eq!(
-            g.params,
-            p(0.05, Some(3)),
-            "off is the way back to the file for every knob the loop moved"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_lived_adoption_survives_a_restart_with_autonomy_on() {
-        let store = Store::memory().await.unwrap();
-        let file = p(0.05, Some(3));
-        let first = boot_generation(&store, file, "recipe-a", "qwen", true)
+        let first = boot_generation(&store, file, "recipe-a", "qwen")
             .await
             .unwrap();
         let mut adopted = sample();
@@ -827,19 +756,18 @@ mod tests {
             .unwrap()
             .expect("the parent is live");
 
-        let g = boot_generation(&store, file, "recipe-a", "qwen", true)
+        let g = boot_generation(&store, file, "recipe-a", "qwen")
             .await
             .unwrap();
         assert_eq!(g.id, id, "the base serves what it adopted");
     }
 
     #[tokio::test]
-    async fn switching_autonomy_off_does_not_revert_what_a_person_set() {
-        // A person's restated settings must survive autonomy off; a reopen can hand stale file
-        // params, since the process-wide `Config` is loaded once at boot.
+    async fn a_reopen_does_not_revert_what_a_person_set() {
+        // A reopen can hand stale file params: the process-wide `Config` is loaded once at boot.
         let store = Store::memory().await.unwrap();
         let file = p(0.05, Some(3));
-        let first = boot_generation(&store, file, "recipe-a", "qwen", false)
+        let first = boot_generation(&store, file, "recipe-a", "qwen")
             .await
             .unwrap();
         let applied = restate_generation(&store, &first, p(0.25, Some(3)))
@@ -851,7 +779,7 @@ mod tests {
         );
 
         // The file the reopened core is built from is the stale one.
-        let g = boot_generation(&store, file, "recipe-a", "qwen", false)
+        let g = boot_generation(&store, file, "recipe-a", "qwen")
             .await
             .unwrap();
         assert_eq!(g.id, applied.id, "the restatement survives the reopen");
@@ -860,11 +788,11 @@ mod tests {
 
     #[tokio::test]
     async fn an_unchanged_boot_mints_nothing() {
-        let (store, adopted) = moved_by_the_loop(true).await;
-        boot_generation(&store, p(0.05, Some(3)), "recipe-a", "qwen", true)
+        let (store, adopted) = moved_by_the_loop().await;
+        boot_generation(&store, p(0.05, Some(3)), "recipe-a", "qwen")
             .await
             .unwrap();
-        boot_generation(&store, p(0.05, Some(3)), "recipe-a", "qwen", true)
+        boot_generation(&store, p(0.05, Some(3)), "recipe-a", "qwen")
             .await
             .unwrap();
         let n: i64 = sqlx::query_scalar!("SELECT COUNT(*) FROM generations")
@@ -876,35 +804,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn switching_autonomy_off_after_a_model_change_still_returns_the_base_to_the_file() {
-        let (store, _) = moved_by_the_loop(true).await;
-        let era = boot_generation(&store, p(0.05, Some(3)), "recipe-b", "qwen", true)
-            .await
-            .unwrap();
-        assert!(era.run_id.is_none() && era.predicted.is_none());
-        assert_eq!(era.params, p(0.25, Some(3)));
-
-        let g = boot_generation(&store, p(0.05, Some(3)), "recipe-b", "qwen", false)
-            .await
-            .unwrap();
-        assert_eq!(
-            g.params,
-            p(0.05, Some(3)),
-            "the loop's knobs outlived the switch that is the way back to the file"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_persons_setting_carried_across_a_model_change_survives_autonomy_off() {
+    async fn a_persons_setting_is_carried_across_a_model_change() {
         let store = Store::memory().await.unwrap();
         let file = p(0.05, Some(3));
-        let first = boot_generation(&store, file, "recipe-a", "qwen", false)
+        let first = boot_generation(&store, file, "recipe-a", "qwen")
             .await
             .unwrap();
         restate_generation(&store, &first, p(0.25, Some(3)))
             .await
             .unwrap();
-        let g = boot_generation(&store, file, "recipe-b", "qwen", false)
+        let g = boot_generation(&store, file, "recipe-b", "qwen")
             .await
             .unwrap();
         assert_eq!(g.embed_recipe, "recipe-b");
@@ -913,7 +822,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_revert_or_an_adoption_over_a_generation_no_longer_live_changes_nothing() {
-        let (store, adopted) = moved_by_the_loop(true).await;
+        let (store, adopted) = moved_by_the_loop().await;
         let watched = store.generation(&adopted).await.unwrap().unwrap();
         let applied = restate_generation(&store, &watched, p(0.5, Some(3)))
             .await
@@ -955,8 +864,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_era_starts_from_the_live_parameters_not_the_files() {
-        let (store, _) = moved_by_the_loop(true).await;
-        let g = boot_generation(&store, p(0.05, Some(3)), "recipe-b", "qwen", true)
+        let (store, _) = moved_by_the_loop().await;
+        let g = boot_generation(&store, p(0.05, Some(3)), "recipe-b", "qwen")
             .await
             .unwrap();
         assert_eq!(g.embed_recipe, "recipe-b");

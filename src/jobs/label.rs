@@ -1,6 +1,6 @@
 //! `Stage::Label`: each candidate of a recorded search is asked alone, "would this note help someone
 //! who searched for …?". Labels are stored in their own table; they are not decisions (no band, no
-//! log, no Unsure row) and never the person's verdict.
+//! log) and never the person's verdict.
 
 use crate::core::Core;
 use crate::core::judging::catalogue::answers_query;

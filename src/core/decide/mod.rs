@@ -1859,7 +1859,6 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn decides_settled_line_rises_when_settled_verdicts_are_judged_wrong() {
         let mut core = three_base().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
         deciding(&mut core, marked(0.81));
         judged_thirty(&mut core, 3).await;
 
@@ -1886,7 +1885,6 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn split_at_is_never_moved() {
         let mut core = three_base().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
         deciding(&mut core, marked(0.81));
         // Every settled verdict right, every split wrong, every held one "nothing here".
         judged_thirty(&mut core, 0).await;
@@ -1914,8 +1912,7 @@ pub(crate) mod tests {
     async fn the_bearing_line_comes_down_when_weak_decisions_were_judged_right() {
         use crate::store::asks::AskVerdict::{Right, Wrong};
         use crate::store::decisions::test_support::judged_weak;
-        let mut core = three_base().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
+        let core = three_base().await;
         let decider = core.decider.model().to_string();
         for i in 0..31 {
             judged_weak(&core.store, &decider, "split", false, i < 4, Right).await;
@@ -1927,8 +1924,7 @@ pub(crate) mod tests {
         assert_eq!(m.reason, "4 of 31 weak held a note that answered");
 
         // Wrong verdicts say nothing about where the line stands.
-        let mut core = three_base().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
+        let core = three_base().await;
         for i in 0..31 {
             let v = if i < 4 { Wrong } else { Right };
             judged_weak(&core.store, &decider, "split", false, i < 4, v).await;

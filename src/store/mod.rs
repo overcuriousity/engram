@@ -127,7 +127,7 @@ impl Store {
         let mut missing = missing_columns(&self.pool, SCHEMA).await?;
         // Columns safe to add in place: their default (or NULL) is true of every existing row.
         // Named one by one; any other missing column still refuses.
-        const ADDITIVE: [(&str, &str, &str); 37] = [
+        const ADDITIVE: [(&str, &str, &str); 39] = [
             (
                 "artifacts",
                 "trashed_at",
@@ -328,6 +328,18 @@ impl Store {
                 "weak",
                 "ALTER TABLE decide_events ADD COLUMN weak INTEGER NOT NULL DEFAULT 0",
             ),
+            // 0: nobody had marked a note before there was a mark.
+            (
+                "artifacts",
+                "protected",
+                "ALTER TABLE artifacts ADD COLUMN protected INTEGER NOT NULL DEFAULT 0",
+            ),
+            // NULL: never audited, so every rewrite standing is due once.
+            (
+                "artifacts",
+                "audited_era",
+                "ALTER TABLE artifacts ADD COLUMN audited_era TEXT",
+            ),
         ];
         apply_additive(&self.pool, &ADDITIVE, &mut missing).await?;
 
@@ -373,7 +385,27 @@ impl Store {
             self.meta_set(JOURNAL_RETIRED, "1").await?;
         }
 
-        Ok(())
+        self.retire_ask_band().await
+    }
+
+    /// A row from when the base asked a person becomes one of the two bands: answered, an act
+    /// carried out; unanswered, left and marked so its subject is nominated afresh. Run at every
+    /// open, since a base may come back from an older binary.
+    async fn retire_ask_band(&self) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query!(
+            "UPDATE decisions SET band = 'act', state = 'done'
+              WHERE band = 'ask' AND (answered_pick IS NOT NULL OR outcome IS NOT NULL)"
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query!(
+            "UPDATE decisions SET band = 'leave', state = 'done', reason = 'asked_again'
+              WHERE band = 'ask'"
+        )
+        .execute(&mut *tx)
+        .await?;
+        Ok(tx.commit().await?)
     }
 
     /// Builds its own in-memory control database too.
@@ -794,6 +826,256 @@ mod tests {
             before.iter().any(|(_, n)| n == "artifacts"),
             "the schema must actually have been applied"
         );
+    }
+
+    /// A decision row as a base from before the two bands holds it. The pair question's subject
+    /// is `subject`; a reap question's is the note.
+    async fn legacy_decision(
+        store: &Store,
+        id: &str,
+        subject: &str,
+        (band, state): (&str, &str),
+        reason: Option<&str>,
+        outcome: Option<&str>,
+        answered_pick: Option<&str>,
+    ) {
+        // runtime: test-only rows in shapes the store no longer writes.
+        sqlx::query(
+            "INSERT INTO decisions
+               (id, question_id, question_version, model, era, subject_kind, subject_a, rev_a,
+                rev_b, answer, top, pick, band, reason, state, outcome, outcome_at, answered_pick,
+                decided_at, opened_at)
+             VALUES (?1, 'pair_relation', 1, 'm', 'm/v1', 'pair', ?2, 0, 0, '{}', 0.8, 'duplicate',
+                     ?3, ?4, ?5, ?6, 5, ?7, 1, 2)",
+        )
+        .bind(id)
+        .bind(subject)
+        .bind(band)
+        .bind(reason)
+        .bind(state)
+        .bind(outcome)
+        .bind(answered_pick)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_base_that_asked_a_person_is_rewritten_into_two_bands_and_reads() {
+        use crate::core::judging::band::{Band, Thresholds};
+        use crate::store::artifacts::NewArtifact;
+        use crate::store::decision_log::{Outcome, State};
+        let store = Store::memory().await.unwrap();
+        // A pending pair whose only decision is an ask nobody answered.
+        let src = store.insert_corpus("x", "web", None).await.unwrap();
+        let made = store
+            .insert_artifacts(
+                &src.id,
+                &[
+                    NewArtifact {
+                        text: "one".into(),
+                        ..Default::default()
+                    },
+                    NewArtifact {
+                        ordinal: 1,
+                        text: "two".into(),
+                        ..Default::default()
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        store
+            .record_pair(&made[0].id, &made[1].id, 0.91)
+            .await
+            .unwrap();
+        let pair = store.pairs_to_judge("m/v1", 10).await.unwrap()[0].id;
+        let pair = pair.to_string();
+
+        // (id, subject, band and state, reason, outcome, answered pick).
+        type Shape<'a> = (
+            &'static str,
+            &'a str,
+            (&'static str, &'static str),
+            Option<&'static str>,
+            Option<&'static str>,
+            Option<&'static str>,
+        );
+        let never_answered: [Shape; 7] = [
+            ("waiting", &pair, ("ask", "waiting"), None, None, None),
+            (
+                "demoted",
+                "p2",
+                ("ask", "waiting"),
+                Some("restricted"),
+                None,
+                None,
+            ),
+            (
+                "refused",
+                "p3",
+                ("ask", "waiting"),
+                Some("rescue_refused"),
+                None,
+                None,
+            ),
+            ("open", "p4", ("ask", "open"), None, None, None),
+            ("lapsed", "p5", ("ask", "lapsed"), None, None, None),
+            ("left", "p6", ("ask", "done"), None, None, None),
+            (
+                "changed",
+                "p7",
+                ("ask", "done"),
+                Some("changed"),
+                None,
+                None,
+            ),
+        ];
+        let answered: [Shape; 5] = [
+            (
+                "confirmed",
+                "p8",
+                ("ask", "done"),
+                None,
+                Some("confirmed"),
+                Some("duplicate"),
+            ),
+            (
+                "corrected",
+                "p9",
+                ("ask", "done"),
+                None,
+                Some("corrected"),
+                Some("distinct"),
+            ),
+            (
+                "undone",
+                "p10",
+                ("ask", "done"),
+                None,
+                Some("undone"),
+                Some("duplicate"),
+            ),
+            (
+                "midway",
+                "p11",
+                ("ask", "done"),
+                None,
+                None,
+                Some("duplicate"),
+            ),
+            (
+                "again",
+                "p12",
+                ("ask", "done"),
+                Some("asked_again"),
+                Some("confirmed"),
+                Some("yes"),
+            ),
+        ];
+        let untouched: [Shape; 3] = [
+            ("kept", "p13", ("act", "done"), None, Some("kept"), None),
+            (
+                "sure",
+                "p14",
+                ("act", "waiting"),
+                Some("unsettled"),
+                None,
+                None,
+            ),
+            (
+                "weak",
+                "p15",
+                ("leave", "done"),
+                Some("too_long"),
+                None,
+                None,
+            ),
+        ];
+        for (id, subject, at, reason, outcome, pick) in
+            never_answered.iter().chain(&answered).chain(&untouched)
+        {
+            legacy_decision(&store, id, subject, *at, *reason, *outcome, *pick).await;
+        }
+        // runtime: test-only rows as the ask line's tuner wrote them: a move and a hold.
+        sqlx::query(
+            "INSERT INTO decision_thresholds
+               (question_id, era, act_at, ask_at, reason, moved_at, act_moved, ask_moved, held)
+             VALUES ('pair_relation', 'm/v1', 0.92, 0.66, 'moved', 0, 1, 1, 0),
+                    ('pair_relation', 'm/v1', 0.92, 0.90, 'held', 0, 0, 1, 1)",
+        )
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        assert!(
+            store.logged("open").await.is_err(),
+            "the shapes above are the ones this binary cannot read"
+        );
+        assert!(store.pairs_to_judge("m/v1", 10).await.unwrap().is_empty());
+
+        // Twice: the second finds nothing to do.
+        for _ in 0..2 {
+            store.migrate().await.unwrap();
+            for (id, ..) in never_answered {
+                let d = store.logged(id).await.unwrap().unwrap();
+                assert_eq!(
+                    (d.band, d.state, d.reason.as_deref(), d.outcome),
+                    (Band::Leave, State::Done, Some("asked_again"), None),
+                    "{id}"
+                );
+                assert_eq!(d.answered_pick, None, "{id}");
+            }
+            for (id, _, _, reason, outcome, pick) in answered {
+                let d = store.logged(id).await.unwrap().unwrap();
+                assert_eq!((d.band, d.state), (Band::Act, State::Done), "{id}");
+                assert_eq!(
+                    (d.reason.as_deref(), d.answered_pick.as_deref()),
+                    (reason, pick),
+                    "{id}"
+                );
+                assert_eq!(d.outcome, outcome.and_then(Outcome::parse), "{id}");
+            }
+            for (id, _, (band, state), reason, ..) in untouched {
+                let d = store.logged(id).await.unwrap().unwrap();
+                assert_eq!(
+                    (d.band.as_str(), d.state.as_str(), d.reason.as_deref()),
+                    (band, state, reason),
+                    "{id}"
+                );
+            }
+            // runtime: test-only count over values no compiled query names any more.
+            let stale: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM decisions
+                  WHERE band = 'ask' OR state IN ('open', 'lapsed')",
+            )
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+            assert_eq!(stale, 0);
+        }
+        // The pair whose question nobody answered is nominated afresh; one settled otherwise
+        // would not be.
+        let again = store.pairs_to_judge("m/v1", 10).await.unwrap();
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].id.to_string(), pair);
+        // The tuner's rows stay: the move is the line in force, the hold is ignored as before.
+        assert_eq!(
+            store
+                .thresholds_in_force("pair_relation", "m/v1")
+                .await
+                .unwrap(),
+            Some(Thresholds {
+                act_at: 0.92,
+                ask_at: 0.66
+            })
+        );
+        assert_eq!(store.threshold_moves(10).await.unwrap().len(), 1);
+        // What a person answered still counts for the line beside the model's kept act.
+        let r = store
+            .act_record("pair_relation", "m/v1", 0.90, 0.92)
+            .await
+            .unwrap();
+        assert_eq!((r.acted, r.undone), (5, 2));
     }
 
     #[tokio::test]

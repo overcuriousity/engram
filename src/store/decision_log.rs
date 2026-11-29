@@ -7,27 +7,21 @@ use crate::error::Result;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Waiting,
-    Open,
     Done,
-    Lapsed,
 }
 
 impl State {
     pub fn as_str(self) -> &'static str {
         match self {
             State::Waiting => "waiting",
-            State::Open => "open",
             State::Done => "done",
-            State::Lapsed => "lapsed",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "waiting" => State::Waiting,
-            "open" => State::Open,
             "done" => State::Done,
-            "lapsed" => State::Lapsed,
             _ => return None,
         })
     }
@@ -68,7 +62,6 @@ impl Outcome {
 fn parse_band(s: &str) -> Option<Band> {
     Some(match s {
         "act" => Band::Act,
-        "ask" => Band::Ask,
         "leave" => Band::Leave,
         _ => return None,
     })
@@ -189,22 +182,13 @@ pub struct ThresholdMove {
 /// What a question's line rests on since it last moved, in one era.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ActRecord {
-    /// Model acts whose window closed or that were undone, and Unsure rows a person answered.
+    /// Model acts whose window closed or that were undone, and rows a person once answered.
     pub acted: usize,
     /// Of those, undone acts, corrected answers, and answers whose action was undone since.
     pub undone: usize,
-    /// Ask rows waiting or open now: the band a lower line would act on. Not an act demoted to
-    /// an ask, which was over the line already.
-    pub asks_open: usize,
-}
-
-/// What the ask band did since the line last moved, and what it holds now.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct AskRecord {
-    pub lapsed_since_move: usize,
-    pub answered_since_move: usize,
-    pub open: usize,
-    pub waiting: usize,
+    /// Reads left a step or less under the line whose swapped read did not disagree: what a
+    /// lower line would act on. Not one left for a reason no line changes.
+    pub near_misses: usize,
 }
 
 /// One column list for every read of a whole row, checked at compile time: `tail` is a literal.
@@ -323,19 +307,6 @@ impl Store {
         Ok(())
     }
 
-    /// A person's pick, on the row before it is carried out: what carrying it out arms (a merge)
-    /// may run before the outcome is written, and must find whose ask it is. `None` takes it back.
-    pub async fn set_answered_pick(&self, id: &str, pick: Option<&str>) -> Result<()> {
-        sqlx::query!(
-            "UPDATE decisions SET answered_pick = ? WHERE id = ?",
-            pick,
-            id
-        )
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
     pub async fn link_decision_actions(&self, id: &str, action_ids: &[String]) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         for a in action_ids {
@@ -375,30 +346,13 @@ impl Store {
         Ok(())
     }
 
-    /// A waiting act becomes a waiting ask with `reason`. False: it was not a waiting act.
+    /// A waiting act is left, done, with `reason`. False: it was not a waiting act.
     pub async fn demote_decision(&self, id: &str, reason: &str) -> Result<bool> {
         Ok(sqlx::query!(
-            "UPDATE decisions SET band = 'ask', reason = ?
+            "UPDATE decisions SET band = 'leave', state = 'done', reason = ?
               WHERE id = ? AND band = 'act' AND state = 'waiting'",
             reason,
             id
-        )
-        .execute(&self.pool)
-        .await?
-        .rows_affected()
-            == 1)
-    }
-
-    /// A waiting ask takes an open row if fewer than `max` are open, in one statement so two
-    /// workers cannot both take the last. False: no seat, or it was no longer waiting.
-    pub async fn seat_ask(&self, id: &str, max: i64) -> Result<bool> {
-        Ok(sqlx::query!(
-            "UPDATE decisions SET state = 'open', opened_at = ?
-              WHERE id = ? AND band = 'ask' AND state = 'waiting'
-                AND (SELECT COUNT(*) FROM decisions WHERE state = 'open') < ?",
-            now(),
-            id,
-            max
         )
         .execute(&self.pool)
         .await?
@@ -483,20 +437,6 @@ impl Store {
             == 1)
     }
 
-    /// An ask row, seated or waiting for a seat, whose subject is no longer what was asked about:
-    /// done with reason `changed` and no outcome, so it counts as neither answered nor lapsed.
-    pub async fn close_changed_ask(&self, id: &str) -> Result<bool> {
-        Ok(sqlx::query!(
-            "UPDATE decisions SET state = 'done', reason = 'changed'
-              WHERE id = ? AND band = 'ask' AND state IN ('open', 'waiting')",
-            id
-        )
-        .execute(&self.pool)
-        .await?
-        .rows_affected()
-            == 1)
-    }
-
     /// Band act, waiting and settled, highest top first.
     pub async fn waiting_acts(&self, limit: i64) -> Result<Vec<Logged>> {
         self.waiting_acts_but(&[], limit).await
@@ -519,58 +459,9 @@ impl Store {
         )
     }
 
-    /// Band ask, waiting for a seat, highest top first.
-    pub async fn waiting_asks(&self, limit: i64) -> Result<Vec<Logged>> {
-        read_all(
-            logged_rows!(
-                "WHERE band = 'ask' AND state = 'waiting' ORDER BY top DESC, id LIMIT ?",
-                limit
-            )
-            .fetch_all(&self.pool)
-            .await?,
-        )
-    }
-
-    pub async fn open_asks(&self, limit: i64) -> Result<Vec<Logged>> {
-        read_all(
-            logged_rows!("WHERE state = 'open' ORDER BY top DESC, id LIMIT ?", limit)
-                .fetch_all(&self.pool)
-                .await?,
-        )
-    }
-
-    pub async fn open_ask_count(&self) -> Result<i64> {
-        Ok(
-            sqlx::query_scalar!("SELECT COUNT(*) FROM decisions WHERE state = 'open'")
-                .fetch_one(&self.pool)
-                .await?,
-        )
-    }
-
-    /// Open rows of the questions in `shown`: what a count may promise the list will show, without
-    /// drawing the list.
-    pub async fn open_ask_count_of(&self, shown: &[&str]) -> Result<i64> {
-        let shown = serde_json::json!(shown).to_string();
-        Ok(sqlx::query_scalar!(
-            r#"SELECT COUNT(*) AS "n!: i64" FROM decisions
-                WHERE state = 'open' AND question_id IN (SELECT value FROM json_each(?))"#,
-            shown
-        )
-        .fetch_one(&self.pool)
-        .await?)
-    }
-
-    /// Asks with no seat yet.
-    pub async fn waiting_ask_count(&self) -> Result<i64> {
-        Ok(sqlx::query_scalar!(
-            "SELECT COUNT(*) FROM decisions WHERE band = 'ask' AND state = 'waiting'"
-        )
-        .fetch_one(&self.pool)
-        .await?)
-    }
-
-    /// Whether a person answered `reap_worth` "yes" about this note as it is, in any era, and did not
-    /// ask again since: a model's pick never buries it.
+    /// Whether a person once answered `reap_worth` "yes" about this note as it is, in any era, and
+    /// did not ask again since: a model's pick never buries it. Only rows from before the two
+    /// bands carry a person's answer.
     pub async fn person_found_valuable(
         &self,
         id: &str,
@@ -590,70 +481,6 @@ impl Store {
         .fetch_optional(&self.pool)
         .await?
         .is_some())
-    }
-
-    /// Confirmed or corrected with no journal row, newest first; a reason of `asked_again` leaves the list.
-    pub async fn answered_without_action(&self, limit: i64) -> Result<Vec<Logged>> {
-        read_all(
-            logged_rows!(
-                "WHERE outcome IN ('confirmed', 'corrected')
-               AND reason IS NOT 'asked_again'
-               AND NOT EXISTS (SELECT 1 FROM decision_actions WHERE decision_id = decisions.id)
-             ORDER BY outcome_at DESC, id DESC LIMIT ?",
-                limit
-            )
-            .fetch_all(&self.pool)
-            .await?,
-        )
-    }
-
-    /// Takes a row off `answered_without_action`'s list, by that list's own predicate, for the one
-    /// caller that asks it again. False: it is not listed (any more), so a second press does nothing.
-    pub async fn claim_ask_again(&self, id: &str) -> Result<bool> {
-        Ok(sqlx::query!(
-            "UPDATE decisions SET reason = 'asked_again'
-              WHERE id = ? AND outcome IN ('confirmed', 'corrected')
-                AND reason IS NOT 'asked_again'
-                AND NOT EXISTS (SELECT 1 FROM decision_actions WHERE decision_id = decisions.id)",
-            id
-        )
-        .execute(&self.pool)
-        .await?
-        .rows_affected()
-            == 1)
-    }
-
-    /// `claim_ask_again` taken back when the subject could not be put back: listed again, with the
-    /// reason it had.
-    pub async fn release_ask_again(&self, id: &str, reason: Option<&str>) -> Result<()> {
-        sqlx::query!(
-            "UPDATE decisions SET reason = ? WHERE id = ? AND reason = 'asked_again'",
-            reason,
-            id
-        )
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    /// `close_changed_ask` taken back when the subject could not be put back: the row is seated or
-    /// waiting as it was, with the reason it had, and the next sweep tries again.
-    pub async fn restore_changed_ask(
-        &self,
-        id: &str,
-        to: State,
-        reason: Option<&str>,
-    ) -> Result<()> {
-        sqlx::query!(
-            "UPDATE decisions SET state = ?, reason = ?
-              WHERE id = ? AND band = 'ask' AND state = 'done' AND reason = 'changed'",
-            to.as_str(),
-            reason,
-            id
-        )
-        .execute(&self.pool)
-        .await?;
-        Ok(())
     }
 
     /// Queued or running units of `stage` the queue will still run: one at the retry ceiling waits
@@ -691,20 +518,6 @@ impl Store {
         .await?)
     }
 
-    /// Open to lapsed, stamped in `outcome_at` (the outcome stays empty) so the tuner can tell
-    /// when. The days run from when the row was seated: one that waited for a seat was not shown.
-    pub async fn lapse_asks(&self, older_than: i64) -> Result<u64> {
-        Ok(sqlx::query!(
-            "UPDATE decisions SET state = 'lapsed', outcome_at = ?
-              WHERE state = 'open' AND COALESCE(opened_at, decided_at) < ?",
-            now(),
-            older_than
-        )
-        .execute(&self.pool)
-        .await?
-        .rows_affected())
-    }
-
     /// Done act decisions with no outcome whose newest action is older than `older_than`
     /// become kept: the window runs from the act, not from the decision, which may have waited.
     pub async fn close_outcome_windows(&self, older_than: i64) -> Result<u64> {
@@ -724,7 +537,7 @@ impl Store {
 
     /// Armed judging only: an after-write check (`subject_kind = 'write'`) and the gate before a
     /// pursuit is written (`'pursuit'`) ride on a writer unit, which the queue already paces. A
-    /// `too_long` leave and a rescue handed to a person made no call and are not counted.
+    /// `too_long` leave made no call and is not counted, nor a legacy `rescue_refused` row.
     pub async fn decided_since(&self, at: i64) -> Result<i64> {
         Ok(sqlx::query_scalar!(
             "SELECT COUNT(*) FROM decisions
@@ -749,8 +562,8 @@ impl Store {
         .collect())
     }
 
-    /// The tuner's newest line. A hold moved nothing and is not one: where no line ever moved,
-    /// the file's stays in force.
+    /// The tuner's newest line. A legacy hold (`held`) moved nothing and is not one: where no line
+    /// ever moved, the file's stays in force.
     pub async fn thresholds_in_force(
         &self,
         question_id: &str,
@@ -770,7 +583,7 @@ impl Store {
         }))
     }
 
-    /// Both lines, as set by hand or by a test.
+    /// A question's lines from here on; its evidence starts over at this row.
     pub async fn move_thresholds(
         &self,
         question_id: &str,
@@ -778,73 +591,22 @@ impl Store {
         t: Thresholds,
         reason: &str,
     ) -> Result<()> {
-        self.record_move(question_id, era, t, (true, true), false, reason)
-            .await
-    }
-
-    /// The ask line stays at `t`, which lapses could not raise, and its evidence starts over all
-    /// the same: counted again, the same lapses would keep it from ever coming down. Not a move.
-    pub async fn hold_ask_line(
-        &self,
-        question_id: &str,
-        era: &str,
-        t: Thresholds,
-        reason: &str,
-    ) -> Result<()> {
-        self.record_move(question_id, era, t, (false, true), true, reason)
-            .await
-    }
-
-    /// The tuner's move from `from` to `to`; each line that changed starts its evidence over.
-    pub async fn move_lines(
-        &self,
-        question_id: &str,
-        era: &str,
-        from: Thresholds,
-        to: Thresholds,
-        reason: &str,
-    ) -> Result<()> {
-        let changed = |a: f64, b: f64| (a - b).abs() > 1e-9;
-        let moved = (
-            changed(from.act_at, to.act_at),
-            changed(from.ask_at, to.ask_at),
-        );
-        self.record_move(question_id, era, to, moved, false, reason)
-            .await
-    }
-
-    /// `act_moved` and `ask_moved` say whose evidence starts over at this row; `held` that no
-    /// line moved.
-    async fn record_move(
-        &self,
-        question_id: &str,
-        era: &str,
-        t: Thresholds,
-        (act_moved, ask_moved): (bool, bool),
-        held: bool,
-        reason: &str,
-    ) -> Result<()> {
         sqlx::query!(
-            "INSERT INTO decision_thresholds
-               (question_id, era, act_at, ask_at, reason, moved_at, act_moved, ask_moved, held)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO decision_thresholds (question_id, era, act_at, ask_at, reason, moved_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
             question_id,
             era,
             t.act_at,
             t.ask_at,
             reason,
-            now(),
-            act_moved,
-            ask_moved,
-            held
+            now()
         )
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
-    /// The newest move of a question's line in this era; a row that only held the ask line is
-    /// not one.
+    /// The newest move of a question's line in this era; a legacy hold is not one.
     pub async fn last_threshold_move(
         &self,
         question_id: &str,
@@ -861,87 +623,61 @@ impl Store {
         .await?)
     }
 
-    /// When the act line (`ask` false) or the ask line last moved, or the ask line was last held
-    /// (`hold_ask_line`), else 0: what was decided before stands for the line before.
-    pub(crate) async fn moved_at(&self, question_id: &str, era: &str, ask: bool) -> Result<i64> {
+    /// When the act line last moved, else 0: what was decided before stands for the line before.
+    /// A legacy row that moved or held only the ask line (`act_moved` 0) is not a move.
+    pub(crate) async fn moved_at(&self, question_id: &str, era: &str) -> Result<i64> {
         Ok(sqlx::query_scalar!(
             r#"SELECT COALESCE(MAX(moved_at), 0) AS "at!: i64" FROM decision_thresholds
-                WHERE question_id = ? AND era = ?
-                  AND CASE WHEN ? THEN ask_moved ELSE act_moved END = 1"#,
+                WHERE question_id = ? AND era = ? AND act_moved = 1"#,
             question_id,
-            era,
-            ask
+            era
         )
         .fetch_one(&self.pool)
         .await?)
     }
 
-    /// Since the act line last moved: model acts kept or undone and answered Unsure rows, a
-    /// correction or a later undo counting as undone, a merge once however many rows it wrote. No
-    /// refused act, check or pursuit gate. `asks_open` leaves out acts that were put to a person.
-    pub async fn act_record(&self, question_id: &str, era: &str) -> Result<ActRecord> {
-        let since = self.moved_at(question_id, era, false).await?;
+    /// Since the act line last moved: acts kept or undone (a correction counts as undone, a merge
+    /// once); no refused act, check or pursuit gate. A near miss is a read left with its top in
+    /// `[from, act_at)`; `restricted`, `no_writer` and `too_long` were not left by the line.
+    pub async fn act_record(
+        &self,
+        question_id: &str,
+        era: &str,
+        from: f64,
+        act_at: f64,
+    ) -> Result<ActRecord> {
+        let since = self.moved_at(question_id, era).await?;
         let r = sqlx::query!(
-            r#"SELECT COUNT(*) AS "acted!: i64",
-                      COALESCE(SUM(outcome IN ('undone', 'corrected')), 0) AS "undone!: i64"
+            r#"SELECT COALESCE(SUM(band = 'act' AND state = 'done'
+                                   AND outcome IN ('kept', 'undone', 'confirmed', 'corrected')), 0)
+                        AS "acted!: i64",
+                      COALESCE(SUM(band = 'act' AND state = 'done'
+                                   AND outcome IN ('undone', 'corrected')), 0) AS "undone!: i64",
+                      COALESCE(SUM(band = 'leave' AND top >= ? AND top < ?
+                                   AND swapped_agree IS NOT 0
+                                   AND COALESCE(reason, '') NOT IN
+                                       ('restricted', 'no_writer', 'too_long')), 0)
+                        AS "near!: i64"
                  FROM decisions
                 WHERE question_id = ? AND era = ? AND decided_at > ?
-                  AND subject_kind NOT IN ('write', 'pursuit')
-                  AND ((band = 'act' AND state = 'done' AND outcome IN ('kept', 'undone'))
-                    OR (band = 'ask' AND state = 'done'
-                        AND outcome IN ('confirmed', 'corrected', 'undone')))"#,
+                  AND subject_kind NOT IN ('write', 'pursuit')"#,
+            from,
+            act_at,
             question_id,
             era,
             since
         )
         .fetch_one(&self.pool)
         .await?;
-        let asks_open = sqlx::query_scalar!(
-            r#"SELECT COUNT(*) AS "n!: i64" FROM decisions
-                WHERE question_id = ? AND era = ? AND band = 'ask' AND state IN ('waiting', 'open')
-                  AND subject_kind NOT IN ('write', 'pursuit')
-                  AND COALESCE(reason, '') NOT IN ('restricted', 'no_writer', 'rescue_refused')"#,
-            question_id,
-            era
-        )
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(ActRecord {
-            acted: r.acted.max(0) as usize,
-            undone: r.undone.max(0) as usize,
-            asks_open: asks_open.max(0) as usize,
-        })
-    }
-
-    /// Lapses and answers since the ask line last moved or was held (by `outcome_at`, which a lapse
-    /// stamps and an undo of a confirmed answer's action leaves), and the rows open and waiting now.
-    pub async fn ask_record(&self, question_id: &str, era: &str) -> Result<AskRecord> {
-        let since = self.moved_at(question_id, era, true).await?;
-        let r = sqlx::query!(
-            r#"SELECT
-                 COALESCE(SUM(state = 'lapsed' AND outcome_at > ?1), 0) AS "lapsed!: i64",
-                 COALESCE(SUM(band = 'ask' AND outcome IN ('confirmed', 'corrected', 'undone')
-                              AND outcome_at > ?1), 0) AS "answered!: i64",
-                 COALESCE(SUM(state = 'open'), 0) AS "open!: i64",
-                 COALESCE(SUM(band = 'ask' AND state = 'waiting'), 0) AS "waiting!: i64"
-               FROM decisions
-              WHERE question_id = ?2 AND era = ?3 AND subject_kind NOT IN ('write', 'pursuit')"#,
-            since,
-            question_id,
-            era
-        )
-        .fetch_one(&self.pool)
-        .await?;
         let n = |v: i64| v.max(0) as usize;
-        Ok(AskRecord {
-            lapsed_since_move: n(r.lapsed),
-            answered_since_move: n(r.answered),
-            open: n(r.open),
-            waiting: n(r.waiting),
+        Ok(ActRecord {
+            acted: n(r.acted),
+            undone: n(r.undone),
+            near_misses: n(r.near),
         })
     }
 
-    /// Newest first; a row that only held the ask line is not a move.
+    /// Newest first; a legacy hold is not a move.
     pub async fn threshold_moves(&self, limit: i64) -> Result<Vec<ThresholdMove>> {
         Ok(sqlx::query_as!(
             ThresholdMove,
@@ -1061,11 +797,11 @@ mod tests {
     async fn a_decision_is_read_back_as_logged() {
         let store = Store::memory().await.unwrap();
         let id = store
-            .log_decision(&sample(Band::Ask, State::Waiting, 0.8))
+            .log_decision(&sample(Band::Act, State::Waiting, 0.8))
             .await
             .unwrap();
         let l = store.logged(&id).await.unwrap().unwrap();
-        assert_eq!(l.band, Band::Ask);
+        assert_eq!(l.band, Band::Act);
         assert_eq!(l.state, State::Waiting);
         assert_eq!(l.era, "m/v1");
         assert_eq!(l.subject_b.as_deref(), Some("b"));
@@ -1134,7 +870,7 @@ mod tests {
             .await
             .unwrap();
         store
-            .log_decision(&sample(Band::Ask, State::Waiting, 0.995))
+            .log_decision(&sample(Band::Leave, State::Done, 0.995))
             .await
             .unwrap();
         store
@@ -1149,36 +885,10 @@ mod tests {
             .map(|l| l.id)
             .collect();
         assert_eq!(ids, vec![hi, lo]);
-        assert_eq!(store.waiting_asks(10).await.unwrap().len(), 1);
         assert_eq!(
             store.waiting_counts().await.unwrap(),
             vec![("same_note".to_string(), 2)]
         );
-    }
-
-    #[tokio::test]
-    async fn open_rows_older_than_the_lapse_are_lapsed_and_younger_ones_stay() {
-        let store = Store::memory().await.unwrap();
-        let old = store
-            .log_decision(&sample(Band::Ask, State::Open, 0.8))
-            .await
-            .unwrap();
-        let young = store
-            .log_decision(&sample(Band::Ask, State::Open, 0.7))
-            .await
-            .unwrap();
-        age(&store, &old, 100).await;
-        assert_eq!(store.open_ask_count().await.unwrap(), 2);
-        assert_eq!(store.lapse_asks(now() - 50).await.unwrap(), 1);
-        assert_eq!(
-            store.logged(&old).await.unwrap().unwrap().state,
-            State::Lapsed
-        );
-        assert_eq!(
-            store.logged(&young).await.unwrap().unwrap().state,
-            State::Open
-        );
-        assert_eq!(store.open_asks(10).await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -1204,20 +914,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_ask_that_waited_for_a_seat_lapses_from_when_it_was_seated() {
-        let store = Store::memory().await.unwrap();
-        let id = store
-            .log_decision(&sample(Band::Ask, State::Waiting, 0.8))
-            .await
-            .unwrap();
-        age(&store, &id, now() - 100).await;
-        assert!(store.seat_ask(&id, 20).await.unwrap());
-        // Decided long ago, shown only now.
-        assert_eq!(store.lapse_asks(now() - 50).await.unwrap(), 0);
-        assert_eq!(store.lapse_asks(now() + 1).await.unwrap(), 1);
-    }
-
-    #[tokio::test]
     async fn an_orphan_put_back_is_unsettled_again_and_cannot_be_claimed() {
         let store = Store::memory().await.unwrap();
         let mut d = sample(Band::Act, State::Waiting, 0.97);
@@ -1237,33 +933,6 @@ mod tests {
             .await
             .unwrap();
         assert!(!store.restore_unsettled(&done).await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn a_changed_ask_closes_with_no_outcome_whether_seated_or_waiting() {
-        let store = Store::memory().await.unwrap();
-        let open = store
-            .log_decision(&sample(Band::Ask, State::Open, 0.8))
-            .await
-            .unwrap();
-        let waiting = store
-            .log_decision(&sample(Band::Ask, State::Waiting, 0.8))
-            .await
-            .unwrap();
-        let act = store
-            .log_decision(&sample(Band::Act, State::Waiting, 0.97))
-            .await
-            .unwrap();
-        for id in [&open, &waiting] {
-            assert!(store.close_changed_ask(id).await.unwrap());
-            let l = store.logged(id).await.unwrap().unwrap();
-            assert_eq!(
-                (l.state, l.reason.as_deref(), l.outcome),
-                (State::Done, Some("changed"), None)
-            );
-        }
-        assert!(!store.close_changed_ask(&act).await.unwrap());
-        assert!(!store.close_changed_ask(&open).await.unwrap());
     }
 
     #[tokio::test]
@@ -1292,28 +961,24 @@ mod tests {
     async fn a_leave_that_made_no_call_does_not_spend_the_tick() {
         let store = Store::memory().await.unwrap();
         store
-            .log_decision(&sample(Band::Ask, State::Waiting, 0.8))
+            .log_decision(&sample(Band::Leave, State::Done, 0.8))
             .await
             .unwrap();
         let mut long = sample(Band::Leave, State::Done, 0.0);
         long.reason = Some("too_long".into());
         store.log_decision(&long).await.unwrap();
-        // A rescue that came to nothing, put to a person: the row repeats an answer already paid for.
-        let mut handed = sample(Band::Ask, State::Waiting, 0.99);
-        handed.reason = Some("rescue_refused".into());
-        store.log_decision(&handed).await.unwrap();
         assert_eq!(store.decided_since(now() - 60).await.unwrap(), 1);
     }
 
     #[tokio::test]
     async fn the_last_decision_on_one_subject_is_found_when_there_is_no_second() {
         let store = Store::memory().await.unwrap();
-        let mut one = sample(Band::Ask, State::Waiting, 0.8);
+        let mut one = sample(Band::Leave, State::Done, 0.8);
         one.subject_b = None;
         let alone = store.log_decision(&one).await.unwrap();
         // The same first subject with a second is another decision.
         let paired = store
-            .log_decision(&sample(Band::Ask, State::Waiting, 0.8))
+            .log_decision(&sample(Band::Leave, State::Done, 0.8))
             .await
             .unwrap();
         let find = |b: Option<&'static str>| {
@@ -1483,11 +1148,11 @@ mod tests {
         );
     }
 
-    /// An Unsure row a person answered as the model picked, long ago, whose answer wrote one
-    /// merge row.
+    /// A row a person answered as the model picked, before the two bands, as the migrator leaves
+    /// it: its answer wrote one merge row.
     async fn confirmed(store: &Store, source: &str, survivor: &str) -> String {
         let id = store
-            .log_decision(&sample(Band::Ask, State::Done, 0.8))
+            .log_decision(&sample(Band::Act, State::Done, 0.8))
             .await
             .unwrap();
         let row = store
@@ -1531,20 +1196,15 @@ mod tests {
             );
         }
         assert_eq!(
-            store.act_record("same_note", "m/v1").await.unwrap(),
+            store
+                .act_record("same_note", "m/v1", 0.88, 0.9)
+                .await
+                .unwrap(),
             ActRecord {
                 acted: 2,
                 undone: 2,
-                asks_open: 0
+                near_misses: 0
             }
-        );
-        assert_eq!(
-            store
-                .ask_record("same_note", "m/v1")
-                .await
-                .unwrap()
-                .answered_since_move,
-            2
         );
     }
 
@@ -1565,11 +1225,14 @@ mod tests {
             Some(Outcome::Corrected)
         );
         assert_eq!(
-            store.act_record("same_note", "m/v1").await.unwrap(),
+            store
+                .act_record("same_note", "m/v1", 0.88, 0.9)
+                .await
+                .unwrap(),
             ActRecord {
                 acted: 1,
                 undone: 1,
-                asks_open: 0
+                near_misses: 0
             }
         );
     }
@@ -1623,61 +1286,6 @@ mod tests {
         assert_eq!(moves[0].reason, "other");
     }
 
-    #[tokio::test]
-    async fn answers_that_left_no_journal_row_are_listed_for_asking_again() {
-        let store = Store::memory().await.unwrap();
-        let bare = store
-            .log_decision(&sample(Band::Ask, State::Done, 0.8))
-            .await
-            .unwrap();
-        let acted = store
-            .log_decision(&sample(Band::Ask, State::Done, 0.8))
-            .await
-            .unwrap();
-        let again = store
-            .log_decision(&sample(Band::Ask, State::Done, 0.8))
-            .await
-            .unwrap();
-        let open = store
-            .log_decision(&sample(Band::Ask, State::Open, 0.8))
-            .await
-            .unwrap();
-        store
-            .set_decision_outcome(&bare, Outcome::Corrected, Some("no"))
-            .await
-            .unwrap();
-        store
-            .set_decision_outcome(&acted, Outcome::Confirmed, Some("yes"))
-            .await
-            .unwrap();
-        store
-            .set_decision_outcome(&again, Outcome::Confirmed, Some("yes"))
-            .await
-            .unwrap();
-        store
-            .link_decision_actions(&acted, &["act1".into()])
-            .await
-            .unwrap();
-        // runtime: test-only stamp.
-        sqlx::query("UPDATE decisions SET reason = 'asked_again' WHERE id = ?")
-            .bind(&again)
-            .execute(&store.pool)
-            .await
-            .unwrap();
-        let ids: Vec<_> = store
-            .answered_without_action(10)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|l| l.id)
-            .collect();
-        assert_eq!(ids, vec![bare.clone()]);
-        assert!(!ids.contains(&open));
-        let l = store.logged(&bare).await.unwrap().unwrap();
-        assert_eq!(l.answered_pick.as_deref(), Some("no"));
-        assert!(l.outcome_at.is_some());
-    }
-
     /// `n` decisions of `question_id` in era `m/v1`, each with `outcome` once logged.
     async fn logged_n(
         store: &Store,
@@ -1719,11 +1327,14 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(
-            store.act_record("pair_relation", "m/v1").await.unwrap(),
+            store
+                .act_record("pair_relation", "m/v1", 0.88, 0.9)
+                .await
+                .unwrap(),
             ActRecord {
                 acted: 1,
                 undone: 1,
-                asks_open: 0
+                near_misses: 0
             }
         );
     }
@@ -1745,17 +1356,20 @@ mod tests {
             .unwrap();
         assert_eq!(store.logged(&open).await.unwrap().unwrap().outcome, None);
         assert_eq!(
-            store.act_record("same_note", "m/v1").await.unwrap(),
+            store
+                .act_record("same_note", "m/v1", 0.88, 0.9)
+                .await
+                .unwrap(),
             ActRecord {
                 acted: 1,
                 undone: 0,
-                asks_open: 0
+                near_misses: 0
             }
         );
     }
 
     #[tokio::test]
-    async fn a_persons_answers_count_and_refusals_checks_and_gates_do_not() {
+    async fn a_persons_old_answers_count_and_refusals_checks_and_gates_do_not() {
         let store = Store::memory().await.unwrap();
         let q = "same_note";
         logged_n(
@@ -1782,7 +1396,7 @@ mod tests {
             &store,
             q,
             "pair",
-            Band::Ask,
+            Band::Act,
             State::Done,
             Some(Outcome::Confirmed),
             3,
@@ -1792,7 +1406,7 @@ mod tests {
             &store,
             q,
             "pair",
-            Band::Ask,
+            Band::Act,
             State::Done,
             Some(Outcome::Corrected),
             1,
@@ -1826,61 +1440,26 @@ mod tests {
             &store,
             q,
             "pursuit",
-            Band::Ask,
+            Band::Act,
             State::Done,
             Some(Outcome::Corrected),
             2,
         )
         .await;
-        // The ask band now: waiting and open count, a lapsed one does not.
-        logged_n(&store, q, "pair", Band::Ask, State::Waiting, None, 2).await;
-        logged_n(&store, q, "pair", Band::Ask, State::Open, None, 1).await;
-        logged_n(&store, q, "pair", Band::Ask, State::Lapsed, None, 1).await;
+        // A waiting act has no outcome yet.
+        logged_n(&store, q, "pair", Band::Act, State::Waiting, None, 2).await;
         assert_eq!(
-            store.act_record(q, "m/v1").await.unwrap(),
+            store.act_record(q, "m/v1", 0.88, 0.9).await.unwrap(),
             ActRecord {
                 acted: 7,
                 undone: 2,
-                asks_open: 3
+                near_misses: 0
             }
         );
         assert_eq!(
-            store.act_record(q, "n/v1").await.unwrap(),
+            store.act_record(q, "n/v1", 0.88, 0.9).await.unwrap(),
             ActRecord::default()
         );
-    }
-
-    #[tokio::test]
-    async fn an_act_demoted_to_an_ask_is_not_a_row_a_lower_line_would_act_on() {
-        let store = Store::memory().await.unwrap();
-        let q = "same_note";
-        logged_n(&store, q, "pair", Band::Ask, State::Waiting, None, 2).await;
-        for reason in ["restricted", "no_writer"] {
-            for id in logged_n(&store, q, "pair", Band::Act, State::Waiting, None, 1).await {
-                assert!(store.demote_decision(&id, reason).await.unwrap());
-            }
-        }
-        // All four are asked; only the two that were under the line would be acted on by a lower one.
-        assert_eq!(store.waiting_ask_count().await.unwrap(), 4);
-        assert_eq!(store.act_record(q, "m/v1").await.unwrap().asks_open, 2);
-    }
-
-    #[tokio::test]
-    async fn a_rescue_put_to_a_person_is_not_a_row_a_lower_line_would_act_on() {
-        let store = Store::memory().await.unwrap();
-        let q = "reap_worth";
-        logged_n(&store, q, "artifact", Band::Ask, State::Waiting, None, 2).await;
-        // The model's yes was over the line and its rescue could not be written: asked, waiting
-        // for a seat or seated.
-        for state in [State::Waiting, State::Open] {
-            for id in logged_n(&store, q, "artifact", Band::Ask, state, None, 1).await {
-                store
-                    .set_decision_reason(&id, "rescue_refused")
-                    .await
-                    .unwrap();
-            }
-        }
-        assert_eq!(store.act_record(q, "m/v1").await.unwrap().asks_open, 2);
     }
 
     #[tokio::test]
@@ -1921,185 +1500,105 @@ mod tests {
             1,
         )
         .await;
-        assert_eq!(store.act_record(q, "m/v1").await.unwrap().acted, 1);
-        assert_eq!(store.act_record(q, "m/v1").await.unwrap().undone, 1);
+        let r = store.act_record(q, "m/v1", 0.90, 0.92).await.unwrap();
+        assert_eq!((r.acted, r.undone, r.near_misses), (1, 1, 0));
+        left(&store, q, 0.91, None, None).await;
+        assert_eq!(
+            store
+                .act_record(q, "m/v1", 0.90, 0.92)
+                .await
+                .unwrap()
+                .near_misses,
+            1
+        );
+    }
+
+    /// A read of `question_id` left at `top`, long ago.
+    async fn left(
+        store: &Store,
+        question_id: &str,
+        top: f64,
+        swapped_agree: Option<bool>,
+        reason: Option<&str>,
+    ) -> String {
+        let mut d = sample(Band::Leave, State::Done, top);
+        d.question_id = question_id.into();
+        d.swapped_agree = swapped_agree;
+        d.reason = reason.map(Into::into);
+        store.log_decision(&d).await.unwrap()
     }
 
     #[tokio::test]
-    async fn the_ask_record_counts_lapses_and_answers_since_the_last_move() {
+    async fn a_near_miss_is_a_read_left_a_step_under_the_line_for_no_other_reason() {
         let store = Store::memory().await.unwrap();
         let q = "same_note";
-        let old = logged_n(&store, q, "pair", Band::Ask, State::Open, None, 2).await;
-        for id in &old {
-            age(&store, id, now() - 100).await;
+        let near = |store: Store| async move {
+            store
+                .act_record(q, "m/v1", 0.88, 0.90)
+                .await
+                .unwrap()
+                .near_misses
+        };
+        // Over the line, well under it, or left for something no line changes.
+        left(&store, q, 0.90, Some(false), Some("order")).await;
+        left(&store, q, 0.87, None, None).await;
+        left(&store, q, 0.89, Some(false), None).await;
+        for reason in ["restricted", "no_writer", "too_long"] {
+            left(&store, q, 0.89, None, Some(reason)).await;
         }
-        assert_eq!(store.lapse_asks(now() - 50).await.unwrap(), 2);
-        logged_n(
-            &store,
-            q,
-            "pair",
-            Band::Ask,
-            State::Done,
-            Some(Outcome::Confirmed),
-            3,
-        )
-        .await;
-        logged_n(&store, q, "pair", Band::Ask, State::Open, None, 1).await;
-        logged_n(&store, q, "pair", Band::Ask, State::Waiting, None, 4).await;
+        let mut gate = sample(Band::Leave, State::Done, 0.89);
+        gate.subject_kind = "pursuit";
+        store.log_decision(&gate).await.unwrap();
+        left(&store, "reap_worth", 0.89, None, None).await;
+        assert_eq!(near(store.clone()).await, 0);
+        left(&store, q, 0.88, None, None).await;
+        left(&store, q, 0.899, Some(true), None).await;
+        // What the migrator made of a row nobody answered.
+        left(&store, q, 0.89, None, Some("asked_again")).await;
+        assert_eq!(near(store.clone()).await, 3);
+        // An act left by a stage is done and is no waiting act.
+        let id = store
+            .log_decision(&sample(Band::Act, State::Waiting, 0.97))
+            .await
+            .unwrap();
+        assert!(store.demote_decision(&id, "restricted").await.unwrap());
+        let l = store.logged(&id).await.unwrap().unwrap();
         assert_eq!(
-            store.ask_record(q, "m/v1").await.unwrap(),
-            AskRecord {
-                lapsed_since_move: 2,
-                answered_since_move: 3,
-                open: 1,
-                waiting: 4
-            }
+            (l.band, l.state, l.reason.as_deref()),
+            (Band::Leave, State::Done, Some("restricted"))
         );
-        // A move in the same second stands for everything before it.
+        assert!(!store.demote_decision(&id, "no_writer").await.unwrap());
+        assert_eq!(near(store.clone()).await, 3);
+    }
+
+    #[tokio::test]
+    async fn a_legacy_hold_or_ask_only_move_is_no_move_of_the_act_line() {
+        let store = Store::memory().await.unwrap();
+        let q = "same_note";
+        // runtime: test-only rows as the ask line's tuner wrote them: a hold, and an ask-only move.
+        for (ask_at, held) in [(0.88, 1), (0.62, 0)] {
+            sqlx::query(
+                "INSERT INTO decision_thresholds
+                   (question_id, era, act_at, ask_at, reason, moved_at, act_moved, ask_moved, held)
+                 VALUES (?, 'm/v1', 0.9, ?, 'rows lapsed unanswered', ?, 0, 1, ?)",
+            )
+            .bind(q)
+            .bind(ask_at)
+            .bind(now())
+            .bind(held)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        }
+        assert_eq!(store.moved_at(q, "m/v1").await.unwrap(), 0);
+        // The move is still the line in force; the hold is nothing.
         let t = Thresholds {
             act_at: 0.9,
             ask_at: 0.62,
         };
+        assert_eq!(store.thresholds_in_force(q, "m/v1").await.unwrap(), Some(t));
+        assert_eq!(store.threshold_moves(10).await.unwrap().len(), 1);
         store.move_thresholds(q, "m/v1", t, "moved").await.unwrap();
-        // runtime: test-only stamp, after every row above.
-        sqlx::query("UPDATE decision_thresholds SET moved_at = ?")
-            .bind(now() + 1)
-            .execute(&store.pool)
-            .await
-            .unwrap();
-        assert_eq!(
-            store.ask_record(q, "m/v1").await.unwrap(),
-            AskRecord {
-                lapsed_since_move: 0,
-                answered_since_move: 0,
-                open: 1,
-                waiting: 4
-            }
-        );
-    }
-
-    #[tokio::test]
-    async fn the_act_line_keeps_its_evidence_across_an_ask_only_move() {
-        let store = Store::memory().await.unwrap();
-        let q = "same_note";
-        let t = |act_at, ask_at| Thresholds { act_at, ask_at };
-        let early = logged_n(
-            &store,
-            q,
-            "pair",
-            Band::Ask,
-            State::Done,
-            Some(Outcome::Confirmed),
-            25,
-        )
-        .await;
-        for id in &early {
-            age(&store, id, now() - 100).await;
-            // runtime: test-only backdating.
-            sqlx::query("UPDATE decisions SET outcome_at = ? WHERE id = ?")
-                .bind(now() - 100)
-                .bind(id)
-                .execute(&store.pool)
-                .await
-                .unwrap();
-        }
-        store
-            .move_lines(
-                q,
-                "m/v1",
-                t(0.9, 0.6),
-                t(0.9, 0.62),
-                "a row lapsed unanswered",
-            )
-            .await
-            .unwrap();
-        // runtime: test-only backdating.
-        sqlx::query("UPDATE decision_thresholds SET moved_at = ?")
-            .bind(now() - 50)
-            .execute(&store.pool)
-            .await
-            .unwrap();
-        logged_n(
-            &store,
-            q,
-            "pair",
-            Band::Ask,
-            State::Done,
-            Some(Outcome::Confirmed),
-            5,
-        )
-        .await;
-        assert_eq!(store.act_record(q, "m/v1").await.unwrap().acted, 30);
-        assert_eq!(
-            store
-                .ask_record(q, "m/v1")
-                .await
-                .unwrap()
-                .answered_since_move,
-            5
-        );
-        // An act-only move starts the act line over and leaves the ask line's evidence.
-        store
-            .move_lines(q, "m/v1", t(0.9, 0.62), t(0.88, 0.62), "moved")
-            .await
-            .unwrap();
-        assert_eq!(store.act_record(q, "m/v1").await.unwrap().acted, 0);
-        assert_eq!(
-            store
-                .ask_record(q, "m/v1")
-                .await
-                .unwrap()
-                .answered_since_move,
-            5
-        );
-        assert_eq!(
-            store.thresholds_in_force(q, "m/v1").await.unwrap(),
-            Some(t(0.88, 0.62))
-        );
-    }
-
-    #[tokio::test]
-    async fn a_held_ask_line_starts_its_evidence_over_and_is_not_listed_as_a_move() {
-        let store = Store::memory().await.unwrap();
-        let q = "same_note";
-        let t = Thresholds {
-            act_at: 0.9,
-            ask_at: 0.88,
-        };
-        let old = logged_n(&store, q, "pair", Band::Ask, State::Open, None, 2).await;
-        for id in &old {
-            age(&store, id, now() - 100).await;
-        }
-        assert_eq!(store.lapse_asks(now() - 50).await.unwrap(), 2);
-        assert_eq!(
-            store.ask_record(q, "m/v1").await.unwrap().lapsed_since_move,
-            2
-        );
-        store
-            .hold_ask_line(q, "m/v1", t, "2 rows lapsed unanswered")
-            .await
-            .unwrap();
-        // runtime: test-only stamp, after the lapses above.
-        sqlx::query("UPDATE decision_thresholds SET moved_at = ?")
-            .bind(now() + 1)
-            .execute(&store.pool)
-            .await
-            .unwrap();
-        assert_eq!(
-            store.ask_record(q, "m/v1").await.unwrap().lapsed_since_move,
-            0
-        );
-        // The act line's evidence is where it was and nothing reads as a move. A hold is no line
-        // of the tuner's either: the file's stays in force, and an edit to it still counts.
-        assert_eq!(store.moved_at(q, "m/v1", false).await.unwrap(), 0);
-        assert_eq!(store.thresholds_in_force(q, "m/v1").await.unwrap(), None);
-        assert!(
-            store
-                .last_threshold_move(q, "m/v1")
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(store.threshold_moves(10).await.unwrap().is_empty());
+        assert!(store.moved_at(q, "m/v1").await.unwrap() > 0);
     }
 }

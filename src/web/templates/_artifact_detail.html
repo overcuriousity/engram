@@ -62,6 +62,14 @@
           {% let r = d.reminder %}
           <button class="oc-btn" type="button" data-show="#remind-{{ d.id }}">{{ crate::web::icons::icon("alarm-clock", 16) }}<span>{% if r.exists %}reminder{% if r.repeat != "once" %} · {{ r.repeat }}{% endif %}{% else %}Add a reminder{% endif %}</span></button>
           <button class="oc-btn" type="button" data-show="#edit-{{ d.id }}">{{ crate::web::icons::icon("pencil", 16) }}<span>Edit</span></button>
+          {# A toggle: the label stays, `aria-pressed` and the mark under the text say which way it is. #}
+          <form method="post" action="/ui/artifacts/{{ d.id }}/protect"
+                hx-post="/ui/artifacts/{{ d.id }}/protect"
+                hx-target="closest [data-terms]" hx-swap="outerHTML">
+            <input type="hidden" name="on" value="{{ !d.protected }}">
+            <input type="hidden" name="terms" value="{{ d.terms }}">
+            <button class="oc-btn" type="submit" aria-pressed="{{ d.protected }}" data-oc-tip="The base will not rewrite, merge away or bury it">{{ crate::web::icons::icon("pin", 16) }}<span>Keep as written</span></button>
+          </form>
         </div>
         {# Under the head, not the text: the card is a scroll box, and its foot is behind the fade and the row handle. #}
         {# An existing reminder posts its own zone back, so an unchanged save moves nothing; a new one takes the browser's. #}
@@ -108,12 +116,21 @@
         {% if let Some(t) = d.tag %}
         <p class="muted hint">{{ t }}</p>
         {% endif %}
+        {% if let Some(e) = d.earned %}
+        <p class="muted hint">{{ e }} · <a href="{{ d.source_at_lines }}">source lines</a></p>
+        {% endif %}
+        {% if let Some(a) = d.answered %}
+        <p class="muted hint">{{ a }}</p>
+        {% endif %}
         {% if !d.versions.is_empty() %}
         <details class="muted">
-          <summary>earlier versions ({{ d.versions.len() }})</summary>
-          <ul class="mono">
-            {% for (n, when, _aid) in d.versions %}<li>version {{ n }} · {{ when }}</li>{% endfor %}
-          </ul>
+          <summary>{% if d.condensed.is_some() %}shortened by a model · {% endif %}earlier versions ({{ d.versions.len() }})</summary>
+          {% for (n, when, text) in d.versions %}
+          <details class="version">
+            <summary class="mono">version {{ n }} · {{ when }}</summary>
+            <p>{{ text }}</p>
+          </details>
+          {% endfor %}
           {% if let Some(aid) = d.condensed %}
           <form method="post" action="/ui/ops/condensations/{{ aid }}/undo"
                 hx-post="/ui/ops/condensations/{{ aid }}/undo?terms={{ d.terms|urlencode }}"
@@ -137,8 +154,9 @@
           <ul>{% for c in d.caveats %}<li>{{ c }}</li>{% endfor %}</ul>
         </div>
         {% endif %}
-        {% if d.category.is_some() || d.due_in.is_some() %}
+        {% if d.category.is_some() || d.due_in.is_some() || d.protected %}
         <div class="oc-row artifact-meta">
+          {% if d.protected %}<span class="oc-tag">{{ crate::web::icons::icon("pin", 14) }}<span>Kept as written · never rewritten, merged away or buried</span></span>{% endif %}
           {% if let Some(c) = d.category %}<span class="oc-tag">{{ crate::web::icons::icon("tag", 14) }}<span>{{ c }}</span></span>{% endif %}
           {% if let Some(due) = d.due_in %}{{ crate::web::ui::status("due", format!("due {}", due).as_str()) }}{% endif %}
         </div>

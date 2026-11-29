@@ -12,6 +12,9 @@ pub const MAX_CUES: usize = 3;
 /// `busy_timeout` does not retry; taking the write lock up front makes the loser wait.
 const IMMEDIATE: &str = "BEGIN IMMEDIATE";
 
+/// The `meta` key of the freeze switch.
+pub const FROZEN: &str = "evolve.frozen";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkState {
     /// Bound by use, nothing has ruled on it. Shown, prunable, judgeable.
@@ -566,6 +569,15 @@ impl Store {
         .fetch_optional(&self.pool)
         .await?
         .map(row_to_link))
+    }
+
+    /// The freeze switch: while set the base changes nothing on its own. See `Core::may_act`.
+    pub async fn frozen(&self) -> Result<bool> {
+        Ok(self.meta_get(FROZEN).await?.as_deref() == Some("1"))
+    }
+
+    pub async fn set_frozen(&self, on: bool) -> Result<()> {
+        self.meta_set(FROZEN, if on { "1" } else { "0" }).await
     }
 
     pub async fn meta_get(&self, key: &str) -> Result<Option<String>> {

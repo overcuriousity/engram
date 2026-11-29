@@ -215,12 +215,8 @@ pub struct DecideConfig {
     pub weak_take: usize,
     /// Notes a deep look asks about, at most.
     pub deep_max: usize,
-    /// When background judgement acts, asks or leaves; `[decide.bands.<id>]` overrides one question.
+    /// When background judgement acts or leaves; `[decide.bands.<id>]` overrides one question.
     pub bands: Bands,
-    /// Open questions to a person, at most, before the judge stops asking.
-    pub ask_open_max: usize,
-    /// Days an unanswered question stays open before it lapses.
-    pub ask_lapse_days: u32,
     /// Judgements per tick, at most.
     pub max_per_tick: usize,
     /// Minutes between ticks.
@@ -233,13 +229,15 @@ pub struct DecideConfig {
     pub label_agree_min: f64,
     /// The mean share of a search's candidates the model calls relevant, at most.
     pub label_select_max: f64,
-    /// Decisions a line needs, acted or answered since it last moved, before the tuner moves it.
+    /// Decisions a line needs, acted on since it last moved, before the tuner moves it.
     pub tune_min: usize,
     /// The undone share a line is held to: above it the line rises a step, under half of it it falls one.
     pub undo_target: f64,
 }
 
-/// Probability thresholds: from `act_at` the judge acts, from `ask_at` it asks a person.
+/// Probability thresholds: from `act_at` the judge acts and below it leaves. `ask_at` is a plain
+/// lower cut-off that no band hangs on: Decide's settled rows, a search's answers and the pursuit
+/// gate read it as "likely enough", and nothing moves it.
 #[derive(Debug, Deserialize, Clone)]
 #[serde(default)]
 pub struct Bands {
@@ -267,9 +265,9 @@ impl Default for Bands {
 
 /// Starting lines per question, fixed from the replay on a real base (2026-11-14); a `[decide.bands.<id>]` in the file wins.
 const DEFAULTS: &[(&str, f64, f64)] = &[
-    // No burial or rescue has ever been judged on the base it was measured on: it asks, it does not act.
-    ("reap_worth", 0.99, 0.60),
-    // The gate before a pursuit is written; it opens no Unsure row, so a high line would switch pursuits off. The owner's line.
+    // A burial keeps the text in the graveyard and evidence exhumes it, so the base may act alone (owner's decision 2026-11-29).
+    ("reap_worth", 0.90, 0.60),
+    // The gate before a pursuit is written; nothing waits on it, so a high line would switch pursuits off. The owner's line.
     ("answerable", 0.85, 0.60),
 ];
 
@@ -314,8 +312,6 @@ impl Default for DecideConfig {
             weak_take: 3,
             deep_max: 24,
             bands: Bands::default(),
-            ask_open_max: 20,
-            ask_lapse_days: 30,
             max_per_tick: 60,
             tick_mins: 15,
             refuse_below: 0.25,
@@ -475,64 +471,6 @@ impl Default for TrailsConfig {
     }
 }
 
-/// How much a quiet base may do on its own: ranking generations revert exactly, corpus writes
-/// only have an undo, hence stages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Autonomy {
-    /// The idle pass does not run. Integration still files and writes probes.
-    Off,
-    /// Integrate, rehearse, watch; adopt and revert ranking generations.
-    Ranking,
-    /// Everything above, plus the corpus rules; `Config::normalize` always sets this.
-    #[default]
-    Full,
-}
-
-impl Autonomy {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Autonomy::Off => "off",
-            Autonomy::Ranking => "ranking",
-            Autonomy::Full => "full",
-        }
-    }
-    pub fn moves_ranking(self) -> bool {
-        matches!(self, Autonomy::Ranking | Autonomy::Full)
-    }
-    /// The corpus rules may act: retract, interference, condense.
-    pub fn acts_on_corpus(self) -> bool {
-        matches!(self, Autonomy::Full)
-    }
-}
-
-impl<'de> Deserialize<'de> for Autonomy {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        struct V;
-        impl serde::de::Visitor<'_> for V {
-            type Value = Autonomy;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str(r#"true, false, "off", "ranking" or "full""#)
-            }
-            // A file from before the stages: `true` was the whole loop.
-            fn visit_bool<E: serde::de::Error>(self, b: bool) -> std::result::Result<Autonomy, E> {
-                Ok(if b { Autonomy::Full } else { Autonomy::Off })
-            }
-            fn visit_str<E: serde::de::Error>(self, s: &str) -> std::result::Result<Autonomy, E> {
-                match s {
-                    "off" => Ok(Autonomy::Off),
-                    "ranking" => Ok(Autonomy::Ranking),
-                    "full" => Ok(Autonomy::Full),
-                    // Env values arrive as strings: `ENGRAM__EVOLVE__AUTONOMOUS=false` lands here.
-                    "true" => Ok(Autonomy::Full),
-                    "false" => Ok(Autonomy::Off),
-                    other => Err(E::unknown_variant(other, &["off", "ranking", "full"])),
-                }
-            }
-        }
-        d.deserialize_any(V)
-    }
-}
-
 /// Recording what use leaves behind; nothing here changes what a search or ask returns.
 #[derive(Debug, Deserialize, Clone)]
 #[serde(default)]
@@ -540,9 +478,6 @@ pub struct EvolveConfig {
     /// Seconds after an unopened search within which another search is a weak negative; `0` is off.
     /// Far above `feedback.coalesce_secs`: this is a person reading and asking again.
     pub give_up_window_secs: i64,
-    /// How much a quiet base may do alone; always `"full"`. Older values still load, and
-    /// `Config::normalize` logs and overrides them.
-    pub autonomous: Autonomy,
     /// Corpus actions each job may take per 24 hours; a pace, not a cap. Undos are not counted;
     /// `0` stops the corpus jobs acting.
     pub max_actions_per_day: u32,
@@ -550,16 +485,18 @@ pub struct EvolveConfig {
     max_actions_per_week: Option<u32>,
     /// How long a base must be quiet (no search, no question) before the idle pass runs.
     pub idle_secs: i64,
+    /// Model-written notes the self-audit re-checks per quiet pass; `0` is off.
+    pub audit_per_run: usize,
 }
 
 impl Default for EvolveConfig {
     fn default() -> Self {
         Self {
             give_up_window_secs: 300,
-            autonomous: Autonomy::Full,
             max_actions_per_day: 20,
             max_actions_per_week: None,
             idle_secs: 1800,
+            audit_per_run: 5,
         }
     }
 }
@@ -1749,6 +1686,13 @@ impl Config {
         let raw = Self::split_lists(raw)?;
         let raw = Self::read_secret_files(raw)?;
         Self::refuse_removed_keys(&raw)?;
+        // Unknown keys are dropped; this one said whether the base acts, so its loss is said.
+        if raw.get::<config::Value>("evolve.autonomous").is_ok() {
+            tracing::warn!(
+                "evolve.autonomous is no longer read: the base curates itself, and every \
+                 action it takes has an undo on Insights. Freeze on Insights stops it"
+            );
+        }
         let mut cfg: Config = match raw.clone().try_deserialize() {
             Ok(cfg) => cfg,
             // With no file read, "missing field `server`" names a symptom: say what is missing.
@@ -2019,14 +1963,6 @@ impl Config {
     /// Values that would make a feature quietly useless, put back with a log line, not refused:
     /// `feedback.candidates = 0`, and a pool wider than the widest legal search.
     fn normalize(&mut self) {
-        if self.evolve.autonomous != Autonomy::Full {
-            tracing::warn!(
-                configured = self.evolve.autonomous.as_str(),
-                "evolve.autonomous is no longer read: the base curates itself, and every \
-                 action it takes has an undo on Insights"
-            );
-            self.evolve.autonomous = Autonomy::Full;
-        }
         if self.evolve.max_actions_per_week.take().is_some() {
             tracing::warn!(
                 "evolve.max_actions_per_week is no longer read; see max_actions_per_day"
@@ -2234,15 +2170,10 @@ impl Config {
             }
             if t.ask_at >= t.act_at {
                 return Err(ConfigError::Invalid(format!(
-                    "{key} ask_at ({}) must be below act_at ({}): else nothing would be asked",
+                    "{key} ask_at ({}) must be below act_at ({}): it is the lower cut-off",
                     t.ask_at, t.act_at
                 )));
             }
-        }
-        if dc.ask_open_max < 1 {
-            return Err(ConfigError::Invalid(
-                "decide.ask_open_max is 0: it must be at least 1, or nothing the base is unsure of could ever be asked".into(),
-            ));
         }
         if dc.tick_mins < 1 {
             return Err(ConfigError::Invalid(
@@ -2481,10 +2412,6 @@ impl Config {
         }
         // The dial first, in the file's spelling: what the mode decided, at a glance.
         let mut head = format!("# learn.mode = \"{}\"\n", c.learn.mode.as_str());
-        head.push_str(&format!(
-            "# evolve.autonomous = \"{}\"\n",
-            c.evolve.autonomous.as_str()
-        ));
         if c.learn.resolved.is_empty() {
             head.push_str("# nothing was resolved from it: every key it stands for is set\n");
         } else {
@@ -2636,36 +2563,7 @@ mod tests {
     }
 
     #[test]
-    fn autonomy_reads_the_old_bool_and_the_three_words() {
-        #[derive(Deserialize)]
-        struct Probe {
-            autonomous: Autonomy,
-        }
-        let parse = |s: &str| {
-            config::Config::builder()
-                .add_source(config::File::from_str(s, config::FileFormat::Toml))
-                .build()
-                .unwrap()
-                .try_deserialize::<Probe>()
-        };
-        let read = |s: &str| parse(s).unwrap().autonomous;
-        assert_eq!(read("autonomous = false"), Autonomy::Off);
-        assert_eq!(
-            read("autonomous = true"),
-            Autonomy::Full,
-            "true meant the whole loop"
-        );
-        assert_eq!(read(r#"autonomous = "off""#), Autonomy::Off);
-        assert_eq!(read(r#"autonomous = "ranking""#), Autonomy::Ranking);
-        assert_eq!(read(r#"autonomous = "full""#), Autonomy::Full);
-        assert!(parse(r#"autonomous = "sometimes""#).is_err());
-        // The same words as strings, the only way an environment variable can spell them.
-        assert_eq!(read(r#"autonomous = "false""#), Autonomy::Off);
-        assert_eq!(read(r#"autonomous = "true""#), Autonomy::Full);
-    }
-
-    #[test]
-    fn an_evolve_section_naming_one_key_leaves_the_other_four_at_their_defaults() {
+    fn an_evolve_section_naming_one_key_leaves_the_others_at_their_defaults() {
         let parse = |s: &str| {
             config::Config::builder()
                 .add_source(config::File::from_str(s, config::FileFormat::Toml))
@@ -2674,8 +2572,8 @@ mod tests {
                 .try_deserialize::<EvolveConfig>()
                 .unwrap()
         };
-        let one = parse(r#"autonomous = "off""#);
-        assert_eq!(one.autonomous, Autonomy::Off);
+        let one = parse("audit_per_run = 2");
+        assert_eq!(one.audit_per_run, 2);
         assert_eq!(
             one.give_up_window_secs,
             EvolveConfig::default().give_up_window_secs,
@@ -2700,16 +2598,13 @@ mod tests {
     }
 
     #[test]
-    fn autonomy_is_full_whatever_the_file_says() {
-        for body in [
-            r#"autonomous = "off""#,
-            r#"autonomous = "ranking""#,
-            "autonomous = false",
-            "",
-        ] {
-            let mut cfg = parse_with(&format!("[evolve]\n{body}"));
-            cfg.normalize();
-            assert_eq!(cfg.evolve.autonomous, Autonomy::Full, "{body}");
+    fn a_config_that_still_sets_autonomous_loads() {
+        let _guard = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        for value in ["true", "false", r#""off""#, r#""ranking""#, r#""full""#] {
+            let body = format!("{MINIMAL}\n[evolve]\nautonomous = {value}\nidle_secs = 60\n");
+            let cfg = Config::load(Some(&write(&dir, &body)));
+            assert_eq!(cfg.expect(value).evolve.idle_secs, 60, "{value}");
         }
     }
 
@@ -2720,16 +2615,6 @@ mod tests {
         assert_eq!(cfg.evolve.max_actions_per_day, 20);
         let cfg = parse_with("[evolve]\nmax_actions_per_day = 0");
         assert_eq!(cfg.evolve.max_actions_per_day, 0);
-    }
-
-    #[test]
-    fn the_ranking_stage_moves_ranking_and_touches_no_corpus() {
-        assert!(!Autonomy::Off.moves_ranking());
-        assert!(Autonomy::Ranking.moves_ranking());
-        assert!(!Autonomy::Ranking.acts_on_corpus());
-        assert!(Autonomy::Full.acts_on_corpus());
-        assert_eq!(EvolveConfig::default().max_actions_per_day, 20);
-        assert_eq!(EvolveConfig::default().autonomous, Autonomy::Full);
     }
 
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -2827,6 +2712,9 @@ mod tests {
         assert!(cfg.learn.enabled);
         assert_eq!(cfg.recommend.max_clusters, 5);
         assert_eq!(cfg.recommend.weights.of("network"), 0.6);
+        // Still read: the phone feeds the battery, and the browser the rest of its surroundings.
+        assert_eq!(cfg.recommend.weights.of("power"), 0.2);
+        assert_eq!(cfg.recommend.weights.of("environment"), 0.2);
     }
 
     #[test]
@@ -3209,37 +3097,6 @@ mode = "off"
         assert!(cfg.promote.activation_above.is_infinite());
         assert!(cfg.pursuit.min_engagement.is_infinite());
         assert!(cfg.consolidate.enabled);
-        // Ranking is held by the mode at the pass (`Core::moves_ranking`), not by `autonomous`.
-        assert_eq!(cfg.evolve.autonomous, Autonomy::Full);
-        assert!(
-            !cfg.learn
-                .resolved
-                .iter()
-                .any(|(k, _)| *k == "evolve.autonomous"),
-            "{:?}",
-            cfg.learn.resolved
-        );
-    }
-
-    #[test]
-    fn a_learning_base_told_full_by_name_is_full() {
-        let _guard = env_guard();
-        let dir = tempfile::tempdir().unwrap();
-        let p = write(
-            &dir,
-            &format!(
-                "{MINIMAL}\n[learn]\nmode = \"learning\"\n\
-                 [evolve]\nautonomous = \"full\"\n"
-            ),
-        );
-        let cfg = Config::load(Some(&p)).unwrap();
-        assert_eq!(cfg.evolve.autonomous, Autonomy::Full);
-        assert!(
-            !cfg.learn
-                .resolved
-                .iter()
-                .any(|(k, _)| *k == "evolve.autonomous")
-        );
     }
 
     #[test]
@@ -3753,7 +3610,7 @@ mode = "off"
             ask_at: k,
         };
         let d = Config::load(Some(&write(&dir, MINIMAL))).unwrap().decide;
-        assert_eq!(d.bands.of("reap_worth"), t(0.99, 0.60));
+        assert_eq!(d.bands.of("reap_worth"), t(0.90, 0.60));
         assert_eq!(d.bands.of("answerable"), t(0.85, 0.60));
         for id in ["pair_relation", "link_kind", "answers_query", "unknown"] {
             assert_eq!(d.bands.of(id), t(0.90, 0.60), "{id}");
@@ -3763,16 +3620,16 @@ mode = "off"
         assert_eq!(d.bands.of("reap_worth"), t(0.97, 0.60));
         let body = format!("{MINIMAL}\n[decide.bands.reap_worth]\nask_at = 0.70\n");
         let d = Config::load(Some(&write(&dir, &body))).unwrap().decide;
-        assert_eq!(d.bands.of("reap_worth"), t(0.99, 0.70));
+        assert_eq!(d.bands.of("reap_worth"), t(0.90, 0.70));
     }
 
     #[test]
     fn an_ask_at_above_a_built_in_act_at_is_refused() {
         let _guard = env_guard();
         let dir = tempfile::tempdir().unwrap();
-        let body = format!("{MINIMAL}\n[decide.bands.reap_worth]\nask_at = 0.995\n");
+        let body = format!("{MINIMAL}\n[decide.bands.answerable]\nask_at = 0.87\n");
         match Config::load(Some(&write(&dir, &body))) {
-            Err(ConfigError::Invalid(m)) => assert!(m.contains("decide.bands.reap_worth"), "{m}"),
+            Err(ConfigError::Invalid(m)) => assert!(m.contains("decide.bands.answerable"), "{m}"),
             other => panic!("expected Invalid, got {other:?}"),
         }
     }
@@ -3825,15 +3682,16 @@ mode = "off"
         let _guard = env_guard();
         let dir = tempfile::tempdir().unwrap();
         let d = Config::load(Some(&write(&dir, MINIMAL))).unwrap().decide;
-        assert_eq!(
-            (
-                d.ask_open_max,
-                d.ask_lapse_days,
-                d.max_per_tick,
-                d.tick_mins
-            ),
-            (20, 30, 60, 15)
-        );
+        assert_eq!((d.max_per_tick, d.tick_mins), (60, 15));
+    }
+
+    #[test]
+    fn a_config_that_still_sets_the_unsure_lists_keys_loads() {
+        let _guard = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let body = format!("{MINIMAL}\n[decide]\nask_open_max = 0\nask_lapse_days = 30\n");
+        let d = Config::load(Some(&write(&dir, &body))).unwrap().decide;
+        assert_eq!((d.max_per_tick, d.tick_mins), (60, 15));
     }
 
     #[test]
@@ -3861,29 +3719,17 @@ mode = "off"
     }
 
     #[test]
-    fn a_zero_seat_count_or_a_zero_tick_is_refused_naming_its_own_key() {
+    fn a_zero_tick_is_refused_naming_its_key() {
         let _guard = env_guard();
         let dir = tempfile::tempdir().unwrap();
-        for (line, key, other) in [
-            (
-                "ask_open_max = 0",
-                "decide.ask_open_max",
-                "decide.tick_mins",
-            ),
-            ("tick_mins = 0", "decide.tick_mins", "decide.ask_open_max"),
-        ] {
-            let body = format!("{MINIMAL}\n[decide]\n{line}\n");
-            match Config::load(Some(&write(&dir, &body))) {
-                Err(ConfigError::Invalid(m)) => {
-                    assert!(m.contains(key), "{m}");
-                    assert!(!m.contains(other), "the key that is fine is named: {m}");
-                }
-                other => panic!("expected Invalid for {key}, got {other:?}"),
-            }
+        let body = format!("{MINIMAL}\n[decide]\ntick_mins = 0\n");
+        match Config::load(Some(&write(&dir, &body))) {
+            Err(ConfigError::Invalid(m)) => assert!(m.contains("decide.tick_mins"), "{m}"),
+            other => panic!("expected Invalid, got {other:?}"),
         }
-        let body = format!("{MINIMAL}\n[decide]\nask_open_max = 1\ntick_mins = 1\n");
+        let body = format!("{MINIMAL}\n[decide]\ntick_mins = 1\n");
         let d = Config::load(Some(&write(&dir, &body))).unwrap().decide;
-        assert_eq!((d.ask_open_max, d.tick_mins), (1, 1));
+        assert_eq!(d.tick_mins, 1);
     }
 
     #[test]

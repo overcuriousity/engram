@@ -106,6 +106,21 @@ impl Store {
         Ok(())
     }
 
+    /// Opens of one window's passages up to `until`: what its promotion was earned by.
+    pub async fn passage_opens(&self, corpus_id: &str, idx: i64, until: i64) -> Result<i64> {
+        Ok(sqlx::query_scalar!(
+            r#"SELECT COUNT(*) AS "n!: i64" FROM interaction_events i
+               JOIN artifacts a ON a.id = i.artifact_id
+               WHERE a.corpus_id = ? AND a.segment_idx = ? AND a.provenance = 'passage'
+                 AND i.kind IN ('opened', 'pivoted') AND i.at <= ?"#,
+            corpus_id,
+            idx,
+            until
+        )
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     /// The weakest signal there is, so the sweep uses it only as a tiebreak.
     pub async fn record_dwell(
         &self,

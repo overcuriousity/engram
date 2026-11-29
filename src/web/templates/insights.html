@@ -4,6 +4,14 @@
 {% block regions %}regions-table{% endblock %}
 {% block content %}
 <div class="oc-page-head"><h1 class="oc-text-page">Insights</h1></div>
+{# One state, the first that holds; the switch beside it posts the state it wants. See `web::insights::Health`. #}
+<div class="oc-notice oc-notice--{{ health.kind }} health" role="status">{{ crate::web::icons::icon(health.icon, 16) }}<span class="oc-notice__text"><b>{{ health.state }}</b> · {{ health.gloss }}</span>
+  <form method="post" action="/ui/insights/freeze">
+    <input type="hidden" name="frozen" value="{{ !health.frozen }}">
+    <button class="oc-btn" type="submit">{% if health.frozen %}Resume{% else %}Freeze{% endif %}</button>
+  </form>
+</div>
+{% if !health.frozen %}<p class="muted hint health-gloss">Freeze stops every change it makes · capture, search and ask continue</p>{% endif %}
 {# An empty base hides only the measures; due reminders, sweeps and the queue run regardless. #}
 {% if held.corpora == 0 %}
 <div class="oc-empty"><p>Nothing is held yet.</p><a href="/ui">Capture something</a></div>
@@ -61,7 +69,10 @@
 </h2>
 <div hx-get="/ui/queue" hx-trigger="load" hx-swap="outerHTML"></div>
 
-{% include "_unsure.html" %}
+{% for w in waiting_acts %}
+<p class="muted">{{ w.0 }} · {{ w.1 }} sure, not yet carried out</p>
+{% endfor %}
+{% if let Some(a) = audit %}<p class="muted">{{ a }}</p>{% endif %}
 
 {# One journal of what the base did on its own, each row with its undo. `web::insights::SetAsideRow` is the fold. #}
 {% if !set_aside.is_empty() %}

@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COALESCE(MAX(moved_at), 0) AS \"at!: i64\" FROM decision_thresholds\n                WHERE question_id = ? AND era = ? AND act_moved = 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "at!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c500b84978e6ba92e567b095b8e150a48cd5cd2f76063aacf8b6643d61c35770"
+}

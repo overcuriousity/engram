@@ -154,10 +154,6 @@ context_tokens = 8192
 # After a writer call, a rewrite whose `complete` or `adds_nothing` is below this is not stored.
 # A refusal line, not a pass line; the literal checks run first.
 # refuse_below = 0.25
-# Open questions to a person, at most (at least 1).
-# ask_open_max = 20
-# Days an unanswered question stays open.
-# ask_lapse_days = 30
 # Judgements per tick, at most.
 # max_per_tick = 60
 # Minutes between ticks (at least 1).
@@ -168,30 +164,37 @@ context_tokens = 8192
 # label_overlap_min = 30
 # label_agree_min = 0.85
 # label_select_max = 0.30
-# The lines below move on their own under autonomy "full": with at least tune_min decisions acted on
-# or answered since a line last moved, more than undo_target of them undone raises it a step of 0.02,
-# under half of it lowers it. settled_at moves the same way from your verdicts on decisions.
+# The act lines below move on their own: with at least tune_min decisions
+# acted on since a line last moved, more than undo_target of them undone raises it a step of 0.02;
+# under half of it, with a read left less than a step under the line, lowers it. settled_at moves
+# the same way from your verdicts on decisions.
 # tune_min = 30
 # undo_target = 0.05
-# Background judgement: from act_at it acts, from ask_at it asks a person, below it leaves.
+# Background judgement: from act_at it acts, below it leaves; nobody is asked. ask_at is a plain
+# lower cut-off that nothing moves: what a decision, a search's labels and the pursuit gate read as
+# "likely enough". It must stay below act_at.
 # [decide.bands]
 # act_at = 0.90
 # ask_at = 0.60
 # One question's own bands go under [decide.bands.<id>]; they win over everything else. A question
 # with a starting line below outranks the global act_at / ask_at above.
 # Starting lines, from the replay on a real base (2026-11-14). pair_relation, link_kind and
-# answers_query start at the defaults above; reap_worth starts by asking only:
+# answers_query start at the defaults above. A burial keeps the text in the graveyard and evidence
+# exhumes it, so reap_worth acts alone from the same line:
 # [decide.bands.reap_worth]
-# act_at = 0.99
-# answerable gates writing a pursuit and asks no one, so a line it never reaches stops pursuits:
+# act_at = 0.90
+# answerable gates writing a pursuit, so a line it never reaches stops pursuits:
 # [decide.bands.answerable]
 # act_at = 0.85
 
-# Optional reranker; style is "tei", "cohere" or "vllm".
-# [infer.rerank]
-# base_url = "http://localhost:8001"
-# model = "bge-reranker-v2-m3"
-# style = "tei"
+# The reranker: a cross-encoder over the retrieved pool. Without it search returns vector order,
+# and the cliff and what ask packs are read off vector scores. The README has a one-line endpoint.
+# Remove the block to run without one.
+[infer.rerank]
+base_url = "http://localhost:8001"
+model = "bge-reranker-v2-m3"
+# "tei", "cohere" or "vllm".
+style = "tei"
 # Where it is consulted.
 # apply = ["ask", "search"]
 
@@ -341,6 +344,7 @@ device = 0.8
 viewport = 0.4
 locale = 0.3
 network = 0.6
+# Battery: sent by the phone only.
 power = 0.2
 environment = 0.2
 month_cycle = 0.0
@@ -398,6 +402,8 @@ give_up_window_secs = 300
 max_actions_per_day = 20
 # Quiet seconds before the base sleeps.
 idle_secs = 1800
+# Model-written notes re-checked against their sources per quiet pass; 0 turns the audit off.
+audit_per_run = 5
 
 [capture]
 # Seconds a server-side fetch may take.

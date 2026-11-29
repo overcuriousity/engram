@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE decisions SET band = 'act', state = 'done'\n              WHERE band = 'ask' AND (answered_pick IS NOT NULL OR outcome IS NOT NULL)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "9718cc3cd83d3dc52d95c66441428c6fdf82c9020a74d0c9bec441ed1da52be3"
+}

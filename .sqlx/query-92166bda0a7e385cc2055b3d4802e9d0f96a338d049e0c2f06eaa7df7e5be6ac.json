@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT COUNT(*) FROM decision_thresholds",
+  "query": "SELECT COUNT(*) FROM search_events",
   "describe": {
     "columns": [
       {
@@ -17,5 +17,5 @@
       false
     ]
   },
-  "hash": "eaca5c04a2bcdfe10c7235ff223170d13f25a3b78407a34c0e55daa2db3880ff"
+  "hash": "92166bda0a7e385cc2055b3d4802e9d0f96a338d049e0c2f06eaa7df7e5be6ac"
 }

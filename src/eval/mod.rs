@@ -2,6 +2,7 @@
 //! left behind. `docs/evaluation.md` is the whole of it in prose.
 
 pub mod anchor;
+pub mod baseline;
 pub mod lived;
 pub mod metrics;
 pub mod rehearsed;

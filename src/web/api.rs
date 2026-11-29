@@ -56,6 +56,9 @@ pub struct PatchArtifactRequest {
     pub category: Option<Option<String>>,
     #[serde(default)]
     pub tags: Option<Vec<String>>,
+    /// "Keep as written": see `Chunk::protected`.
+    #[serde(default)]
+    pub protected: Option<bool>,
 }
 
 /// Serde calls this only when the key is present, so the outer `Some` records presence.
@@ -146,10 +149,10 @@ pub struct StatusResponse {
     pub vision: bool,
     pub learn: bool,
     pub recommend: bool,
+    /// The freeze switch: the base changes nothing on its own while set. `POST /freeze` sets it.
+    pub frozen: bool,
     /// Units waiting on a generation model; on a phone, what the closed gate holds back.
     pub waiting_generation: i64,
-    /// Open rows of the Unsure block.
-    pub unsure: i64,
     pub held: HeldBrief,
     /// Null on an empty base.
     pub last_kept: Option<LastKept>,
@@ -1580,7 +1583,12 @@ async fn patch_artifact(
     Path(cid): Path<String>,
     Json(req): Json<PatchArtifactRequest>,
 ) -> Result<Json<crate::store::artifacts::Chunk>> {
-    if req.text.is_none() && req.title.is_none() && req.category.is_none() && req.tags.is_none() {
+    if req.text.is_none()
+        && req.title.is_none()
+        && req.category.is_none()
+        && req.tags.is_none()
+        && req.protected.is_none()
+    {
         return Err(Error::Validation("no fields to update".into()));
     }
     // Validate everything before writing anything, so a rejected request leaves nothing half-applied.
@@ -1632,6 +1640,9 @@ async fn patch_artifact(
     if let Some(t) = &tags {
         tenant.core.store.update_artifact_tags(&cid, t).await?;
     }
+    if let Some(on) = req.protected {
+        tenant.core.store.set_protected(&cid, on).await?;
+    }
 
     let chunk = tenant.core.store.get_artifact(&cid).await?;
     if revectorize {
@@ -1646,6 +1657,17 @@ async fn patch_artifact(
         crate::jobs::read::sync_payload(&tenant.core, &cid).await?;
     }
     Ok(Json(chunk))
+}
+
+#[derive(serde::Deserialize)]
+struct FreezeBody {
+    frozen: bool,
+}
+
+/// The freeze switch; `GET /status` reports it as `frozen`. `204`.
+async fn freeze(tenant: Tenant, Json(b): Json<FreezeBody>) -> Result<StatusCode> {
+    tenant.core.set_frozen(b.frozen).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Into Trash; `POST …/restore` takes it back for 30 days.
@@ -1730,6 +1752,7 @@ async fn status(tenant: Tenant, headers: axum::http::HeaderMap) -> Result<Json<S
         vision: tenant.core.describer.is_some(),
         learn: tenant.core.learn.enabled,
         recommend: tenant.core.recommends(),
+        frozen: tenant.core.frozen().await?,
         waiting_generation: tenant
             .core
             .store
@@ -1739,7 +1762,6 @@ async fn status(tenant: Tenant, headers: axum::http::HeaderMap) -> Result<Json<S
                 &crate::store::jobs::Stage::GENERATORS,
             )
             .await?,
-        unsure: crate::web::unsure::open_count(&tenant.core).await?,
         held: HeldBrief {
             corpora: held_corpora,
             artifacts: held_artifacts,
@@ -1982,6 +2004,7 @@ pub fn api_router(image_max_bytes: usize, pdf_max_bytes: usize) -> Router<AppSta
         )
         .route("/vectors/sample", get(crate::web::vbg::sample))
         .route("/status", get(status))
+        .route("/freeze", post(freeze))
         .route("/moments", get(list_moments))
         .route("/moments/{id}/done", post(moment_done))
         .route("/moments/{id}/undone", post(moment_undone))
@@ -3784,9 +3807,6 @@ pub(crate) mod tests {
             ("PATCH", "/api/v1/artifacts/abc"),
             ("DELETE", "/api/v1/artifacts/abc"),
             ("GET", "/api/v1/status"),
-            ("GET", "/api/v1/unsure"),
-            ("POST", "/api/v1/unsure/x/answer"),
-            ("POST", "/api/v1/unsure/x/again"),
         ] {
             let req = Request::builder()
                 .uri(uri)
@@ -6163,6 +6183,105 @@ mod patch_tests {
             core.store.open_due(0, i64::MAX).await.unwrap()[0].moment.tz,
             "Europe/Berlin"
         );
+    }
+
+    #[tokio::test]
+    async fn keep_as_written_is_set_and_cleared_by_patch_and_read_back() {
+        let (app, token, core, cid) = one_artifact().await;
+        let uri = format!("/api/v1/artifacts/{cid}");
+        let read = Request::builder()
+            .uri(&uri)
+            .header("authorization", format!("Bearer {token}"));
+        let got = json_of(
+            app.clone()
+                .oneshot(read.body(Body::empty()).unwrap())
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(got["protected"], false, "{got}");
+
+        for on in [true, false] {
+            let res = app
+                .clone()
+                .oneshot(patch_json(
+                    &uri,
+                    &token,
+                    serde_json::json!({ "protected": on }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(json_of(res).await["protected"], on);
+            assert_eq!(core.store.get_artifact(&cid).await.unwrap().protected, on);
+            let read = Request::builder()
+                .uri(&uri)
+                .header("authorization", format!("Bearer {token}"));
+            let got = json_of(
+                app.clone()
+                    .oneshot(read.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(got["protected"], on, "{got}");
+        }
+        // The mark moves no text: nothing is queued to embed, and the body stands.
+        assert!(core.store.claim_job().await.unwrap().is_none());
+        assert_eq!(
+            core.store.get_artifact(&cid).await.unwrap().text,
+            "the body"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_freeze_switch_is_set_over_the_api_and_status_says_so() {
+        let (app, token, core) = app_token_and_core().await;
+        let frozen = |app: axum::Router, token: String| async move {
+            let req = Request::builder()
+                .uri("/api/v1/status")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            json_of(app.oneshot(req).await.unwrap()).await["frozen"].clone()
+        };
+        assert_eq!(frozen(app.clone(), token.clone()).await, false);
+
+        for on in [true, false] {
+            let res = app
+                .clone()
+                .oneshot(post_json(
+                    "/api/v1/freeze",
+                    &token,
+                    serde_json::json!({ "frozen": on }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::NO_CONTENT);
+            assert_eq!(core.frozen().await.unwrap(), on);
+            assert_eq!(frozen(app.clone(), token.clone()).await, on);
+        }
+
+        // Not without a token, and not without saying which way.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/freeze")
+                    .method("POST")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"frozen":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert!(!core.frozen().await.unwrap());
+        let res = app
+            .oneshot(post_json("/api/v1/freeze", &token, serde_json::json!({})))
+            .await
+            .unwrap();
+        assert!(res.status().is_client_error());
     }
 }
 

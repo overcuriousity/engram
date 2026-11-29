@@ -266,10 +266,23 @@ impl Core {
         })
     }
 
-    /// Whether `job` may act at all and has not spent its own day.
+    /// The freeze switch, read off the base at each act: capture, search and ask go on, and so
+    /// does recording; no corpus act, no ranking move, no judgement line and no audit does. An
+    /// undo on retrieval evidence still runs, since it puts back what the base itself changed.
+    pub async fn frozen(&self) -> crate::error::Result<bool> {
+        self.store.frozen().await
+    }
+
+    pub async fn set_frozen(&self, on: bool) -> crate::error::Result<()> {
+        self.store.set_frozen(on).await?;
+        tracing::info!(frozen = on, "the freeze switch was set");
+        Ok(())
+    }
+
+    /// Whether `job` has not spent its own day. Never while frozen.
     pub async fn may_act(&self, job: crate::store::actions::Job) -> crate::error::Result<bool> {
-        if !self.evolve.autonomous.acts_on_corpus() {
-            return Ok(true);
+        if self.frozen().await? {
+            return Ok(false);
         }
         Ok(!self.budget(job).await?.spent())
     }
@@ -295,6 +308,17 @@ impl Core {
         action_id: &str,
         by: crate::store::actions::UndoneBy,
     ) -> crate::error::Result<()> {
+        self.uncondense_because(action_id, by, "the earlier version is back")
+            .await
+    }
+
+    /// `uncondense`, with the reason the journal row keeps.
+    pub async fn uncondense_because(
+        &self,
+        action_id: &str,
+        by: crate::store::actions::UndoneBy,
+        reason: &str,
+    ) -> crate::error::Result<()> {
         use crate::error::Error;
         let a = self.store.action(action_id).await?.ok_or(Error::NotFound)?;
         if a.kind != crate::store::actions::Kind::Condense {
@@ -313,7 +337,7 @@ impl Core {
                 &a.subject_id,
                 crate::store::actions::Kind::Condense,
                 by,
-                "the earlier version is back",
+                reason,
             )
             .await?;
         self.store
@@ -595,8 +619,8 @@ impl Core {
 
     /// Only under `[learn] mode = "full"`; in `learning` the harness measures a ranking nothing has
     /// moved.
-    pub fn moves_ranking(&self) -> bool {
-        self.evolve.autonomous.moves_ranking() && self.learn.mode == crate::config::LearnMode::Full
+    pub fn tunes_ranking(&self) -> bool {
+        self.learn.mode == crate::config::LearnMode::Full
     }
 
     /// `false` means no `[infer.ask]`: no ask page, no nav entry, no MCP tool, no `/api/ask`.
@@ -881,6 +905,45 @@ mod tests {
     use super::*;
     use crate::config::Config;
 
+    #[tokio::test]
+    async fn a_frozen_base_leaves_a_sure_decision_waiting_and_the_next_sweep_applies_it() {
+        use crate::core::judging::test_support::{
+            CHOICE, TestApplier, by_state, core_with, q_choice, subjects,
+        };
+        use crate::core::judging::{ask, settle};
+        use crate::store::decision_log::State;
+        // An applier that spends no job: the daily pace is not what holds it.
+        let (core, ap, dec) = core_with(TestApplier::new(CHOICE).spending(None), by_state).await;
+        assert!(!core.frozen().await.unwrap(), "a base starts thawed");
+        assert!(
+            core.may_act(crate::store::actions::Job::Dedupe)
+                .await
+                .unwrap()
+        );
+        core.set_frozen(true).await.unwrap();
+        assert!(
+            !core
+                .may_act(crate::store::actions::Job::Dedupe)
+                .await
+                .unwrap()
+        );
+
+        let d = ask(&core, &q_choice(), subjects("a"), Some("0.95"))
+            .await
+            .unwrap();
+        let d = settle(&core, d).await.unwrap();
+        assert_eq!(d.state, State::Waiting);
+        assert_eq!(crate::jobs::decisions::run(&core).await.unwrap().applied, 0);
+        assert!(ap.applied().is_empty(), "a frozen base acted");
+
+        core.set_frozen(false).await.unwrap();
+        let calls = dec.calls();
+        let r = crate::jobs::decisions::run(&core).await.unwrap();
+        assert_eq!(r.applied, 1);
+        assert_eq!(dec.calls(), calls, "the waiting act was asked about again");
+        assert_eq!(ap.applied().len(), 1);
+    }
+
     fn crowded(n: usize) -> Vec<Vec<f32>> {
         let mut state = 0x2545_f491u32;
         let mut next = move || {
@@ -1108,26 +1171,19 @@ mod tests {
 
         // `Config` has no `Default`; the committed example file is a real config.
         let mut cfg = Config::load(Some(std::path::Path::new("config.example.toml"))).unwrap();
-        assert!(
-            cfg.infer.rerank.is_none(),
-            "the example config sets no reranker"
-        );
+        let role = cfg
+            .infer
+            .rerank
+            .as_ref()
+            .expect("the example config assumes a reranker");
+        assert_eq!(role.base_url, "http://localhost:8001");
+        assert!(matches!(role.style, crate::config::RerankStyle::Tei));
         let core = Core::from_config(&cfg, vectors.clone(), store.clone());
-        assert!(core.reranker.is_none());
-
-        cfg.infer.rerank = Some(crate::config::RerankRole {
-            base_url: "http://localhost:8001".into(),
-            model: "bge-reranker-v2-m3".into(),
-            api_key: None,
-            style: crate::config::RerankStyle::Tei,
-            timeout_secs: 60,
-            apply: vec![
-                crate::config::RerankApply::Ask,
-                crate::config::RerankApply::Search,
-            ],
-        });
-        let core = Core::from_config(&cfg, vectors, store);
         assert!(core.reranker.is_some());
+
+        cfg.infer.rerank = None;
+        let core = Core::from_config(&cfg, vectors, store);
+        assert!(core.reranker.is_none(), "a file without the block has none");
     }
 
     #[tokio::test]

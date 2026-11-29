@@ -13,10 +13,19 @@ pub async fn arm(core: &Core, artifact_id: &str) -> Result<()> {
         .await
 }
 
+/// Whether the base may rewrite this note in place: live text a model wrote that nobody has
+/// edited or marked. A passage is corpus text and is promoted; a capture's note is a person's.
+pub(crate) async fn rewritable(core: &Core, c: &crate::store::artifacts::Chunk) -> Result<bool> {
+    Ok(c.provenance.is_a_rewrite()
+        && !c.protected
+        && c.in_results()
+        && !core.store.artifact_edited(&c.id).await?)
+}
+
 pub async fn run(core: &Core, artifact_id: &str) -> Result<()> {
     let c = core.store.get_artifact(artifact_id).await?;
-    // A passage is corpus text and is promoted, not condensed.
-    if c.provenance == crate::store::artifacts::Provenance::Passage || !c.in_results() {
+    // Read again at the unit: an edit or a mark can land while it waits.
+    if !rewritable(core, &c).await? {
         return Ok(());
     }
     // Re-checked at the unit: the write and the `enqueue` are in different databases, so a retry
@@ -47,15 +56,7 @@ pub async fn run(core: &Core, artifact_id: &str) -> Result<()> {
         );
         return Ok(());
     }
-    // Both gates re-read at the unit. `acts_on_corpus()` too: `may_act` is always true below
-    // "full", and `jobs::retract` is off there, so nothing could undo it.
-    if !core.evolve.autonomous.acts_on_corpus() {
-        tracing::info!(
-            artifact_id,
-            "the corpus rules are switched off; the condensation is dropped"
-        );
-        return Ok(());
-    }
+    // The gate is re-read at the unit.
     if !core.may_act(crate::store::actions::Job::Sleep).await? {
         tracing::info!(
             artifact_id,
@@ -229,7 +230,6 @@ mod tests {
 
     async fn core_with(replies: Vec<String>) -> (Core, Arc<ScriptedCompleter>) {
         let mut core = crate::core::test_support::test_core().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
         let writer = Arc::new(ScriptedCompleter::new(replies));
         core.generator = Some(writer.clone());
         (core, writer)
@@ -429,29 +429,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_row_armed_under_full_writes_nothing_once_the_permission_is_gone() {
-        for level in [
-            crate::config::Autonomy::Off,
-            crate::config::Autonomy::Ranking,
-        ] {
-            let (mut core, writer) = core_with(vec![reply("`mount -o loop /dev/loop0`")]).await;
-            let id = synthesized(&core).await;
-            arm(&core, &id).await.unwrap();
-            core.evolve.autonomous = level;
-            run(&core, &id).await.unwrap();
-            assert_eq!(
-                writer.calls(),
-                0,
-                "the permission is read before the call: {level:?}"
-            );
-            assert!(
-                core.store.versions_of(&id).await.unwrap().is_empty(),
-                "an artifact the operator did not permit rewriting was rewritten: {level:?}"
-            );
-        }
-    }
-
-    #[tokio::test]
     async fn a_condensation_that_fails_the_check_changes_nothing() {
         let (mut core, writer) = core_with(vec![reply(
             "The loop mount needs `mount -o loop /dev/loop0`.",
@@ -539,5 +516,61 @@ mod tests {
         run(&core, &id).await.unwrap();
         assert!(core.store.versions_of(&id).await.unwrap().is_empty());
         assert_eq!(core.store.get_artifact(&id).await.unwrap().text, before);
+    }
+
+    #[tokio::test]
+    async fn only_text_a_model_wrote_and_nobody_touched_or_marked_is_condensed() {
+        use crate::store::artifacts::{NewArtifact, Provenance};
+        const LONG: &str = "A long explanation of why the loop mount needs `mount -o loop /dev/loop0` and how it was found after three dead ends.";
+        let shorter = "The loop mount needs `mount -o loop /dev/loop0`.";
+        let (core, writer) = core_with(vec![reply(shorter)]).await;
+
+        // What a person typed beside a capture, and the source's own words.
+        let src = core.store.insert_corpus("raw", "web", None).await.unwrap();
+        for provenance in [Provenance::Note, Provenance::Passage] {
+            let id = core
+                .store
+                .insert_artifacts_with_provenance(
+                    &src.id,
+                    &[NewArtifact {
+                        text: LONG.into(),
+                        ..Default::default()
+                    }],
+                    provenance,
+                )
+                .await
+                .unwrap()[0]
+                .id
+                .clone();
+            run(&core, &id).await.unwrap();
+            assert_eq!(core.store.get_artifact(&id).await.unwrap().text, LONG);
+        }
+        // A model's rewrite a person has edited is theirs.
+        let edited = synthesized(&core).await;
+        core.store
+            .update_artifact_text(&edited, LONG)
+            .await
+            .unwrap();
+        run(&core, &edited).await.unwrap();
+        assert_eq!(core.store.get_artifact(&edited).await.unwrap().text, LONG);
+        // And one marked "keep as written" stays as written.
+        let marked = synthesized(&core).await;
+        core.store.set_protected(&marked, true).await.unwrap();
+        run(&core, &marked).await.unwrap();
+        assert_eq!(core.store.get_artifact(&marked).await.unwrap().text, LONG);
+        assert_eq!(
+            writer.calls(),
+            0,
+            "the writer was asked to rewrite a person's text"
+        );
+
+        // The mark cleared, the same note is the base's to condense again.
+        core.store.set_protected(&marked, false).await.unwrap();
+        run(&core, &marked).await.unwrap();
+        assert_eq!(writer.calls(), 1);
+        assert_eq!(
+            core.store.get_artifact(&marked).await.unwrap().text,
+            shorter
+        );
     }
 }

@@ -254,6 +254,19 @@ impl Store {
         .await?)
     }
 
+    /// How many answers drew on this artifact, and when the last one did.
+    pub async fn answers_citing(&self, artifact_id: &str) -> Result<(i64, Option<i64>)> {
+        let r = sqlx::query!(
+            r#"SELECT COUNT(DISTINCT c.event_id) AS "n!: i64", MAX(e.created_at) AS "last: i64"
+               FROM ask_citations c JOIN ask_events e ON e.id = c.event_id
+               WHERE c.artifact_id = ? AND c.used = 1"#,
+            artifact_id
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok((r.n, r.last))
+    }
+
     pub async fn judge_ask(&self, id: &str, verdict: AskVerdict) -> Result<()> {
         one_row(
             sqlx::query!(

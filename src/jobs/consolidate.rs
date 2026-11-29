@@ -253,7 +253,8 @@ pub async fn run(core: &Core) -> Result<Outcome> {
         let Some(keep) = keeper(group) else {
             continue;
         };
-        for c in group.iter().filter(|c| c.id != keep.id) {
+        // A note a person marked stays in results beside its twin.
+        for c in group.iter().filter(|c| c.id != keep.id && !c.protected) {
             if crate::jobs::try_supersede(core, &c.id, &keep.id, "a near-identical artifact").await
             {
                 hidden.insert(c.id.clone());
@@ -2026,7 +2027,6 @@ pub(crate) mod tests {
         use crate::store::decision_log::State;
         let mut core = test_core().await;
         crate::jobs::dedupe::tests::deciding(&mut core, "b_replaces_a", 0.95);
-        core.evolve.autonomous = crate::config::Autonomy::Full;
         core.evolve.max_actions_per_day = 0;
         let ids = disagreeing(&core).await;
         assert_eq!(
@@ -2260,5 +2260,25 @@ pub(crate) mod tests {
                 .is_empty(),
             "a pair refused before any call was made is still refused"
         );
+    }
+
+    #[tokio::test]
+    async fn the_cluster_pass_leaves_a_marked_twin_in_results() {
+        let core = test_core().await;
+        let ids = seed_related(&core, &[("first", [1.0, 0.0]), ("second", [0.9999, 0.01])]).await;
+        // The older member is the one the pass would hide.
+        core.store.set_protected(&ids[0], true).await.unwrap();
+        core.store
+            .record_settled_pair(&ids[0], &ids[1], 0.999, PairState::NearIdentical)
+            .await
+            .unwrap();
+        core.vectors.delete_artifacts(&ids).await.unwrap();
+
+        let out = run(&core).await.unwrap();
+
+        assert_eq!(out.superseded, 0, "{out:?}");
+        for id in &ids {
+            assert!(core.store.get_artifact(id).await.unwrap().in_results());
+        }
     }
 }

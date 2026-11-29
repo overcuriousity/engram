@@ -191,6 +191,7 @@ pub struct Bundle {
     /// The UA client hint's brand, or the family parsed from the UA string.
     pub ua_family: Option<String>,
     pub cores: Option<f32>,
+    /// From the phone only, as the battery and the output count below: a browser sends `null`.
     pub memory_gb: Option<f32>,
     pub touch: Option<bool>,
     /// `portrait` | `landscape`.
@@ -778,6 +779,29 @@ mod tests {
             );
         }
         assert!(BLOCKS.iter().all(|b| !b.label.is_empty()));
+    }
+
+    #[test]
+    fn a_stored_bundle_from_before_the_browser_stopped_reading_the_battery_still_encodes() {
+        let raw = r#"{"tz":"Europe/Berlin","memory_gb":8,"battery_level":0.4,"charging":true,
+            "audio_outputs":2,"color_scheme":"dark"}"#;
+        let b = parse_bundle(raw);
+        assert_eq!(b.battery_level, Some(0.4));
+        assert_eq!(b.audio_outputs, Some(2));
+        let v = encode(FRIDAY, &b, &weights());
+        assert!(
+            norm(slice_of(&v, "power")) > 0.0,
+            "the stored battery is read"
+        );
+        assert!(norm(slice_of(&v, "environment")) > 0.0);
+    }
+
+    #[test]
+    fn the_browser_reads_no_battery_memory_or_output_count() {
+        let js = include_str!("../../assets/app.js");
+        for probe in ["getBattery", "deviceMemory", "audiooutput"] {
+            assert!(!js.contains(probe), "app.js still reads {probe}");
+        }
     }
 
     #[test]
