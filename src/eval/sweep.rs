@@ -162,26 +162,67 @@ fn better(cand: Option<usize>, base: Option<usize>) -> bool {
     }
 }
 
-/// Replayed pairs a candidate needs behind it. Applied by `score` and `rerank_flip`, not in
+/// Replayed units a candidate needs behind it. Applied by `score` and `rerank_flip`, not in
 /// `recommend`, which `jobs::retract` also uses over a single artifact's observations.
 pub const MIN_PAIRS: usize = 10;
 
-/// The gate: two net better pairs and no loss on either aggregate; ties keep the current values.
-/// Sample size is the caller's question (see `MIN_PAIRS`).
+/// The family-wise chance of adopting a change that is noise, over one pass's comparisons.
+pub const ALPHA: f64 = 0.05;
+
+/// Units `cand` placed better than `base`, and worse; ties are neither.
+pub fn discordant(base: &[Option<usize>], cand: &[Option<usize>]) -> (usize, usize) {
+    let count = |f: fn(Option<usize>, Option<usize>) -> bool| {
+        base.iter().zip(cand).filter(|(b, c)| f(**c, **b)).count()
+    };
+    (count(better), count(|c, b| better(b, c)))
+}
+
+/// The gate for taking an act back: two net better pairs and no loss on either aggregate. Easy
+/// on purpose, so an undo is never the hard direction; adoption goes through `adopts`.
 pub fn recommend(base: &[Option<usize>], cand: &[Option<usize>]) -> bool {
-    let improved = base
-        .iter()
-        .zip(cand)
-        .filter(|(b, c)| better(**c, **b))
-        .count() as i64;
-    let worsened = base
-        .iter()
-        .zip(cand)
-        .filter(|(b, c)| better(**b, **c))
-        .count() as i64;
-    improved - worsened >= 2
+    let (improved, worsened) = discordant(base, cand);
+    improved as i64 - worsened as i64 >= 2
         && recall_at(cand, LIMIT) >= recall_at(base, LIMIT)
         && mrr(cand) >= mrr(base)
+}
+
+/// P(X >= k) for X ~ Binomial(n, 1/2), summed exactly; in logs so a large `n` cannot underflow
+/// to a zero that reads as certainty.
+pub fn sign_tail(k: usize, n: usize) -> f64 {
+    let ln_half_n = n as f64 * 0.5f64.ln();
+    let mut ln_choose = 0.0;
+    let mut p = 0.0;
+    for i in 0..=n {
+        if i >= k {
+            p += (ln_choose + ln_half_n).exp();
+        }
+        ln_choose += ((n - i) as f64).ln() - ((i + 1) as f64).ln();
+    }
+    p.min(1.0)
+}
+
+/// The two-sided sign test over discordant units; 1.0 where there are none.
+pub fn sign_test(improved: usize, worsened: usize) -> f64 {
+    (2.0 * sign_tail(improved.max(worsened), improved + worsened)).min(1.0)
+}
+
+/// The gate for adopting: an exact one-sided sign test on the discordant units at `ALPHA` over
+/// `comparisons` (Bonferroni: every candidate one pass scores), and no loss on either aggregate.
+/// Units must be independent; see `units`.
+pub fn adopts(base: &[Option<usize>], cand: &[Option<usize>], comparisons: usize) -> bool {
+    let (improved, worsened) = discordant(base, cand);
+    sign_tail(improved, improved + worsened) <= ALPHA / comparisons.max(1) as f64
+        && recall_at(cand, LIMIT) >= recall_at(base, LIMIT)
+        && mrr(cand) >= mrr(base)
+}
+
+/// Which gate `score` holds its grid to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Gate {
+    /// `adopts`, over the grid's candidates.
+    Adopt,
+    /// `recommend`: the watch asking whether a generation's parent does better.
+    TakeBack,
 }
 
 /// How many knobs a candidate moves off the running configuration: the last tie-break, so
@@ -228,6 +269,49 @@ impl Pair {
 /// `observations.rank` is 1-based and unbounded.
 pub(crate) fn served_at(rank: Option<i64>) -> Option<usize> {
     rank.map(|r| (r - 1).max(0) as usize).filter(|r| *r < LIMIT)
+}
+
+/// A query as two searches of it are compared: trimmed, lowercased, whitespace collapsed.
+pub(crate) fn normalised(query: &str) -> String {
+    query
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Pairs folded into independent units, one per normalised query. Any of its pairs' artifacts
+/// satisfies a unit, so its rank is the best over them; it keeps its first pair's vector and
+/// priming, and the best served rank, a reranked one before any other.
+pub(crate) fn units(pairs: Vec<Pair>) -> Vec<Pair> {
+    let mut at: std::collections::HashMap<String, usize> = Default::default();
+    let mut out: Vec<Pair> = Vec::new();
+    for p in pairs {
+        let Some(&i) = at.get(&normalised(&p.query)) else {
+            at.insert(normalised(&p.query), out.len());
+            out.push(p);
+            continue;
+        };
+        let unit = &mut out[i];
+        for id in p.satisfies {
+            if !unit.satisfies.contains(&id) {
+                unit.satisfies.push(id);
+            }
+        }
+        for id in p.exclude {
+            if !unit.exclude.contains(&id) {
+                unit.exclude.push(id);
+            }
+        }
+        let key = |reranked: bool, rank: Option<i64>| (!reranked, rank.unwrap_or(i64::MAX));
+        if p.served_rank.is_some()
+            && key(p.served_reranked, p.served_rank) < key(unit.served_reranked, unit.served_rank)
+        {
+            unit.served_rank = p.served_rank;
+            unit.served_reranked = p.served_reranked;
+        }
+    }
+    out
 }
 
 /// Pairs one pass draws on, both kinds together: work is pairs times candidates, and the flip
@@ -495,13 +579,14 @@ pub(crate) struct Scored {
 }
 
 /// Rank `pairs` under every configuration in `grid` (which must carry `current`) and pick the
-/// winner. `None` when a search or question recorded after `stop_after` ends the pass.
+/// winner among those clearing `gate`. `None` when a search or question recorded after `stop_after` ends the pass.
 pub(crate) async fn score(
     core: &Core,
     pairs: &[Pair],
     grid: Vec<RankingParams>,
     current: RankingParams,
     rerank: bool,
+    gate: Gate,
     stop_after: Option<i64>,
 ) -> Result<Option<Scored>> {
     let Some(ranks) = ranks_over_grid(core, pairs, &grid, rerank, stop_after).await? else {
@@ -524,7 +609,11 @@ pub(crate) async fn score(
 
     let mut best: Option<usize> = None;
     for cand in (0..grid.len()).filter(|i| *i != base_at) {
-        if !recommend(base, &ranks[cand]) {
+        let clears = match gate {
+            Gate::Adopt => adopts(base, &ranks[cand], grid.len() - 1),
+            Gate::TakeBack => recommend(base, &ranks[cand]),
+        };
+        if !clears {
             continue;
         }
         // MRR, then recall, then fewest knobs moved; the gate refused anything that costs either.
@@ -546,6 +635,11 @@ pub(crate) async fn score(
 }
 
 impl Scored {
+    /// Candidates this was scored over: what `ALPHA` was divided by.
+    pub(crate) fn comparisons(&self) -> usize {
+        self.grid.len() - 1
+    }
+
     pub(crate) fn winner(&self) -> Option<RankingParams> {
         self.best.map(|i| self.grid[i])
     }
@@ -619,12 +713,14 @@ impl FlipOffer {
     }
 }
 
-/// Offer the rerank flip if a reranker serves search and the flip clears `recommend` against
-/// the served ranks, the only row with the live reranker in it.
+/// Offer the rerank flip if a reranker serves search and the flip clears `adopts` against the
+/// served ranks, the only row with the live reranker in it. `comparisons` counts this one and the
+/// ladder candidates the same pass scored first: one pass is one family of tests.
 pub(crate) async fn rerank_flip(
     core: &Core,
     pairs: &[Pair],
     current: RankingParams,
+    comparisons: usize,
     stop_after: Option<i64>,
 ) -> Result<FlipOffer> {
     if !core.reranks_search() {
@@ -654,7 +750,7 @@ pub(crate) async fn rerank_flip(
         }
         ranks.push(rank_of(core, pair, flipped, flipped.rerank).await?);
     }
-    if !recommend(&served, &ranks) {
+    if !adopts(&served, &ranks, comparisons) {
         return Ok(FlipOffer::Held);
     }
     Ok(FlipOffer::Offered(Flip {
@@ -747,13 +843,18 @@ pub(crate) mod test_support {
 
     /// One web search of `QUERY` judged a hit on `expect`, as the bar records one; the event id.
     pub(crate) async fn judge(core: &crate::core::Core, expect: &str) -> String {
+        judge_as(core, QUERY, expect).await
+    }
+
+    /// `judge` under another wording with `QUERY`'s vector, so several are several units.
+    pub(crate) async fn judge_as(core: &crate::core::Core, query: &str, expect: &str) -> String {
         let query_vec = core.embedder.embed_query(QUERY).await.unwrap();
         let id = core
             .store
             .record_search(
                 crate::store::feedback::NewEvent {
                     fold_onto: None,
-                    query: QUERY.into(),
+                    query: query.into(),
                     door: Door::Ui,
                     scope: None,
                     filters: "{}".into(),
@@ -763,7 +864,7 @@ pub(crate) mod test_support {
                     answered: false,
                     context: None,
                 },
-                // Folding off: two identical queries are the two pairs the gate needs.
+                // Folding off: the store keeps every search its own row.
                 0,
             )
             .await
@@ -1253,7 +1354,7 @@ mod tests {
         let pairs: Vec<Pair> = (0..5)
             .flat_map(|_| [served_pair(&order, 0, 5), served_pair(&order, 1, 4)])
             .collect();
-        let flip = rerank_flip(&core, &pairs, current, None)
+        let flip = rerank_flip(&core, &pairs, current, 1, None)
             .await
             .unwrap()
             .offered()
@@ -1294,7 +1395,7 @@ mod tests {
             pairs.iter().all(|p| p.served().is_none()),
             "narrowed to the window, both are misses — which is the point"
         );
-        let flip = rerank_flip(&core, &pairs, current, None)
+        let flip = rerank_flip(&core, &pairs, current, 1, None)
             .await
             .unwrap()
             .offered()
@@ -1318,7 +1419,7 @@ mod tests {
             .flat_map(|_| [served_pair(&order, 0, 0), served_pair(&order, 1, 1)])
             .collect();
         assert!(matches!(
-            rerank_flip(&core, &pairs, current, None).await.unwrap(),
+            rerank_flip(&core, &pairs, current, 1, None).await.unwrap(),
             FlipOffer::Held
         ));
     }
@@ -1343,7 +1444,7 @@ mod tests {
             "the search this test leans on was recorded"
         );
         assert!(matches!(
-            rerank_flip(&core, &pairs, current, Some(started - 1))
+            rerank_flip(&core, &pairs, current, 1, Some(started - 1))
                 .await
                 .unwrap(),
             FlipOffer::Stopped
@@ -1359,7 +1460,7 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let pairs = vec![served_pair(&order, 0, 5), served_pair(&order, 1, 4)];
         assert!(matches!(
-            rerank_flip(&core, &pairs, current, None).await.unwrap(),
+            rerank_flip(&core, &pairs, current, 1, None).await.unwrap(),
             FlipOffer::Held
         ));
     }
@@ -1382,7 +1483,7 @@ mod tests {
             ..served_pair(&order, 3, 3)
         });
         let before = reranker.calls();
-        let _ = rerank_flip(&core, &pairs, current, None).await.unwrap();
+        let _ = rerank_flip(&core, &pairs, current, 1, None).await.unwrap();
         assert_eq!(reranker.calls() - before, MIN_PAIRS);
     }
 
@@ -1406,6 +1507,103 @@ mod tests {
             !recommend(&base, &[Some(0), Some(0), None, Some(3)]),
             "two climbed and one fell out of the head: MRR must not pay for it"
         );
+    }
+
+    /// `improved` units climbing and `worsened` falling, among ties.
+    fn moved_by(improved: usize, worsened: usize) -> (Vec<Option<usize>>, Vec<Option<usize>>) {
+        let base = vec![Some(5); improved + worsened + 4];
+        let mut cand = base.clone();
+        cand[..improved].fill(Some(1));
+        cand[improved..improved + worsened].fill(Some(6));
+        (base, cand)
+    }
+
+    #[test]
+    fn the_sign_tail_is_the_exact_binomial_one() {
+        assert!((sign_tail(2, 2) - 0.25).abs() < 1e-12);
+        assert!((sign_tail(6, 6) - 1.0 / 64.0).abs() < 1e-12);
+        assert!((sign_tail(9, 9) - 1.0 / 512.0).abs() < 1e-12);
+        // 1 + 10 + 45 of 1024.
+        assert!((sign_tail(8, 10) - 56.0 / 1024.0).abs() < 1e-12);
+        assert_eq!(sign_tail(0, 0), 1.0, "no discordant unit is no evidence");
+        assert!((sign_tail(0, 7) - 1.0).abs() < 1e-12);
+        let big = sign_tail(1100, 2000);
+        assert!(big > 0.0 && big < 1e-5, "no underflow to certainty: {big}");
+        assert!((sign_test(1, 5) - 2.0 * 7.0 / 64.0).abs() < 1e-12);
+        assert_eq!(sign_test(3, 3), 1.0);
+        assert_eq!(sign_test(0, 0), 1.0);
+    }
+
+    #[test]
+    fn adoption_needs_a_sign_test_the_number_of_candidates_cannot_explain() {
+        let (base, cand) = moved_by(2, 0);
+        assert!(recommend(&base, &cand), "enough to take an act back");
+        assert!(!adopts(&base, &cand, 1), "two of two is one in four");
+
+        let (base, cand) = moved_by(5, 0);
+        assert!(adopts(&base, &cand, 1), "one in thirty-two, alone");
+
+        let (base, cand) = moved_by(6, 0);
+        assert!(!adopts(&base, &cand, 21), "0.0156 against 0.05 / 21");
+        let (base, cand) = moved_by(9, 0);
+        assert!(adopts(&base, &cand, 21), "0.00195 against 0.0024");
+
+        let (base, cand) = moved_by(9, 3);
+        assert!(!adopts(&base, &cand, 1), "nine of twelve is 0.073");
+        assert!(!adopts(&base, &base, 1), "a tie keeps the current values");
+        // Five climb one place and one falls out of the head: the test passes, MRR does not.
+        let base = vec![
+            Some(5),
+            Some(5),
+            Some(5),
+            Some(5),
+            Some(5),
+            Some(0),
+            Some(0),
+        ];
+        let cand = vec![
+            Some(4),
+            Some(4),
+            Some(4),
+            Some(4),
+            Some(4),
+            Some(9),
+            Some(0),
+        ];
+        assert!(!adopts(&base, &cand, 1), "an aggregate must not pay for it");
+    }
+
+    #[test]
+    fn a_question_asked_four_times_is_one_unit() {
+        let pair = |query: &str, artifact: &str, served: Option<i64>, reranked: bool| Pair {
+            query: query.into(),
+            satisfies: vec![artifact.into()],
+            query_vec: None,
+            priming: None,
+            served_rank: served,
+            served_reranked: reranked,
+            exclude: Vec::new(),
+        };
+        let folded = units(vec![
+            pair("the image will not mount", "a", Some(4), true),
+            pair("  The image  will not MOUNT ", "b", Some(2), true),
+            pair("the image will not mount", "a", Some(1), false),
+            pair("the image will not mount", "c", None, true),
+            pair("another question", "d", Some(3), false),
+        ]);
+        assert_eq!(folded.len(), 2);
+        assert_eq!(folded[0].query, "the image will not mount");
+        assert_eq!(
+            folded[0].satisfies,
+            ["a", "b", "c"],
+            "any of them answers it"
+        );
+        assert_eq!(
+            (folded[0].served_rank, folded[0].served_reranked),
+            (Some(2), true),
+            "the best place a reranked list served it at"
+        );
+        assert_eq!(folded[1].satisfies, ["d"]);
     }
 
     #[test]

@@ -207,13 +207,33 @@ gave; a pass's are those searches run again, now, under each setting, through
 a door that leaves priming out except where the search recorded it. Both are
 honest and neither substitutes for the other.
 
-A candidate is adopted only when **at least two pairs are net better, neither
-aggregate is worse, and at least ten pairs were replayed**. That floor is the
-whole safety of running it automatically: on fifty pairs a single flipped pair
-is two points of recall, and an aggregate delta alone cannot tell one from a
-real improvement. Ties keep the current values. What clears the gate is then
+Evidence is counted in **units**, not pairs: every pair with the same query —
+trimmed, lowercased, whitespace collapsed — is one unit, answered by any of
+its artifacts and ranked at the best of them. The same question asked four
+times is one piece of evidence.
+
+A candidate is adopted only when **an exact one-sided sign test over the units
+it moved clears 0.05 divided by the number of candidates the pass scored,
+neither aggregate is worse, and at least ten units were replayed**. The test
+counts the units placed better and the units placed worse, drops the ties, and
+asks how likely that many improvements are from a fair coin:
+p = P(X ≥ improved | n = improved + worsened, ½), summed exactly. Dividing by
+the number of candidates (Bonferroni) holds the chance that a whole pass adopts
+noise at 0.05. Against a full grid of 21 candidates the line is 0.0024: nine
+better and none worse clears it (0.0020), six and none (0.016) does not, and
+two and none (0.25) clears nothing at any grid. The rerank flip is asked in
+the same pass after the ladder proposed nothing, so it is one more comparison
+of the same family and is held to 0.05 over the ladder's candidates plus one.
+The associated band and the review threshold replay nothing and keep their
+own rules. Ties keep the current values. What clears the gate is then
 replayed on the base's own probes and refused if it loses there; what is
 adopted is watched while it serves and reverted when it does not hold.
+
+Taking a move back is deliberately easier and is not corrected: the watch's
+replay of a generation's own observations under its parent, and
+`jobs::retract` over one artifact's observations, still ask for two net
+better and neither aggregate worse. An undo that was wrong costs a move the
+next pass can make again.
 
 Every pass is recorded in `eval_runs` with the settings that produced it and
 the pairs that moved, quiet or not, and the generation it adopted or refused
@@ -221,6 +241,27 @@ names that row. That is the rule at the top of this file about never writing
 a number without its configuration, made structural rather than asked for.
 `config.toml` is never written: the file is the operator's starting point, and
 `/ui/insights` says which generation is live.
+
+### Against plain retrieval
+
+`engram --replay-searches --user SUBJECT` asks what all of this earns. It
+replays every search a person vouched for — a *Yes*, an open, an excerpt an
+answer used; no model label and no probe — as units, under the current embed
+model, with the stored vectors, through the same door the idle pass uses. The
+arms: **plain** (hybrid retrieval and the reranker; recency, priming, the
+sitting, trails and the band off; cap and pool depth as the file has them),
+**full** (the live generation, primed with what each search recorded), and
+**full** less one mechanism each. For every arm recall@10, MRR and where the
+answers landed; for full against plain and against each one-off arm the units
+placed better, worse and the same, with the exact two-sided sign test. Above
+that, the recorded use by month: searches, the share that ended in an open or
+a *Yes*, in a give-up, in a gap, the rank of the first open, and asks with the
+share abstained. `--json` prints the same as JSON.
+
+It opens both databases read-only and writes nothing anywhere. It replays on
+today's corpus, trails and links rather than the ones each search saw, leaves
+out the trail made from the replayed query as every replay does, does not
+replay the associated band, and has few units: read the counts and the p.
 
 What this does **not** cover: the embedding model and its templates — they
 change the vector geometry rather than the order over it, and no runtime
@@ -252,8 +293,10 @@ to run *something* and call the question answered.
   guard at the moment of answering, not a measurement over time.
 - **Whether an artifact is any good.** Recall and MRR measure whether the
   right artifact was *found*, never whether it was worth finding.
-- **A base too small to have an opinion.** Under twenty pairs the arithmetic
-  works and the result means nothing.
+- **A base too small to have an opinion.** Under ten units nothing is
+  adopted, and against a full grid nothing on fewer than nine units moved the
+  same way. The replay against plain retrieval prints its p beside every
+  count for the same reason.
 
 ---
 
@@ -262,7 +305,8 @@ to run *something* and call the question answered.
 | Path | What |
 |---|---|
 | `src/eval/metrics.rs` | `recall_at` and `mrr`. |
-| `src/eval/sweep.rs` | The pairs, the gate and the candidate chooser the idle pass replays with. See 4. |
+| `src/eval/sweep.rs` | The pairs, their units, the sign test, the gates and the candidate chooser the idle pass replays with. See 4. |
+| `src/eval/baseline.rs` | `--replay-searches`: recorded use, and the live ranking against plain retrieval. See 4. |
 | `src/jobs/label.rs`, `src/store/search_labels.rs` | The model's relevance labels, their figures and whether a sweep may use them. See 2. |
 | `src/core/ranking.rs` | The ladders the idle pass may walk, priming among them. |
 | `src/eval/lived.rs` | What a generation earned while it was serving, against the one it replaced. No replay. |

@@ -1,0 +1,35 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT strftime('%Y-%m', created_at, 'unixepoch') AS \"month!: String\",\n                  COUNT(*) AS \"asks!: i64\",\n                  COALESCE(SUM(abstained), 0) AS \"abstained!: i64\"\n             FROM ask_events\n            GROUP BY 1\n            ORDER BY 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "month!: String",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "name": "asks!: i64",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "abstained!: i64",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "702c9e4e8705626c84fc18e2e4d55054a926a1b523cbdfe6ecf8497ecd640962"
+}

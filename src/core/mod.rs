@@ -1108,26 +1108,19 @@ mod tests {
 
         // `Config` has no `Default`; the committed example file is a real config.
         let mut cfg = Config::load(Some(std::path::Path::new("config.example.toml"))).unwrap();
-        assert!(
-            cfg.infer.rerank.is_none(),
-            "the example config sets no reranker"
-        );
+        let role = cfg
+            .infer
+            .rerank
+            .as_ref()
+            .expect("the example config assumes a reranker");
+        assert_eq!(role.base_url, "http://localhost:8001");
+        assert!(matches!(role.style, crate::config::RerankStyle::Tei));
         let core = Core::from_config(&cfg, vectors.clone(), store.clone());
-        assert!(core.reranker.is_none());
-
-        cfg.infer.rerank = Some(crate::config::RerankRole {
-            base_url: "http://localhost:8001".into(),
-            model: "bge-reranker-v2-m3".into(),
-            api_key: None,
-            style: crate::config::RerankStyle::Tei,
-            timeout_secs: 60,
-            apply: vec![
-                crate::config::RerankApply::Ask,
-                crate::config::RerankApply::Search,
-            ],
-        });
-        let core = Core::from_config(&cfg, vectors, store);
         assert!(core.reranker.is_some());
+
+        cfg.infer.rerank = None;
+        let core = Core::from_config(&cfg, vectors, store);
+        assert!(core.reranker.is_none(), "a file without the block has none");
     }
 
     #[tokio::test]

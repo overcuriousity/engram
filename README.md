@@ -39,6 +39,13 @@ Rust 1.94+, Qdrant (REST API), and an OpenAI-compatible endpoint for chat and
 embeddings. A decision model, `[infer.decide]`, is required: without it engram
 does not start.
 
+A reranker, `[infer.rerank]`, is assumed: without one search returns vector
+order. One command serves it, on CPU for a personal base:
+
+```bash
+podman run -p 8001:80 ghcr.io/huggingface/text-embeddings-inference:cpu-1.8 --model-id BAAI/bge-reranker-v2-m3
+```
+
 ## Install
 
 ```bash

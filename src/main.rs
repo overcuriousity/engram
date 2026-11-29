@@ -80,6 +80,10 @@ struct Args {
         requires = "replay_decisions"
     )]
     limit: usize,
+    /// Replay the searches a person vouched for under plain hybrid + rerank, the live ranking and
+    /// the live ranking less one mechanism each; print how they compare, change nothing.
+    #[arg(long, requires = "user", conflicts_with = "replay_decisions")]
+    replay_searches: bool,
     /// The client half: `-c`, `-s`, `-a`.
     #[command(flatten)]
     cli: engram::cli::args::CliArgs,
@@ -154,7 +158,10 @@ async fn startup_checks(cfg: &Config) -> Result<()> {
             tracing::info!("rerank scoped to ask; search returns vector order");
         }
     } else {
-        tracing::info!("rerank not configured; search returns vector order");
+        tracing::warn!(
+            "rerank not configured; search returns vector order, and the cliff and ask packing \
+             fall back to it"
+        );
     }
     if let Some(v) = &cfg.infer.vision {
         let (base_url, api_key) = v.resolve(cfg.infer.synthesize.as_ref());
@@ -206,7 +213,7 @@ async fn live_ranking(cfg: &Config) -> Result<()> {
 /// logs go to stderr; everything else logs to stdout.
 fn log_writer(args: &Args) -> tracing_subscriber::fmt::writer::BoxMakeWriter {
     use tracing_subscriber::fmt::writer::BoxMakeWriter;
-    if args.replay_decisions {
+    if args.replay_decisions || args.replay_searches {
         BoxMakeWriter::new(std::io::stderr)
     } else {
         BoxMakeWriter::new(std::io::stdout)
@@ -223,6 +230,7 @@ fn data_command(args: &Args) -> bool {
         || args.restore.is_some()
         || args.verify_stores
         || args.replay_decisions
+        || args.replay_searches
 }
 
 /// Whether the server half was asked for by name, so `verb` leaves stdin alone. `--config`
@@ -483,6 +491,43 @@ async fn main() -> anyhow::Result<()> {
             engram::backup::verify::verify(&cfg, args.user.as_deref(), false, false, &gens).await?;
         println!("{report}");
         std::process::exit(report.verdict().exit_code());
+    }
+
+    if args.replay_searches {
+        // Before `Control::connect`, which migrates: both databases are opened read-only, so
+        // SQLite itself refuses a write, and it runs beside the server or on a copy.
+        let control =
+            engram::store::control::Control::open_read_only(&cfg.store.control_path).await?;
+        let user = match require_user(&control, args.user.as_deref()).await {
+            Ok(u) => u,
+            Err(Error::Validation(why)) => {
+                eprintln!("{why}");
+                std::process::exit(2);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let path = std::path::Path::new(&cfg.store.dir).join(format!("{}.db", user.slug));
+        let store =
+            engram::store::Store::open_read_only(&path.to_string_lossy(), control, &user.subject)
+                .await?;
+        let vectors =
+            engram::vector::qdrant::QdrantVectors::connect(&engram::config::VectorConfig {
+                collection: format!("{}_{}", cfg.vector.collection, user.slug),
+                ..cfg.vector.clone()
+            })
+            .await?;
+        let core = Core::from_config(&cfg, Arc::new(vectors), store);
+        // What serving holds in memory, read back: the measured line and whether model trails
+        // count. Neither writes.
+        core.adopt_measured_line().await?;
+        core.refresh_model_trails_count().await;
+        let report = engram::eval::baseline::run(&core).await?;
+        if args.cli.json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print!("{}", engram::eval::baseline::render(&report));
+        }
+        return Ok(());
     }
 
     // Held until `main` returns, so `--backup --offline` and a restore can tell a server is up.
@@ -792,6 +837,7 @@ mod startup_tests {
             &["engram", "--restore", "/x"],
             &["engram", "--verify-stores"],
             &["engram", "--replay-decisions", "--user", "sub"],
+            &["engram", "--replay-searches", "--user", "sub"],
         ] {
             assert!(
                 server_lock(&Args::parse_from(flags), &cfg)
@@ -822,11 +868,13 @@ mod startup_tests {
     #[test]
     fn the_replay_logs_to_stderr_and_the_server_to_stdout() {
         let writer = |argv: &[&str]| format!("{:?}", log_writer(&Args::parse_from(argv)));
-        let replay = writer(&["engram", "--replay-decisions", "--user", "s"]);
-        assert!(
-            replay.contains("stderr") && !replay.contains("stdout"),
-            "{replay}"
-        );
+        for flag in ["--replay-decisions", "--replay-searches"] {
+            let replay = writer(&["engram", flag, "--user", "s"]);
+            assert!(
+                replay.contains("stderr") && !replay.contains("stdout"),
+                "{replay}"
+            );
+        }
         for argv in [&["engram"][..], &["engram", "--list-users"]] {
             let other = writer(argv);
             assert!(
@@ -865,6 +913,9 @@ mod startup_tests {
             assert!(Args::try_parse_from(argv).is_err(), "{f:?}");
         }
         assert!(Args::try_parse_from(["engram"]).is_ok());
+        assert!(Args::try_parse_from(["engram", "--replay-searches"]).is_err());
+        let a = Args::try_parse_from(["engram", "--replay-searches", "--user", "s", "--json"]);
+        assert!(a.is_ok_and(|a| a.replay_searches && a.cli.json));
     }
 
     #[test]

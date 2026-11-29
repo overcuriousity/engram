@@ -5,6 +5,13 @@ Versions are CalVer (`YYYY.MMDD.N`); the release workflow turns `[Unreleased]` i
 
 ## [Unreleased]
 
+### Added
+- `engram --replay-searches --user SUBJECT` replays the searches you opened, confirmed or had cited under plain retrieval with the reranker, under the live ranking, and under the live ranking less one mechanism each (recency, priming, the sitting, trails, the per-source cap). It prints recall@10, MRR and where the answers landed for each, the searches placed better and worse with an exact sign test, and the recorded use by month. It changes nothing and runs beside the server; `--json` for JSON.
+
+### Changed
+- The idle pass adopts a ranking change only on an exact sign test: the searches it placed better against those it placed worse, at 0.05 divided by the number of candidates the pass scored. The same question asked several times counts once. Before, two net better searches were enough, with no correction for the twenty-odd candidates tried. Taking a change back is as easy as before.
+- `config.example.toml` carries a filled-in `[infer.rerank]` block and the README the one command that serves it. Starting without a reranker is logged as a warning that says what is lost.
+
 ## [2026.1129.1] - 2026-11-29
 
 ### Changed

@@ -284,6 +284,7 @@ async fn promise_kept(
         return Ok(Some(true));
     }
     let (pairs, _) = sweep::observation_pairs(core, &live.id).await?;
+    let pairs = sweep::units(pairs);
     if pairs.len() < sweep::MIN_PAIRS {
         return Ok(Some(true));
     }
@@ -291,7 +292,16 @@ async fn promise_kept(
     let old: crate::core::ranking::RankingParams = parent.params.into();
     // The reranker only where the two disagree; held constant it cancels out at a call a pair.
     let axis = new.rerank != old.rerank;
-    let Some(scored) = sweep::score(core, &pairs, vec![new, old], new, axis, Some(started)).await?
+    let Some(scored) = sweep::score(
+        core,
+        &pairs,
+        vec![new, old],
+        new,
+        axis,
+        sweep::Gate::TakeBack,
+        Some(started),
+    )
+    .await?
     else {
         return Ok(None);
     };
@@ -346,6 +356,8 @@ async fn propose(
 ) -> Result<Pass> {
     let started = crate::store::now();
     let (pairs, skipped) = sweep::evidence_pairs(core, &live.id).await?;
+    // One unit a question, or a question asked four times votes four times.
+    let pairs = sweep::units(pairs);
     let tried = core
         .store
         .tried_candidates(&live.embed_recipe, &live.chat_model)
@@ -356,7 +368,16 @@ async fn propose(
         return spread_step(core, live, current, &tried).await;
     }
     let grid = sweep::candidates(current, &tried, BUDGET);
-    let Some(scored) = sweep::score(core, &pairs, grid, current, false, Some(started)).await?
+    let Some(scored) = sweep::score(
+        core,
+        &pairs,
+        grid,
+        current,
+        false,
+        sweep::Gate::Adopt,
+        Some(started),
+    )
+    .await?
     else {
         tracing::info!(
             "somebody came back; the idle pass stopped and will start over next quiet period"
@@ -374,7 +395,16 @@ async fn propose(
         Some(w) => Some((w, scored.predicted().unwrap_or(0.0))),
         // `Stopped` means somebody is moving the baseline; falling through would rewrite
         // `core.ranking`.
-        None => match sweep::rerank_flip(core, &pairs, current, Some(started)).await? {
+        // The flip is one more comparison of this pass, so it shares the pass's `ALPHA`.
+        None => match sweep::rerank_flip(
+            core,
+            &pairs,
+            current,
+            scored.comparisons() + 1,
+            Some(started),
+        )
+        .await?
+        {
             sweep::FlipOffer::Stopped => {
                 tracing::info!(
                     "somebody came back; the idle pass stopped and will start over next quiet period"
@@ -1176,12 +1206,18 @@ mod tests {
         );
     }
 
+    /// Each call words the question differently, by `?`s no tokenizer keeps: the pass counts a
+    /// wording once.
     pub(crate) async fn observe(core: &Core, generation: &str, artifact: &str, rank: i64) {
         let query_vec = core.embedder.embed_query(QUERY).await.unwrap();
+        let asked: i64 = sqlx::query_scalar!("SELECT COUNT(*) FROM observations")
+            .fetch_one(&core.store.pool)
+            .await
+            .unwrap();
         core.store
             .record_observation(&NewObservation {
                 generation_id: generation.to_string(),
-                query: QUERY.into(),
+                query: format!("{QUERY}{}", "?".repeat(asked as usize)),
                 query_vec,
                 embed_model: "fake".into(),
                 artifact_id: Some(artifact.to_string()),
@@ -1196,7 +1232,7 @@ mod tests {
     pub(crate) async fn seeded_with_observations() -> (Core, String) {
         let (core, order) = seeded().await;
         let generation = generation_for(&core).await;
-        // Ten for `sweep::MIN_PAIRS`; nine and one because `jobs::retract`'s pass tests weigh the
+        // Ten for `sweep::MIN_PAIRS` and the sign test over a full grid; nine and one because `jobs::retract`'s pass tests weigh the
         // second excerpt's count.
         for _ in 0..9 {
             observe(&core, &generation, &order[3], 4).await;
@@ -1853,6 +1889,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_better_among_ties_is_no_longer_enough_to_adopt() {
+        let (mut core, order) = seeded().await;
+        core.evolve.autonomous = crate::config::Autonomy::Full;
+        let before = generation_for(&core).await;
+        // Two the cap would lift and eight it leaves where they are: the old gate's two net.
+        observe(&core, &before, &order[3], 4).await;
+        observe(&core, &before, &order[3], 4).await;
+        for _ in 0..8 {
+            observe(&core, &before, &order[0], 1).await;
+        }
+        assert!(run(&core).await.unwrap().is_none(), "one in four is noise");
+        assert_eq!(
+            core.store.live_generation().await.unwrap().unwrap().id,
+            before
+        );
+        let run = core.store.latest_eval_run().await.unwrap().unwrap();
+        assert_eq!(run.pairs_used, 10);
+        assert_eq!(run.base_params, run.best_params);
+    }
+
+    #[tokio::test]
+    async fn one_question_asked_twelve_times_is_one_unit_and_adopts_nothing() {
+        let (mut core, order) = seeded().await;
+        core.evolve.autonomous = crate::config::Autonomy::Full;
+        let before = generation_for(&core).await;
+        let query_vec = core.embedder.embed_query(QUERY).await.unwrap();
+        for i in 0..12 {
+            core.store
+                .record_observation(&NewObservation {
+                    generation_id: before.clone(),
+                    query: match i % 2 {
+                        0 => QUERY.into(),
+                        _ => format!("  {}  ", QUERY.to_uppercase()),
+                    },
+                    query_vec: query_vec.clone(),
+                    embed_model: "fake".into(),
+                    artifact_id: Some(order[3].clone()),
+                    rank: Some(4),
+                    source: Source::Cited,
+                    event_id: None,
+                })
+                .await
+                .unwrap();
+        }
+        assert!(run(&core).await.unwrap().is_none());
+        let run = core.store.latest_eval_run().await.unwrap().unwrap();
+        assert_eq!(run.pairs_used, 1, "twelve askings, one unit");
+        assert_eq!(run.base_params, run.best_params);
+    }
+
+    #[tokio::test]
     async fn a_pass_that_finds_nothing_better_leaves_the_generation_alone() {
         let (mut core, before) = seeded_with_nothing_to_gain().await;
         core.evolve.autonomous = crate::config::Autonomy::Full;
@@ -2294,9 +2381,11 @@ mod tests {
         let (mut core, order) = seeded().await;
         core.evolve.autonomous = crate::config::Autonomy::Full;
         let generation = generation_for(&core).await;
-        for _ in 0..5 {
-            crate::eval::sweep::test_support::judge(&core, &order[3]).await;
-            crate::eval::sweep::test_support::judge(&core, &order[4]).await;
+        for i in 0..5 {
+            for (j, expect) in [&order[3], &order[4]].into_iter().enumerate() {
+                let wording = format!("{QUERY}{}", "?".repeat(2 * i + j));
+                crate::eval::sweep::test_support::judge_as(&core, &wording, expect).await;
+            }
         }
 
         let adopted = run(&core)

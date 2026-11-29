@@ -1,0 +1,84 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT month AS \"month!: String\",\n                  COUNT(*) AS \"searches!: i64\",\n                  COALESCE(SUM(answered), 0) AS \"answered!: i64\",\n                  COALESCE(SUM(gave_up), 0) AS \"gave_up!: i64\",\n                  COALESCE(SUM(gap), 0) AS \"gaps!: i64\",\n                  COALESCE(SUM(first = 1), 0) AS \"r1!: i64\",\n                  COALESCE(SUM(first BETWEEN 2 AND 3), 0) AS \"r3!: i64\",\n                  COALESCE(SUM(first BETWEEN 4 AND 5), 0) AS \"r5!: i64\",\n                  COALESCE(SUM(first BETWEEN 6 AND 10), 0) AS \"r10!: i64\",\n                  COALESCE(SUM(first > 10), 0) AS \"deep!: i64\"\n             FROM (SELECT strftime('%Y-%m', e.created_at, 'unixepoch') AS month,\n                          e.opened_at IS NOT NULL OR e.verdict IS 'hit' AS answered,\n                          EXISTS (SELECT 1 FROM observations o\n                                   WHERE o.event_id = e.id AND o.source = 'gave_up') AS gave_up,\n                          e.verdict IS 'gap' AS gap,\n                          (SELECT o.rank FROM observations o\n                            WHERE o.event_id = e.id AND o.source = 'opened'\n                            ORDER BY o.created_at, o.id LIMIT 1) AS first\n                     FROM search_events e\n                    WHERE e.door IN ('ui', 'app'))\n            GROUP BY month\n            ORDER BY month",
+  "describe": {
+    "columns": [
+      {
+        "name": "month!: String",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "name": "searches!: i64",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "answered!: i64",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "gave_up!: i64",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "gaps!: i64",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "r1!: i64",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "r3!: i64",
+        "ordinal": 6,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "r5!: i64",
+        "ordinal": 7,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "r10!: i64",
+        "ordinal": 8,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "deep!: i64",
+        "ordinal": 9,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "b77c860553895024e5e214ae9ae2b587d5592e0729843c610d6edba7524fcb63"
+}

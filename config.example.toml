@@ -187,11 +187,14 @@ context_tokens = 8192
 # [decide.bands.answerable]
 # act_at = 0.85
 
-# Optional reranker; style is "tei", "cohere" or "vllm".
-# [infer.rerank]
-# base_url = "http://localhost:8001"
-# model = "bge-reranker-v2-m3"
-# style = "tei"
+# The reranker: a cross-encoder over the retrieved pool. Without it search returns vector order,
+# and the cliff and what ask packs are read off vector scores. The README has a one-line endpoint.
+# Remove the block to run without one.
+[infer.rerank]
+base_url = "http://localhost:8001"
+model = "bge-reranker-v2-m3"
+# "tei", "cohere" or "vllm".
+style = "tei"
 # Where it is consulted.
 # apply = ["ask", "search"]
 
