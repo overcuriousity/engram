@@ -759,7 +759,6 @@ pub async fn generation_check(core: &Core, cfg: &Config) -> Result<()> {
         params,
         &cfg.infer.embed.fingerprint(),
         &chat_model,
-        cfg.evolve.autonomous.moves_ranking(),
     )
     .await?;
     // Shared by every clone of this core, so requests in flight move with it.

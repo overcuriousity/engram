@@ -2086,8 +2086,7 @@ async fn sleeping_core(name: &str) -> (engram::core::Core, engram::vector::qdran
     let again = engram::vector::qdrant::QdrantVectors::connect(&cfg(name))
         .await
         .unwrap();
-    let mut config = engram::config::Config::test_default();
-    config.evolve.autonomous = engram::config::Autonomy::Full;
+    let config = engram::config::Config::test_default();
     let store = Store::memory().await.unwrap();
     let core = Core::from_config_with(
         &config,

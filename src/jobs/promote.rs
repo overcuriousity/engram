@@ -496,7 +496,6 @@ mod tests {
     #[tokio::test]
     async fn a_spent_budget_arms_no_promotion() {
         let (mut core, corpus, p) = earned_with_one_passage().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
         core.evolve.max_actions_per_day = 0;
         let now = crate::store::now();
         core.store
@@ -520,16 +519,6 @@ mod tests {
             core.store.segment_state(&corpus, 0).await.unwrap(),
             Some(SegmentState::Verbatim),
             "the window was reset for a promotion nobody could afford"
-        );
-
-        // Below "full" the corpus units are under their own switch, and the budget is not
-        // consulted.
-        core.evolve.autonomous = crate::config::Autonomy::Ranking;
-        assert_eq!(
-            maybe_promote(&core, std::slice::from_ref(&p), now)
-                .await
-                .unwrap(),
-            1
         );
     }
 

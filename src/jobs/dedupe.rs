@@ -2093,7 +2093,6 @@ pub(crate) mod tests {
         // second call.
         let mut core = test_core().await;
         let dec = deciding(&mut core, "b_replaces_a", 0.95);
-        core.evolve.autonomous = crate::config::Autonomy::Full;
         core.evolve.max_actions_per_day = 0;
         let ids = disagreeing(&core).await;
         let pair = queue_pair(&core, &ids[0], &ids[1]).await;
@@ -2226,7 +2225,6 @@ pub(crate) mod tests {
     async fn a_waiting_act_on_a_pair_whose_members_moved_is_asked_again() {
         let mut core = test_core().await;
         deciding(&mut core, "b_replaces_a", 0.95);
-        core.evolve.autonomous = crate::config::Autonomy::Full;
         core.evolve.max_actions_per_day = 0;
         let ids = disagreeing(&core).await;
         let pair = queue_pair(&core, &ids[0], &ids[1]).await;
@@ -2290,7 +2288,6 @@ pub(crate) mod tests {
     async fn a_waiting_act_on_a_pair_that_changed_is_asked_again() {
         let mut core = test_core().await;
         deciding(&mut core, "b_replaces_a", 0.95);
-        core.evolve.autonomous = crate::config::Autonomy::Full;
         core.evolve.max_actions_per_day = 0;
         let ids = disagreeing(&core).await;
         let pair = queue_pair(&core, &ids[0], &ids[1]).await;
@@ -2626,7 +2623,6 @@ pub(crate) mod tests {
             let mut core = test_core().await;
             core.pair_synthesizer = Some(Arc::new(ScriptedCompleter::new(vec![])));
             deciding(&mut core, pick, 0.95);
-            core.evolve.autonomous = crate::config::Autonomy::Full;
             core.evolve.max_actions_per_day = 0;
             let ids = disagreeing(&core).await;
             let pair = queue_pair(&core, &ids[0], &ids[1]).await;
@@ -2674,7 +2670,6 @@ pub(crate) mod tests {
     async fn the_model_does_not_act_on_a_pair_asked_for_writing_since() {
         let mut core = test_core().await;
         deciding(&mut core, "b_replaces_a", 0.95);
-        core.evolve.autonomous = crate::config::Autonomy::Full;
         core.evolve.max_actions_per_day = 0;
         let ids = disagreeing(&core).await;
         let pair = queue_pair(&core, &ids[0], &ids[1]).await;
@@ -2701,7 +2696,6 @@ pub(crate) mod tests {
     /// A sure `b_replaces_a` held by the daily cap: the pair is pending and the act waits.
     async fn a_waiting_act(core: &mut Core) -> (Vec<String>, i64, Logged) {
         deciding(core, "b_replaces_a", 0.95);
-        core.evolve.autonomous = crate::config::Autonomy::Full;
         core.evolve.max_actions_per_day = 0;
         let ids = disagreeing(core).await;
         let pair = queue_pair(core, &ids[0], &ids[1]).await;

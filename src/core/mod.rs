@@ -279,13 +279,10 @@ impl Core {
         Ok(())
     }
 
-    /// Whether `job` may act at all and has not spent its own day. Never while frozen.
+    /// Whether `job` has not spent its own day. Never while frozen.
     pub async fn may_act(&self, job: crate::store::actions::Job) -> crate::error::Result<bool> {
         if self.frozen().await? {
             return Ok(false);
-        }
-        if !self.evolve.autonomous.acts_on_corpus() {
-            return Ok(true);
         }
         Ok(!self.budget(job).await?.spent())
     }
@@ -622,8 +619,8 @@ impl Core {
 
     /// Only under `[learn] mode = "full"`; in `learning` the harness measures a ranking nothing has
     /// moved.
-    pub fn moves_ranking(&self) -> bool {
-        self.evolve.autonomous.moves_ranking() && self.learn.mode == crate::config::LearnMode::Full
+    pub fn tunes_ranking(&self) -> bool {
+        self.learn.mode == crate::config::LearnMode::Full
     }
 
     /// `false` means no `[infer.ask]`: no ask page, no nav entry, no MCP tool, no `/api/ask`.

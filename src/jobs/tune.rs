@@ -41,7 +41,6 @@ pub async fn run_if_quiet(core: &Core) -> Result<Pass> {
     if !quiet(core).await? {
         return Ok(Pass::default());
     }
-    // No inference; under "off" this is the whole of what a quiet base does.
     let started = crate::store::now();
     // Before anything reads the record: `lived` would count an orphaned observation as a hit.
     match core.store.exclude_orphaned_observations().await {
@@ -50,10 +49,10 @@ pub async fn run_if_quiet(core: &Core) -> Result<Pass> {
         Err(e) => tracing::warn!(error = %e, "could not exclude orphaned observations"),
     }
     let integrated = crate::jobs::sleep::integrate(core, started).await?;
-    let p = if !core.evolve.autonomous.moves_ranking() || integrated.stopped {
+    let p = if integrated.stopped {
         Pass {
             integrated,
-            stopped: if integrated.stopped { "activity" } else { "" },
+            stopped: "activity",
             ..Default::default()
         }
     } else {
@@ -65,16 +64,12 @@ pub async fn run_if_quiet(core: &Core) -> Result<Pass> {
     Ok(p)
 }
 
-/// Written here, where the phases converge; a base under "off" still slept.
+/// Written here, where the phases converge.
 async fn journal(core: &Core, started: i64, p: &Pass) -> Result<()> {
     let Some(live) = core.store.live_generation().await? else {
         return Ok(());
     };
-    let budget = if core.evolve.autonomous.acts_on_corpus() {
-        core.budget(crate::store::actions::Job::Sleep).await?
-    } else {
-        crate::core::Budget { used: 0, cap: 0 }
-    };
+    let budget = core.budget(crate::store::actions::Job::Sleep).await?;
     core.store
         .record_sleep_run(&crate::store::sleep_runs::SleepRun {
             id: crate::store::new_id(),
@@ -113,9 +108,6 @@ async fn quiet(core: &Core) -> Result<bool> {
 }
 
 pub async fn pass(core: &Core) -> Result<Pass> {
-    if !core.evolve.autonomous.moves_ranking() {
-        return Ok(Pass::default());
-    }
     // Frozen: probes are still rehearsed and evidence undos still run, since they record and put
     // back; no line moves and no generation is adopted or reverted.
     let frozen = core.frozen().await?;
@@ -180,12 +172,8 @@ pub async fn pass(core: &Core) -> Result<Pass> {
         });
     }
 
-    // The corpus half runs before the ranking gates, under "full" only.
-    let retracted = if core.evolve.autonomous.acts_on_corpus() {
-        crate::jobs::retract::run(core, &live, started).await?
-    } else {
-        crate::jobs::retract::Retracted::default()
-    };
+    // The corpus half runs before the ranking gates.
+    let retracted = crate::jobs::retract::run(core, &live, started).await?;
     let mut out = Pass {
         undone: retracted.undone,
         restored: retracted.restored,
@@ -200,7 +188,7 @@ pub async fn pass(core: &Core) -> Result<Pass> {
         out.stopped = "frozen";
         return Ok(out);
     }
-    if !core.moves_ranking() {
+    if !core.tunes_ranking() {
         return Ok(out);
     }
 
@@ -629,10 +617,6 @@ async fn review_step(
     tried: &[GenerationParams],
 ) -> Result<Pass> {
     use crate::core::ranking::REVIEW_MINS;
-    // Under "full" only: the merges a lower threshold leads to are corpus writes no revert undoes.
-    if !core.evolve.autonomous.acts_on_corpus() {
-        return Ok(Pass::default());
-    }
     let Some(at) = REVIEW_MINS
         .iter()
         .position(|r| (r - current.review_min).abs() < 1e-6)
@@ -836,13 +820,10 @@ fn act_reason(r: ActRecord, lowered: bool) -> String {
 }
 
 /// Moves each act line one step at most, for every question an applier carries out and for
-/// Decide's `settled_at` and `bears_min`. `ask_at` is a cut-off nothing moves. Nothing while the
-/// base may not act on its own. Returns the moves made.
+/// Decide's `settled_at` and `bears_min`. `ask_at` is a cut-off nothing moves. Returns the moves
+/// made.
 pub async fn tune_questions(core: &Core) -> Result<usize> {
     use crate::core::judging::band::{Thresholds, era};
-    if !core.evolve.autonomous.acts_on_corpus() {
-        return Ok(0);
-    }
     let (min, target) = (core.decide_cfg.tune_min, core.decide_cfg.undo_target);
     let model = core.decider.model();
     let mut moved = 0;
@@ -1017,8 +998,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_pass_does_nothing_and_says_so_where_there_is_no_evidence_on_either_side() {
-        let (mut core, generation) = seeded_with_observations().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
+        let (core, generation) = seeded_with_observations().await;
         for p in core
             .store
             .rehearsals_after(&crate::store::Cursor::default(), 10)
@@ -1078,8 +1058,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_candidate_that_loses_on_the_bases_own_probes_is_refused_and_not_offered_again() {
-        let (mut core, generation) = seeded_with_observations().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
+        let (core, generation) = seeded_with_observations().await;
         let live = core.store.generation(&generation).await.unwrap().unwrap();
         let order = crate::eval::sweep::test_support::ranks_order(&core).await;
         assert_eq!(
@@ -1124,10 +1103,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_watched_generation_that_loses_on_probes_is_reverted_with_no_observations_at_all() {
-        let (mut core, parent) = seeded_with_observations().await;
+        let (core, parent) = seeded_with_observations().await;
         // Read before anything is adopted: `ranks_order` reads the live params.
         let buried = crate::eval::sweep::test_support::ranks_order(&core).await[2].clone();
-        core.evolve.autonomous = crate::config::Autonomy::Full;
         run(&core).await.unwrap().expect("a candidate cleared");
         let live = core.store.live_generation().await.unwrap().unwrap();
         assert_eq!(live.parent_id.as_deref(), Some(parent.as_str()));
@@ -1202,8 +1180,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_flip_is_asked_when_the_ladder_proposes_nothing_and_is_adopted_like_any_move() {
-        let (mut core, parent) = seeded_with_a_burying_reranker().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
+        let (core, parent) = seeded_with_a_burying_reranker().await;
         let adopted = run(&core).await.unwrap().expect("the flip adopts");
         let live = core.store.live_generation().await.unwrap().unwrap();
         assert_eq!(live.id, adopted);
@@ -1269,8 +1246,6 @@ mod tests {
             observe(&core, &generation, &order[3], 3).await;
             observe(&core, &generation, &order[4], 2).await;
         }
-        let mut core = core;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
         let before = reranker.calls();
         run(&core).await.unwrap().expect("the cap clears");
         let live = core.store.live_generation().await.unwrap().unwrap();
@@ -1394,8 +1369,7 @@ mod tests {
     #[tokio::test]
     async fn a_base_whose_band_is_used_more_than_its_tail_widens_the_band_when_nothing_else_moves()
     {
-        let (mut core, parent) = seeded_with_nothing_to_gain().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
+        let (core, parent) = seeded_with_nothing_to_gain().await;
         let spread = core
             .ranking
             .read()
@@ -1476,8 +1450,6 @@ mod tests {
     async fn the_review_threshold_moves_with_no_observations_under_the_live_generation() {
         let (core, order) = seeded().await;
         let _ = order;
-        let mut core = core;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
         let live = generation_for(&core).await;
         assert_eq!(
             core.ranking
@@ -1512,8 +1484,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_first_spread_rung_is_not_offered_again_once_it_has_been_taken_back() {
-        let (mut core, _) = seeded_with_nothing_to_gain().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
+        let (core, _) = seeded_with_nothing_to_gain().await;
         core.ranking
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1587,8 +1558,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_band_nobody_uses_narrows_one_rung() {
-        let (mut core, _) = seeded_with_nothing_to_gain().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
+        let (core, _) = seeded_with_nothing_to_gain().await;
         let ranked: Vec<&str> = order_of(&core).await;
         let band = [ranked[4], ranked[5]];
         for _ in 0..3 {
@@ -1729,8 +1699,7 @@ mod tests {
     #[tokio::test]
     async fn a_base_whose_lowest_band_acts_like_the_one_above_lowers_the_review_threshold_when_nothing_else_moves()
      {
-        let (mut core, parent) = seeded_with_nothing_to_gain().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
+        let (core, parent) = seeded_with_nothing_to_gain().await;
         assert_eq!(
             core.ranking
                 .read()
@@ -1759,8 +1728,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_lowest_band_whose_actions_are_taken_back_raises_the_review_threshold() {
-        let (mut core, _) = seeded_with_nothing_to_gain().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
+        let (core, _) = seeded_with_nothing_to_gain().await;
         band(&core, 0.88, 10, 8, 4).await;
         band(&core, 0.92, 10, 9, 0).await;
 
@@ -1775,24 +1743,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_pass_with_autonomy_off_changes_nothing() {
-        let (mut core, before) = seeded_with_observations().await;
-        core.evolve.autonomous = crate::config::Autonomy::Off;
-        assert!(run(&core).await.unwrap().is_none());
-        assert_eq!(
-            core.store.live_generation().await.unwrap().unwrap().id,
-            before
-        );
-        assert!(
-            core.store.latest_eval_run().await.unwrap().is_none(),
-            "off means off: not even a journal row"
-        );
-    }
-
-    #[tokio::test]
     async fn a_candidate_that_clears_the_gate_becomes_the_live_generation() {
-        let (mut core, before) = seeded_with_observations().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
+        let (core, before) = seeded_with_observations().await;
         let adopted = run(&core).await.unwrap().expect("a candidate cleared");
 
         let live = core.store.live_generation().await.unwrap().unwrap();
@@ -1824,8 +1776,7 @@ mod tests {
 
     #[tokio::test]
     async fn two_better_among_ties_is_no_longer_enough_to_adopt() {
-        let (mut core, order) = seeded().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
+        let (core, order) = seeded().await;
         let before = generation_for(&core).await;
         // Two the cap would lift and eight it leaves where they are: the old gate's two net.
         observe(&core, &before, &order[3], 4).await;
@@ -1845,8 +1796,7 @@ mod tests {
 
     #[tokio::test]
     async fn one_question_asked_twelve_times_is_one_unit_and_adopts_nothing() {
-        let (mut core, order) = seeded().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
+        let (core, order) = seeded().await;
         let before = generation_for(&core).await;
         let query_vec = core.embedder.embed_query(QUERY).await.unwrap();
         for i in 0..12 {
@@ -1875,8 +1825,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_pass_that_finds_nothing_better_leaves_the_generation_alone() {
-        let (mut core, before) = seeded_with_nothing_to_gain().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
+        let (core, before) = seeded_with_nothing_to_gain().await;
         assert!(run(&core).await.unwrap().is_none());
         assert_eq!(
             core.store.live_generation().await.unwrap().unwrap().id,
@@ -1890,8 +1839,7 @@ mod tests {
     }
 
     pub(crate) async fn adopted_and_watching() -> (Core, String) {
-        let (mut core, parent) = seeded_with_observations().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
+        let (core, parent) = seeded_with_observations().await;
         run(&core).await.unwrap().expect("a candidate cleared");
         (core, parent)
     }
@@ -1991,8 +1939,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_band_move_is_not_settled_by_probes_that_replay_without_the_band() {
-        let (mut core, parent) = seeded_with_observations().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
+        let (core, parent) = seeded_with_observations().await;
         let order = crate::eval::sweep::test_support::ranks_order(&core).await;
         assert_eq!(probes_the_cap_buries(&core, &parent, &order[2]).await, 30);
         let live = core.store.generation(&parent).await.unwrap().unwrap();
@@ -2074,7 +2021,6 @@ mod tests {
     #[tokio::test]
     async fn a_learning_base_neither_adopts_nor_reverts() {
         let (mut core, before) = seeded_with_observations().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
         core.learn.mode = crate::config::LearnMode::Learning;
         assert!(run(&core).await.unwrap().is_none(), "learning adopted");
         assert_eq!(
@@ -2110,13 +2056,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_watch_ends_once_the_generation_has_earned_its_place() {
-        let (mut core, order) = seeded().await;
+        let (core, order) = seeded().await;
         let generation = generation_for(&core).await;
         for _ in 0..5 {
             observe(&core, &generation, &order[3], 4).await;
             observe(&core, &generation, &order[4], 5).await;
         }
-        core.evolve.autonomous = crate::config::Autonomy::Full;
         run(&core).await.unwrap().expect("a candidate cleared");
         let live = core.store.live_generation().await.unwrap().unwrap().id;
         // On the two excerpts the move did not touch, so the parent does not clear the gate.
@@ -2185,8 +2130,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_base_whose_evidence_stopped_agreeing_suspends_itself() {
-        let (mut core, before) = seeded_with_observations().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
+        let (core, before) = seeded_with_observations().await;
         disagree_loudly(&core, 20).await;
 
         assert!(run(&core).await.unwrap().is_none());
@@ -2259,8 +2203,7 @@ mod tests {
     async fn a_pass_stops_when_somebody_comes_back_and_adopts_nothing() {
         // A search stamped just after the pass starts stands in for one landing mid-pass: same
         // predicate.
-        let (mut core, before) = seeded_with_observations().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
+        let (core, before) = seeded_with_observations().await;
         somebody_returns(&core).await;
 
         assert!(run(&core).await.unwrap().is_none());
@@ -2276,8 +2219,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_next_quiet_period_starts_the_pass_over() {
-        let (mut core, _) = seeded_with_observations().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
+        let (core, _) = seeded_with_observations().await;
         let id = somebody_returns(&core).await;
         assert!(run(&core).await.unwrap().is_none(), "interrupted");
 
@@ -2297,9 +2239,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_pass_embeds_nothing() {
-        let (mut core, embedder) =
-            crate::core::test_support::test_core_counting_embed_calls().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
+        let (core, embedder) = crate::core::test_support::test_core_counting_embed_calls().await;
         let generation = generation_for(&core).await;
         observe(&core, &generation, "art-1", 4).await;
         observe(&core, &generation, "art-2", 5).await;
@@ -2312,8 +2252,7 @@ mod tests {
 
     #[tokio::test]
     async fn judged_answers_alone_can_move_the_base() {
-        let (mut core, order) = seeded().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
+        let (core, order) = seeded().await;
         let generation = generation_for(&core).await;
         for i in 0..5 {
             for (j, expect) in [&order[3], &order[4]].into_iter().enumerate() {
@@ -2374,7 +2313,6 @@ mod tests {
 #[cfg(test)]
 mod question_tests {
     use super::*;
-    use crate::config::Autonomy;
     use crate::core::judging::band::{Band, Thresholds};
     use crate::core::judging::{Asked, Subjects, catalogue};
     use crate::store::decision_log::{NewLogged, Outcome, State};
@@ -2390,17 +2328,15 @@ mod question_tests {
         }
     }
 
-    async fn full() -> Core {
-        let mut core = crate::core::test_support::test_core().await;
-        core.evolve.autonomous = Autonomy::Full;
-        core
+    async fn base() -> Core {
+        crate::core::test_support::test_core().await
     }
 
     #[tokio::test]
     async fn four_of_thirty_one_unjudged_weak_decisions_with_a_relevant_note_lower_the_line() {
         use crate::store::decisions::test_support::unjudged;
         use crate::store::deep_looks::{DeepKind, DeepSource};
-        let mut core = full().await;
+        let mut core = base().await;
         let (decider, version) = (
             core.decider.model().to_string(),
             catalogue::answers_query("").version,
@@ -2512,7 +2448,7 @@ mod question_tests {
 
     /// A core whose decider says "no" to everything at `top`.
     async fn saying_no_at(top: f64) -> Core {
-        let mut core = full().await;
+        let mut core = base().await;
         core.decider = std::sync::Arc::new(crate::infer::fake::RuleDecider::new(move |_, qs| {
             Ok(crate::infer::decide::Answers {
                 answers: qs
@@ -2608,7 +2544,7 @@ mod question_tests {
 
     #[tokio::test]
     async fn answers_a_person_gave_before_the_two_bands_still_raise_a_line() {
-        let core = full().await;
+        let core = base().await;
         let pair = catalogue::pair_relation();
         // As the migrator leaves an answered row: an act, done, confirmed or corrected.
         seed(
@@ -2645,7 +2581,7 @@ mod question_tests {
 
     #[tokio::test]
     async fn a_new_model_starts_from_config_again() {
-        let mut core = full().await;
+        let mut core = base().await;
         three_of_41_undone(&core).await;
         assert_eq!(tune_questions(&core).await.unwrap(), 1);
         let pair = catalogue::pair_relation();
@@ -2668,18 +2604,8 @@ mod question_tests {
     }
 
     #[tokio::test]
-    async fn nothing_is_tuned_while_the_base_may_not_act() {
-        let mut core = full().await;
-        three_of_41_undone(&core).await;
-        core.evolve.autonomous = Autonomy::Ranking;
-        assert_eq!(tune_questions(&core).await.unwrap(), 0);
-        pass(&core).await.unwrap();
-        assert!(core.store.threshold_moves(10).await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn the_idle_pass_moves_the_lines_under_full() {
-        let core = full().await;
+    async fn the_idle_pass_moves_the_lines() {
+        let core = base().await;
         three_of_41_undone(&core).await;
         pass(&core).await.unwrap();
         assert_eq!(core.store.threshold_moves(10).await.unwrap().len(), 1);
@@ -2687,8 +2613,7 @@ mod question_tests {
 
     #[tokio::test]
     async fn a_frozen_base_adopts_nothing_until_it_is_thawed() {
-        let (mut core, before) = super::tests::seeded_with_observations().await;
-        core.evolve.autonomous = Autonomy::Full;
+        let (core, before) = super::tests::seeded_with_observations().await;
         core.set_frozen(true).await.unwrap();
 
         let p = pass(&core).await.unwrap();
@@ -2711,7 +2636,7 @@ mod question_tests {
     async fn a_frozen_pass_moves_no_judgement_line() {
         use crate::store::decisions::test_support::unjudged;
         use crate::store::deep_looks::{DeepKind, DeepSource};
-        let core = full().await;
+        let core = base().await;
         let (decider, version) = (
             core.decider.model().to_string(),
             catalogue::answers_query("").version,

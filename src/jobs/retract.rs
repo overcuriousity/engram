@@ -571,8 +571,7 @@ mod tests {
 
     #[tokio::test]
     async fn rule_one_takes_a_condensation_back_when_its_probes_stop_finding_it() {
-        let (mut core, order) = seeded().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
+        let (core, order) = seeded().await;
         let g = generation_for(&core).await;
         let id = order[0].clone();
         let before = core.store.get_artifact(&id).await.unwrap();
@@ -604,8 +603,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_condensed_note_marked_keep_as_written_is_not_reworded_on_evidence() {
-        let (mut core, order) = seeded().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
+        let (core, order) = seeded().await;
         let g = generation_for(&core).await;
         let id = order[0].clone();
         let probes = probes_on(&core, &id, &g, 3).await;
@@ -629,8 +627,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_condensation_a_person_has_edited_since_is_not_taken_back() {
-        let (mut core, order) = seeded().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
+        let (core, order) = seeded().await;
         let g = generation_for(&core).await;
         let id = order[0].clone();
         let probes = probes_on(&core, &id, &g, 3).await;
@@ -663,8 +660,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_condensation_is_judged_on_probes_that_span_it_and_no_others() {
-        let (mut core, order) = seeded().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
+        let (core, order) = seeded().await;
         let g = generation_for(&core).await;
         let id = order[0].clone();
         let text = core.store.get_artifact(&id).await.unwrap().text;
@@ -706,8 +702,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_condensation_is_not_judged_across_a_generation_boundary() {
-        let (mut core, order) = seeded().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
+        let (core, order) = seeded().await;
         let g = generation_for(&core).await;
         let id = order[0].clone();
         let text = core.store.get_artifact(&id).await.unwrap().text;

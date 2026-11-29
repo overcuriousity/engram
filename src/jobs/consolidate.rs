@@ -2027,7 +2027,6 @@ pub(crate) mod tests {
         use crate::store::decision_log::State;
         let mut core = test_core().await;
         crate::jobs::dedupe::tests::deciding(&mut core, "b_replaces_a", 0.95);
-        core.evolve.autonomous = crate::config::Autonomy::Full;
         core.evolve.max_actions_per_day = 0;
         let ids = disagreeing(&core).await;
         assert_eq!(

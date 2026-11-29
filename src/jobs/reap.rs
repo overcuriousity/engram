@@ -256,10 +256,10 @@ pub(crate) async fn reap_one(core: &Core, c: &Chunk, decision_id: &str) -> Resul
     Ok(vec![row])
 }
 
-/// Whether the base may carry out a reap decision on its own: the switches `periodic_units` arms
-/// the sweep on, read again at each act because a decision can wait across a change of them.
+/// Whether the base may carry out a reap decision on its own: the switch `periodic_units` arms
+/// the sweep on, read again at each act because a decision can wait across a change of it.
 fn acts_alone(core: &Core) -> bool {
-    core.reap.enabled && core.evolve.autonomous.acts_on_corpus()
+    core.reap.enabled
 }
 
 /// Gives back the claim `settle` took and journals nothing: the model's act waits for the next
@@ -801,7 +801,6 @@ mod tests {
     async fn a_spent_budget_buries_nothing_and_the_decision_waits() {
         let mut core = test_core().await;
         deciding(&mut core, SURE_NO);
-        core.evolve.autonomous = crate::config::Autonomy::Full;
         core.evolve.max_actions_per_day = 0;
         let ids = seed(&core, &["stale duplicate fact"]).await;
         crate::jobs::embed::run(&core, &ids[0]).await.unwrap();
@@ -819,7 +818,6 @@ mod tests {
     async fn a_burial_past_the_daily_cap_waits_and_happens_later_without_a_second_call() {
         let mut core = test_core().await;
         let dec = deciding(&mut core, SURE_NO);
-        core.evolve.autonomous = crate::config::Autonomy::Full;
         core.evolve.max_actions_per_day = 0;
         let ids = seed(&core, &["stale duplicate fact"]).await;
         crate::jobs::embed::run(&core, &ids[0]).await.unwrap();
@@ -1467,8 +1465,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_waiting_burial_is_held_while_the_reap_is_off_or_the_base_may_not_act_alone() {
-        use crate::config::Autonomy;
+    async fn a_waiting_burial_is_held_while_the_reap_is_off() {
         let mut core = test_core().await;
         deciding(&mut core, SURE_NO);
         core.evolve.max_actions_per_day = 0;
@@ -1486,16 +1483,8 @@ mod tests {
         assert!(core.store.graveyard_row(&ids[0]).await.unwrap().is_none());
         core.reap.enabled = true;
 
-        // Below full no daily cap holds anything, so only the switch can.
-        for level in [Autonomy::Off, Autonomy::Ranking] {
-            core.evolve.autonomous = level;
-            let r = crate::jobs::decisions::run(&core).await.unwrap();
-            assert_eq!(r.applied, 0, "{level:?}");
-            assert!(core.store.graveyard_row(&ids[0]).await.unwrap().is_none());
-            assert_eq!(decision(&core, &ids[0], None).await.state, State::Waiting);
-        }
+        assert_eq!(decision(&core, &ids[0], None).await.state, State::Waiting);
 
-        core.evolve.autonomous = Autonomy::Full;
         let r = crate::jobs::decisions::run(&core).await.unwrap();
         assert_eq!(r.applied, 1);
         assert!(core.store.graveyard_row(&ids[0]).await.unwrap().is_some());
@@ -1506,7 +1495,6 @@ mod tests {
     async fn the_act_itself_holds_a_burial_while_the_reap_is_off() {
         let mut core = test_core().await;
         deciding(&mut core, SURE_NO);
-        core.evolve.autonomous = crate::config::Autonomy::Full;
         core.evolve.max_actions_per_day = 0;
         let ids = seed(&core, &["a fact nobody reads"]).await;
         crate::jobs::embed::run(&core, &ids[0]).await.unwrap();

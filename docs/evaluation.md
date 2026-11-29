@@ -66,8 +66,8 @@ evidence enters, and only under the live generation: evidence gathered while
 a different embedding or chat model was configured belongs to another era and
 stops counting.
 
-With `evolve.autonomous` on, that evidence feeds an idle pass that adopts
-settings on its own. It walks the ladders in
+Under `[learn] mode = "full"`, the default, that evidence feeds an idle pass
+that adopts settings on its own. It walks the ladders in
 `src/core/ranking.rs` — recency weight, per-source cap, candidate pool depth,
 recency half-life, the priming lift, and the sitting flip above a non-zero lift
 — one knob at a time, replays only stored query vectors through the live index,

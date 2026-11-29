@@ -1092,8 +1092,8 @@ pub(crate) async fn sleep_view(core: &crate::core::Core) -> Result<Option<SleepV
 pub(crate) struct EvolveView {
     /// Said before anything else.
     suspended: Option<String>,
-    /// Named in every mode, the default included.
-    mode: String,
+    /// What the base may move on its own, where it moves the ranking at all.
+    moves: Option<&'static str>,
     live: String,
     /// As one line of `name value` pairs, folded on the page.
     params: String,
@@ -1281,27 +1281,11 @@ pub(crate) async fn evolve_view(core: &crate::core::Core) -> Result<Option<Evolv
         }
         _ => "set by hand or at boot.".to_string(),
     };
-    // Said in every mode, so "ranking" can be told from "off".
-    let mode = format!(
-        "Autonomy is {}: {}",
-        core.evolve.autonomous.as_str(),
-        match core.evolve.autonomous.moves_ranking() {
-            true => "the base may propose and adopt a ranking.",
-            false => "the config file is in force.",
-        }
+    // Not under `[learn] mode` below "full": the ranking stays put there.
+    let moves = core.tunes_ranking().then_some(
+        "The base may propose and adopt a ranking. It may also merge, hide, shorten and move \
+         the review threshold; taking a generation back does not undo those.",
     );
-    // Only "full" moves the review threshold and acts on the corpus; taking a generation back undoes neither.
-    let mode = match (
-        core.evolve.autonomous.moves_ranking(),
-        core.evolve.autonomous.acts_on_corpus(),
-    ) {
-        (true, true) => format!(
-            "{mode} It may also merge, hide, shorten and move the review threshold; \
-             taking a generation back does not undo those."
-        ),
-        (true, false) => format!("{mode} It changes nothing in the corpus."),
-        _ => mode,
-    };
     let rehearsed = crate::eval::rehearsed::rehearsed_live(core, &live.id).await?;
     let rehearsed = if rehearsed.probes == 0 {
         "No probe has been rehearsed under this generation yet.".to_string()
@@ -1360,7 +1344,7 @@ pub(crate) async fn evolve_view(core: &crate::core::Core) -> Result<Option<Evolv
         lines,
         shares,
         suspended,
-        mode,
+        moves,
         live: format!(
             "Live generation {} · since {}",
             short(&live.id),
@@ -2352,28 +2336,5 @@ mod tests {
             "{audited}"
         );
         assert!(super::action_str(&row("use")).ends_with("taken back on evidence"));
-    }
-
-    #[tokio::test]
-    async fn a_base_that_never_moved_says_the_file_is_in_force() {
-        let mut core = crate::core::test_support::test_core().await;
-        core.evolve.autonomous = crate::config::Autonomy::Off;
-        core.store
-            .insert_corpus("some text", "web", None)
-            .await
-            .unwrap();
-        let params = *core.ranking.read().unwrap();
-        core.store
-            .record_generation(&crate::store::generations::NewGeneration {
-                params: params.into(),
-                embed_recipe: "recipe-a".into(),
-                chat_model: "qwen".into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        let body = insights(core).await;
-        assert!(body.contains("Autonomy is off"), "{body}");
-        assert!(!body.contains("under watch"), "{body}");
     }
 }

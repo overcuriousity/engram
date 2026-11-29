@@ -315,7 +315,6 @@ fn prompt_name(c: &Chunk) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Autonomy;
     use crate::core::judging::check::test_support::{judge, not_checks};
     use crate::core::test_support::test_core;
     use crate::infer::fake::ScriptedCompleter;
@@ -719,7 +718,6 @@ mod tests {
     #[tokio::test]
     async fn a_merge_a_person_asked_for_is_written_past_the_daily_cap() {
         let mut core = test_core().await;
-        core.evolve.autonomous = Autonomy::Full;
         core.evolve.max_actions_per_day = 0;
         writing(&mut core, &[POOL]);
         let (_ids, pair) = pool_pair(&core).await;
@@ -741,7 +739,6 @@ mod tests {
     #[tokio::test]
     async fn a_merge_the_model_asked_for_waits_past_the_daily_cap() {
         let mut core = test_core().await;
-        core.evolve.autonomous = Autonomy::Full;
         core.evolve.max_actions_per_day = 0;
         let w = writing(&mut core, &[POOL]);
         let (_ids, pair) = pool_pair(&core).await;

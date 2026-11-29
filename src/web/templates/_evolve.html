@@ -1,7 +1,7 @@
 {% if let Some(e) = evolve %}
 <div id="evolve" class="judge-tune">
   <h3>Ranking</h3>
-  <p class="oc-row"><span>{{ e.mode }}</span></p>
+  {% if let Some(m) = e.moves %}<p class="oc-row"><span>{{ m }}</span></p>{% endif %}
   <p class="oc-row"><span>{{ e.live }}</span></p>
   {# The state is the page's first line; this is its count. #}
   {% if let Some(s) = e.suspended %}<p class="muted hint">{{ s }}</p>{% endif %}

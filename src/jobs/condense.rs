@@ -56,15 +56,7 @@ pub async fn run(core: &Core, artifact_id: &str) -> Result<()> {
         );
         return Ok(());
     }
-    // Both gates re-read at the unit. `acts_on_corpus()` too: `may_act` is always true below
-    // "full", and `jobs::retract` is off there, so nothing could undo it.
-    if !core.evolve.autonomous.acts_on_corpus() {
-        tracing::info!(
-            artifact_id,
-            "the corpus rules are switched off; the condensation is dropped"
-        );
-        return Ok(());
-    }
+    // The gate is re-read at the unit.
     if !core.may_act(crate::store::actions::Job::Sleep).await? {
         tracing::info!(
             artifact_id,
@@ -238,7 +230,6 @@ mod tests {
 
     async fn core_with(replies: Vec<String>) -> (Core, Arc<ScriptedCompleter>) {
         let mut core = crate::core::test_support::test_core().await;
-        core.evolve.autonomous = crate::config::Autonomy::Full;
         let writer = Arc::new(ScriptedCompleter::new(replies));
         core.generator = Some(writer.clone());
         (core, writer)
@@ -435,29 +426,6 @@ mod tests {
         run(&core, &id).await.unwrap();
         assert_eq!(writer.calls(), 0, "the budget is read before the call");
         assert!(core.store.versions_of(&id).await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_row_armed_under_full_writes_nothing_once_the_permission_is_gone() {
-        for level in [
-            crate::config::Autonomy::Off,
-            crate::config::Autonomy::Ranking,
-        ] {
-            let (mut core, writer) = core_with(vec![reply("`mount -o loop /dev/loop0`")]).await;
-            let id = synthesized(&core).await;
-            arm(&core, &id).await.unwrap();
-            core.evolve.autonomous = level;
-            run(&core, &id).await.unwrap();
-            assert_eq!(
-                writer.calls(),
-                0,
-                "the permission is read before the call: {level:?}"
-            );
-            assert!(
-                core.store.versions_of(&id).await.unwrap().is_empty(),
-                "an artifact the operator did not permit rewriting was rewritten: {level:?}"
-            );
-        }
     }
 
     #[tokio::test]

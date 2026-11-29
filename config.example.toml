@@ -164,7 +164,7 @@ context_tokens = 8192
 # label_overlap_min = 30
 # label_agree_min = 0.85
 # label_select_max = 0.30
-# The act lines below move on their own under autonomy "full": with at least tune_min decisions
+# The act lines below move on their own: with at least tune_min decisions
 # acted on since a line last moved, more than undo_target of them undone raises it a step of 0.02;
 # under half of it, with a read left less than a step under the line, lowers it. settled_at moves
 # the same way from your verdicts on decisions.

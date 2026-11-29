@@ -32,6 +32,7 @@ Versions are CalVer (`YYYY.MMDD.N`); the release workflow turns `[Unreleased]` i
 ### Removed
 - The `Details` disclosure on the offer card, with the raw bundle and the contribution numbers (#136).
 - The Unsure list: its block on Insights, `GET /api/v1/unsure`, `POST /api/v1/unsure/{id}/answer` and `/again`, `unsure` in `GET /api/v1/status` and in `engram status`, and `decide.ask_open_max` and `decide.ask_lapse_days`. A config that still sets the two keys loads; they are ignored.
+- `evolve.autonomous`. The base always curates itself; Freeze on Insights is the one way to stop it. A config that still sets the key loads and logs that it is no longer read.
 
 ## [2026.1129.1] - 2026-11-29
 
