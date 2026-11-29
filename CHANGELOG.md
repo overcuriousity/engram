@@ -5,6 +5,8 @@ Versions are CalVer (`YYYY.MMDD.N`); the release workflow turns `[Unreleased]` i
 
 ## [Unreleased]
 
+## [2026.1129.2] - 2026-11-29
+
 ### Added
 - `engram --replay-searches --user SUBJECT` replays the searches you opened, confirmed or had cited under plain retrieval with the reranker, under the live ranking, and under the live ranking less one mechanism each (recency, priming, the sitting, trails, the per-source cap). It prints recall@10, MRR and where the answers landed for each, the searches placed better and worse with an exact sign test, and the recorded use by month. It changes nothing and runs beside the server; `--json` for JSON.
 - The base audits its own rewrites. While it is quiet it reads merges, condensed and promoted notes, rescues and anything stored unchecked against what they were written from, twice, and takes back the ones that do not pass: the journal row says "audit: the rewrite no longer passes its check". Each is read once per judge and wording of the check, so a new decision model reads them all again. A rewrite with no journal row to undo it by is kept and flagged `unfaithful`. `evolve.audit_per_run` (5); the counts are in the sweep history as `audit`.
