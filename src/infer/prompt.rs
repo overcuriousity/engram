@@ -57,7 +57,7 @@ time:
 
 - moment: {"intent":"remind"|"none","when":...,"rule":...}.
   "remind" only when the note asks future-self to act; everything else is
-  "none".
+  "none". A request with no time is still "remind", with "when" null.
   "when" is the local wall-clock date and time as ISO-8601 without a zone
   (e.g. 2026-09-04T09:00), or null if the note names no time. Relative words
   (tomorrow, next Friday, in two weeks) are resolved against the current time
@@ -140,7 +140,8 @@ INPUT als Notiz in der Zeit:
 
 - moment: {"intent":"remind"|"none","when":...,"rule":...}.
   "remind" nur, wenn die Notiz das zukünftige Ich zum Handeln auffordert;
-  alles andere ist "none". "when" ist das lokale Datum mit Uhrzeit als ISO-8601
+  alles andere ist "none". Eine Aufforderung ohne Zeitangabe ist trotzdem
+  "remind", mit "when" null. "when" ist das lokale Datum mit Uhrzeit als ISO-8601
   ohne Zone (z. B. 2026-09-04T09:00), oder null, wenn die Notiz keine Zeit
   nennt. Relative Angaben (morgen, nächsten Freitag, in zwei Wochen) werden
   gegen die dir gegebene aktuelle Zeit aufgelöst. Diese Zeit trägt Minuten, und
@@ -223,7 +224,7 @@ el tiempo:
 
 - moment: {"intent":"remind"|"none","when":...,"rule":...}.
   "remind" solo cuando la nota pide al yo futuro que actúe; todo lo demás es
-  "none".
+  "none". Una petición sin hora sigue siendo "remind", con "when" null.
   "when" es la fecha y hora local de pared en ISO-8601 sin zona (p. ej.
   2026-09-04T09:00), o null si la nota no nombra ninguna hora. Las palabras
   relativas (mañana, el viernes que viene, dentro de dos semanas) se resuelven
@@ -307,7 +308,8 @@ note dans le temps :
 
 - moment : {"intent":"remind"|"none","when":...,"rule":...}.
   "remind" seulement quand la note demande au futur soi d'agir ; tout le reste
-  est "none". "when" est la date et l'heure locales au format ISO-8601 sans
+  est "none". Une demande sans heure reste "remind", avec "when" à null.
+  "when" est la date et l'heure locales au format ISO-8601 sans
   fuseau (p. ex. 2026-09-04T09:00), ou null si la note ne nomme aucune heure.
   Les mots relatifs (demain, vendredi prochain, dans deux semaines) se résolvent
   par rapport à l'heure courante qui t'est donnée. Cette heure porte les
@@ -391,7 +393,8 @@ una nota nel tempo:
 
 - moment: {"intent":"remind"|"none","when":...,"rule":...}.
   "remind" solo quando la nota chiede al sé futuro di agire; tutto il resto è
-  "none". "when" è la data e l'ora locali da orologio in ISO-8601 senza fuso
+  "none". Una richiesta senza orario resta "remind", con "when" null.
+  "when" è la data e l'ora locali da orologio in ISO-8601 senza fuso
   (per es. 2026-09-04T09:00), oppure null se la nota non nomina alcun orario. Le
   parole relative (domani, venerdì prossimo, fra due settimane) si risolvono
   rispetto all'ora corrente che ti viene data. Quell'ora porta i minuti, e uno
@@ -474,7 +477,8 @@ notitie in de tijd:
 
 - moment: {"intent":"remind"|"none","when":...,"rule":...}.
   "remind" alleen als de notitie het toekomstige zelf vraagt te handelen;
-  al het andere is "none". "when" is de lokale klokdatum en -tijd als ISO-8601 zonder
+  al het andere is "none". Een verzoek zonder tijd blijft "remind", met "when"
+  null. "when" is de lokale klokdatum en -tijd als ISO-8601 zonder
   zone (bijv. 2026-09-04T09:00), of null als de notitie geen tijd noemt.
   Relatieve woorden (morgen, volgende vrijdag, over twee weken) worden opgelost
   tegen de huidige tijd die je krijgt. Die tijd draagt minuten, en een verschil
@@ -554,7 +558,8 @@ poziomu — „moment", „events" — oceniając INPUT jako notatkę w czasie:
 
 - moment: {"intent":"remind"|"none","when":...,"rule":...}.
   „remind" tylko wtedy, gdy notatka prosi przyszłe ja o działanie; wszystko
-  inne to „none". „when" to lokalna data i godzina zegarowa w ISO-8601 bez strefy (np.
+  inne to „none". Prośba bez podanego czasu to nadal „remind", z „when"
+  równym null. „when" to lokalna data i godzina zegarowa w ISO-8601 bez strefy (np.
   2026-09-04T09:00) albo null, jeśli notatka nie podaje godziny. Słowa względne
   (jutro, w przyszły piątek, za dwa tygodnie) rozwiązuje się względem podanego
   ci bieżącego czasu. Ten czas niesie minuty, a przesunięcie krótsze niż doba
@@ -636,7 +641,7 @@ tempo:
 
 - moment: {"intent":"remind"|"none","when":...,"rule":...}.
   "remind" só quando a nota pede ao eu futuro que aja; tudo o resto é
-  "none". "when" é a
+  "none". Um pedido sem hora continua a ser "remind", com "when" null. "when" é a
   data e hora locais de relógio em ISO-8601 sem fuso (p. ex.
   2026-09-04T09:00), ou null se a nota não indicar hora. Palavras relativas
   (amanhã, na próxima sexta, daqui a duas semanas) resolvem-se contra a hora
@@ -719,7 +724,8 @@ pub const SYNTHESIZER_SYSTEM_RU: &str = r#"Ты превращаешь захв�
 
 - moment: {"intent":"remind"|"none","when":...,"rule":...}.
   "remind" только когда заметка просит будущего себя действовать; всё
-  остальное — "none". "when" — местные дата и время по часам в ISO-8601 без зоны
+  остальное — "none". Просьба без указания времени — всё равно "remind",
+  с "when" равным null. "when" — местные дата и время по часам в ISO-8601 без зоны
   (например, 2026-09-04T09:00), или null, если заметка не называет времени.
   Относительные слова (завтра, в следующую пятницу, через две недели)
   раскрываются относительно данного тебе текущего времени. В этом времени есть
@@ -797,7 +803,8 @@ değerlendir:
 
 - moment: {"intent":"remind"|"none","when":...,"rule":...}.
   "remind" yalnızca not gelecekteki benlikten eyleme geçmesini istiyorsa;
-  geri kalan her şey "none". "when", bölgesiz ISO-8601 biçiminde yerel duvar saati tarihi
+  geri kalan her şey "none". Zaman belirtmeyen bir istek yine de "remind"
+  olur, "when" null olur. "when", bölgesiz ISO-8601 biçiminde yerel duvar saati tarihi
   ve saatidir (ör. 2026-09-04T09:00) ya da not bir zaman söylemiyorsa null.
   Göreli sözcükler (yarın, gelecek cuma, iki hafta sonra) sana verilen şimdiki
   zamana göre çözülür. O zaman dakikaları taşır ve bir günden kısa bir kayma

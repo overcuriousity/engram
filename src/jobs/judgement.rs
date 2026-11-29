@@ -100,7 +100,7 @@ pub async fn apply(core: &Core, corpus_id: &str, anchor_id: &str, j: &Judgement)
                 core.store.delete_read_due(anchor_id).await?;
                 return Ok(());
             }
-            // A past instant is no reminder, measured against the clock: an idle model echoes the
+            // A past instant is no date, measured against the clock: an idle model echoes the
             // prompt's `Current local time`, which postdates the capture. A day-only `when` is
             // checked by day, as its `DEFAULT_HOUR` is ours.
             let now = core.clock.now();
@@ -134,23 +134,14 @@ pub async fn apply(core: &Core, corpus_id: &str, anchor_id: &str, j: &Judgement)
             let rule = valid_rule
                 // A rule with one occurrence is the date `when` already carries, not a repetition.
                 .filter(|r| !single_occurrence(r))
-                // Nor is one that never comes round from that date.
+                // Nor is one that never comes round from that date, or has no date to come round
+                // from: an undated row cannot fire it.
                 .filter(|r| {
-                    at.is_none_or(|a| crate::core::moments::validate_rule_from(r, a, tz).is_ok())
+                    at.is_some_and(|a| crate::core::moments::validate_rule_from(r, a, tz).is_ok())
                 });
-            // An undated judged reminder stays a plain capture; a forced one files undated and the
-            // band asks for the date.
+            // A reminder with no date, judged or forced, files undated and the band asks for one: a
+            // request dropped for want of a time is a missed reminder.
             let forced_remind = forced == Some("remind");
-            // A rule with no date is no better.
-            if at.is_none() && !forced_remind {
-                // The previous reading stands: an undatable re-read does not say the standing date
-                // was wrong.
-                tracing::debug!(
-                    corpus_id,
-                    "a judged reminder with no date is left as a capture"
-                );
-                return Ok(());
-            }
             // `None` included: a finished undated row is one `delete_read_due` keeps and must not
             // be re-filed.
             if core.store.has_moment_at(anchor_id, Kind::Due, at).await? {
@@ -177,8 +168,8 @@ pub async fn apply(core: &Core, corpus_id: &str, anchor_id: &str, j: &Judgement)
                 );
                 return Ok(());
             }
-            // An undated forced remind never replaces a dated row: `uncovered` needs `m.at IS NOT
-            // NULL`.
+            // An undated re-read never replaces a dated row: it does not say the standing date was
+            // wrong, and `uncovered` needs `m.at IS NOT NULL`.
             if at.is_none()
                 && rule.is_none()
                 && let Some(open) = core.store.open_due_for_artifact(anchor_id).await?
@@ -186,7 +177,7 @@ pub async fn apply(core: &Core, corpus_id: &str, anchor_id: &str, j: &Judgement)
             {
                 tracing::debug!(
                     corpus_id,
-                    "a forced remind with no date leaves the standing dated reminder alone"
+                    "a reminder with no date leaves the standing dated one alone"
                 );
                 return Ok(());
             }
@@ -783,7 +774,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_judged_reminder_already_in_the_past_is_not_a_date() {
+    async fn a_judged_reminder_already_in_the_past_stands_undated() {
         let mut core = test_core().await;
         core.synthesizer = Some(judged_core_reply(Judgement {
             intent: Some("remind".into()),
@@ -800,9 +791,10 @@ mod tests {
         .unwrap();
         drain(&core).await;
         let rows = core.store.open_due(0, i64::MAX).await.unwrap();
-        assert!(
-            rows.is_empty(),
-            "a reading whose only date has passed leaves the note a capture: {rows:?}"
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(
+            rows[0].moment.at, None,
+            "a date already passed is no date; the band asks for one"
         );
     }
 
@@ -810,7 +802,7 @@ mod tests {
     async fn a_bare_date_is_past_only_when_the_day_is() {
         // 2026-09-15T15:00Z, and the same day at `DEFAULT_HOUR` is behind it.
         const AFTERNOON: i64 = 1_789_484_400;
-        for (when, filed) in [
+        for (when, dated) in [
             ("2026-09-15", true),
             // The prompt's own clock handed back: timed, and past.
             ("2026-09-15T14:00", false),
@@ -829,8 +821,9 @@ mod tests {
             core.ingest_capture(c).await.unwrap();
             drain(&core).await;
             let rows = core.store.open_due(0, i64::MAX).await.unwrap();
-            assert_eq!(rows.len(), usize::from(filed), "when = {when}: {rows:?}");
-            if filed {
+            assert_eq!(rows.len(), 1, "when = {when}: {rows:?}");
+            assert_eq!(rows[0].moment.at.is_some(), dated, "when = {when}");
+            if dated {
                 use chrono::{TimeZone, Timelike};
                 let at = rows[0].moment.at.expect("the day was filed with its hour");
                 let local = chrono_tz::UTC.timestamp_opt(at, 0).single().unwrap();
@@ -952,7 +945,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_judged_reminder_with_no_date_stays_a_plain_capture() {
+    async fn a_judged_reminder_with_no_date_stands_undated() {
         let mut core = test_core().await;
         core.synthesizer = Some(judged_core_reply(Judgement {
             intent: Some("remind".into()),
@@ -965,7 +958,10 @@ mod tests {
             .await
             .unwrap();
         drain(&core).await;
-        assert!(core.store.open_due(0, i64::MAX).await.unwrap().is_empty());
+        let rows = core.store.open_due(0, i64::MAX).await.unwrap();
+        assert_eq!(rows.len(), 1, "the band asks when: {rows:?}");
+        assert_eq!(rows[0].moment.at, None);
+        assert_eq!(rows[0].moment.source, Source::Classified);
         let meta = core.store.get_corpus(&out.id).await.unwrap().metadata;
         assert_eq!(meta["intent_read"], "remind", "the reading is recorded");
         assert_eq!(meta["intent_by"], "synthesis");
