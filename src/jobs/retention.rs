@@ -28,6 +28,8 @@ pub struct Report {
     /// (`sleep::Replayed::moved`).
     pub moved: usize,
     pub condensed: usize,
+    /// Rewrites the self-audit reached a verdict on; its own counts are the `audit` row.
+    pub audited: usize,
 }
 
 /// Standing counts, nested so `jobs::did_work` does not read them as work; still recorded in
@@ -85,6 +87,15 @@ pub async fn run(core: &Core) -> Result<Report> {
         }
         Err(e) => {
             tracing::warn!(error = %e, "the idle pass failed; the live generation is unchanged");
+            failure.get_or_insert(e);
+        }
+    }
+
+    // After the idle pass, which may have taken acts back: the audit reads what still stands.
+    match crate::jobs::audit::run_accounted(core).await {
+        Ok(a) => report.audited = a.audited,
+        Err(e) => {
+            tracing::warn!(error = %e, "the self-audit failed");
             failure.get_or_insert(e);
         }
     }

@@ -62,6 +62,25 @@ const TAKEN_BACK: &str =
 pub(crate) const TAKEN_BACK_OLD: &str =
     "This was done to one of these before and taken back. Resolve by hand.";
 
+/// The reason on a pair left because the base's pick would have hidden a note a person marked.
+pub(crate) const PROTECTED: &str = "protected";
+
+/// Whether carrying out `pick` would hide a note marked "keep as written".
+async fn hides_a_protected(core: &Core, pair: &ArtifactPair, pick: &str) -> Result<bool> {
+    let hidden: &[&String] = match pick {
+        "a_replaces_b" | "keep_a" => &[&pair.b_id],
+        "b_replaces_a" | "keep_b" => &[&pair.a_id],
+        "vacuous" | "duplicate" => &[&pair.a_id, &pair.b_id],
+        _ => &[],
+    };
+    for id in hidden {
+        if core.store.get_artifact(id).await?.protected {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// A pair's members in letter order, the roots of each, and those roots.
 pub(crate) struct Members {
     pub(crate) members: Vec<Chunk>,
@@ -308,6 +327,10 @@ pub(crate) async fn carry_out(
     decision_id: &str,
 ) -> Result<Vec<String>> {
     let by = DecidedBy::Model;
+    if hides_a_protected(core, pair, pick).await? {
+        leave_both(core, pair, PROTECTED, by).await?;
+        return Ok(vec![]);
+    }
     match pick {
         "distinct" => {
             settle_as(core, pair, PairState::NoConflict, None, by).await?;
@@ -2774,5 +2797,54 @@ pub(crate) mod tests {
         let p = core.store.get_pair(pair).await.unwrap();
         assert!(p.synthesis_asked, "a person's ask was dropped");
         assert_eq!(p.synthesis_by, Some(DecidedBy::Operator));
+    }
+
+    #[tokio::test]
+    async fn a_sure_pick_never_hides_a_note_marked_keep_as_written() {
+        // The marked note is the one each pick would hide.
+        for (pick, marked) in [("b_replaces_a", 0), ("vacuous", 1), ("duplicate", 0)] {
+            let mut core = test_core().await;
+            core.pair_synthesizer = Some(Arc::new(ScriptedCompleter::new(vec![])));
+            let dec = deciding(&mut core, pick, 0.95);
+            let ids = disagreeing(&core).await;
+            core.store.set_protected(&ids[marked], true).await.unwrap();
+            let pair = queue_pair(&core, &ids[0], &ids[1]).await;
+
+            run(&core, &pair.to_string()).await.unwrap();
+
+            for id in &ids {
+                let c = core.store.get_artifact(id).await.unwrap();
+                assert!(c.in_results(), "{pick} hid a note");
+            }
+            let p = core.store.get_pair(pair).await.unwrap();
+            assert_eq!(p.state, PairState::NoConflict, "{pick}");
+            assert_eq!(p.detail.as_deref(), Some(PROTECTED), "{pick}");
+            assert!(!p.synthesis_asked, "{pick} asked for a merge");
+            assert!(
+                core.store.recent_actions(10).await.unwrap().is_empty(),
+                "{pick} journaled an act"
+            );
+            // Settled: the pair is not asked about again.
+            let calls = dec.calls();
+            run(&core, &pair.to_string()).await.unwrap();
+            assert_eq!(dec.calls(), calls);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replacement_that_keeps_the_marked_note_still_happens() {
+        let mut core = test_core().await;
+        deciding(&mut core, "b_replaces_a", 0.95);
+        let ids = disagreeing(&core).await;
+        core.store.set_protected(&ids[1], true).await.unwrap();
+        let pair = queue_pair(&core, &ids[0], &ids[1]).await;
+
+        run(&core, &pair.to_string()).await.unwrap();
+
+        assert_eq!(
+            superseded_by(&core, &ids[0]).await.as_deref(),
+            Some(ids[1].as_str()),
+            "the mark is on the survivor, which nothing hides"
+        );
     }
 }

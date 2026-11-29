@@ -546,6 +546,8 @@ pub struct EvolveConfig {
     max_actions_per_week: Option<u32>,
     /// How long a base must be quiet (no search, no question) before the idle pass runs.
     pub idle_secs: i64,
+    /// Model-written notes the self-audit re-checks per quiet pass; `0` is off.
+    pub audit_per_run: usize,
 }
 
 impl Default for EvolveConfig {
@@ -556,6 +558,7 @@ impl Default for EvolveConfig {
             max_actions_per_day: 20,
             max_actions_per_week: None,
             idle_secs: 1800,
+            audit_per_run: 5,
         }
     }
 }

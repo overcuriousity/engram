@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE artifacts SET protected = ? WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "38200fabe1b04ae0e3dc00cebd91734fc94bb7790a5aa46cf8dd4adaec9bc6a8"
+}

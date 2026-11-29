@@ -189,8 +189,8 @@ pub(crate) async fn rule_two(core: &Core, started: i64) -> Result<(usize, bool)>
             );
             continue;
         }
-        if asked_by_a_person(&a) {
-            tracing::info!(subject = %a.subject_id, "a person hid it; a search given up on does not bring it back");
+        if asked_by_a_person(&a) || marked(core, &a).await {
+            tracing::info!(subject = %a.subject_id, "a person hid it, or marked what hides it; a search given up on does not bring it back");
             continue;
         }
         let restore = match a.kind {
@@ -246,9 +246,19 @@ pub(crate) async fn rule_two(core: &Core, started: i64) -> Result<(usize, bool)>
 
 /// Also undoes the merge behind a `Merge` row. `false` for a kind this rule does not take back.
 /// A row a person asked for carries `asked_by` in its evidence (`dedupe`, `merge_unit`, `reap`).
-fn asked_by_a_person(a: &crate::store::actions::Action) -> bool {
+pub(crate) fn asked_by_a_person(a: &crate::store::actions::Action) -> bool {
     serde_json::from_str::<serde_json::Value>(&a.evidence_json)
         .is_ok_and(|e| e.get("asked_by").is_some_and(|by| !by.is_null()))
+}
+
+/// Whether taking `a` back would retire or reword a note marked "keep as written": a merge's
+/// survivor, a condensed note. Restoring what such a note hid changes nothing of it.
+async fn marked(core: &Core, a: &crate::store::actions::Action) -> bool {
+    if !matches!(a.kind, Kind::Merge | Kind::Condense) {
+        return false;
+    }
+    let id = a.survivor_id.as_deref().unwrap_or(&a.subject_id);
+    core.store.get_artifact(id).await.is_ok_and(|c| c.protected)
 }
 
 async fn stamp_restored(
@@ -383,7 +393,7 @@ pub(crate) async fn rule_one(
             id: a.id.clone(),
         };
         // What a person decided is theirs to take back; a measurement does not overrule it.
-        if asked_by_a_person(&a) {
+        if asked_by_a_person(&a) || marked(core, &a).await {
             continue;
         }
         // A merge's rows are stamped together by the first original that fails.
@@ -590,6 +600,31 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn a_condensed_note_marked_keep_as_written_is_not_reworded_on_evidence() {
+        let (mut core, order) = seeded().await;
+        core.evolve.autonomous = crate::config::Autonomy::Full;
+        let g = generation_for(&core).await;
+        let id = order[0].clone();
+        let probes = probes_on(&core, &id, &g, 3).await;
+        let (action, _) = core
+            .store
+            .condense_artifact(&id, None, "shorter", None, &[], serde_json::json!({}))
+            .await
+            .unwrap()
+            .expect("no revision was pinned");
+        let at = core.store.action(&action).await.unwrap().unwrap().at;
+        for p in &probes {
+            result_at(&core, p, &g, Some(1), at - 10).await;
+            result_at(&core, p, &g, None, at + 10).await;
+        }
+        core.store.set_protected(&id, true).await.unwrap();
+
+        let (_, undone, _) = rule_one(&core, &g, crate::store::now()).await.unwrap();
+        assert_eq!(undone, 0);
+        assert_eq!(core.store.get_artifact(&id).await.unwrap().text, "shorter");
     }
 
     #[tokio::test]
@@ -1051,6 +1086,37 @@ mod tests {
             core.store.live_generation().await.unwrap().unwrap().id,
             before,
             "ranking moved under learning"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_frozen_base_still_takes_back_on_evidence_and_holds_ranking_still() {
+        let (core, _) = crate::jobs::tune::test_support::adopted_and_watching().await;
+        crate::jobs::tune::test_support::observe_badly_under_live(&core, 16).await;
+        let before = core.store.live_generation().await.unwrap().unwrap().id;
+        let loser = superseded_after_use_on(&core).await;
+        core.set_frozen(true).await.unwrap();
+
+        let p = crate::jobs::tune::pass(&core).await.unwrap();
+
+        assert_eq!(
+            p.undone, 1,
+            "an undo puts back; a freeze does not hold it: {p:?}"
+        );
+        assert!(
+            core.store
+                .get_artifact(&loser)
+                .await
+                .unwrap()
+                .superseded_by
+                .is_none()
+        );
+        assert!(p.adopted.is_none() && p.reverted.is_none(), "{p:?}");
+        assert_eq!(p.stopped, "frozen");
+        assert_eq!(
+            core.store.live_generation().await.unwrap().unwrap().id,
+            before,
+            "ranking moved while frozen"
         );
     }
 

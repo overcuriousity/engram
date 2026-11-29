@@ -387,6 +387,7 @@ mod tests {
             cues: vec![],
             retired_at: None,
             reaped_at: None,
+            protected: false,
         }
     }
 

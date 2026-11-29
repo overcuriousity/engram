@@ -1838,4 +1838,54 @@ mod tests {
         assert!(core.store.graveyard_row(&ids[0]).await.unwrap().is_none());
         assert!(core.store.graveyard_row(&ids[1]).await.unwrap().is_some());
     }
+
+    #[tokio::test]
+    async fn a_retired_note_marked_keep_as_written_is_never_nominated_or_buried() {
+        let mut core = test_core().await;
+        let dec = deciding(&mut core, SURE_NO);
+        let ids = seed(&core, &["stale duplicate fact"]).await;
+        crate::jobs::embed::run(&core, &ids[0]).await.unwrap();
+        deprecate_long_ago(&core, &ids[0]).await;
+        core.store.set_protected(&ids[0], true).await.unwrap();
+
+        let report = run(&core).await.unwrap();
+        assert_eq!((report.judged, report.reaped, report.rescued), (0, 0, 0));
+        assert_eq!(dec.calls(), 0, "the judge was asked about a marked note");
+        assert!(!core.store.reapable(&ids[0], 0).await.unwrap());
+        assert_eq!(
+            core.store.get_artifact(&ids[0]).await.unwrap().text,
+            "stale duplicate fact"
+        );
+
+        // The mark cleared, it is a candidate like any other.
+        core.store.set_protected(&ids[0], false).await.unwrap();
+        assert_eq!(run(&core).await.unwrap().reaped, 1);
+    }
+
+    #[tokio::test]
+    async fn a_frozen_base_buries_nothing_and_the_burial_happens_once_thawed() {
+        let mut core = test_core().await;
+        let dec = deciding(&mut core, SURE_NO);
+        let ids = seed(&core, &["stale duplicate fact"]).await;
+        crate::jobs::embed::run(&core, &ids[0]).await.unwrap();
+        deprecate_long_ago(&core, &ids[0]).await;
+        core.set_frozen(true).await.unwrap();
+
+        assert_eq!(run(&core).await.unwrap().reaped, 0);
+        let d = decision(&core, &ids[0], None).await;
+        assert_eq!((d.band, d.state), (Band::Act, State::Waiting));
+        // The sweep carries nothing out while frozen either.
+        assert_eq!(crate::jobs::decisions::run(&core).await.unwrap().applied, 0);
+        assert!(core.store.graveyard_row(&ids[0]).await.unwrap().is_none());
+
+        core.set_frozen(false).await.unwrap();
+        let r = crate::jobs::decisions::run(&core).await.unwrap();
+        assert_eq!(r.applied, 1);
+        assert_eq!(
+            dec.calls(),
+            1,
+            "the waiting burial was not asked about again"
+        );
+        assert!(core.store.graveyard_row(&ids[0]).await.unwrap().is_some());
+    }
 }

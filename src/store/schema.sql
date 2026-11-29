@@ -144,7 +144,13 @@ CREATE TABLE IF NOT EXISTS artifacts (
   trashed_from     TEXT,
   -- Who set `category`: 'person' | 'reading' | 'writer'; NULL on older rows. A
   -- reading fills only a null category nobody cleared.
-  category_by      TEXT
+  category_by      TEXT,
+  -- A person's "keep as written": the base never rewrites, merges, supersedes,
+  -- retires or buries this row on its own.
+  protected        INTEGER NOT NULL DEFAULT 0,
+  -- The judge and check versions the self-audit last passed this row's text
+  -- under; NULL is never audited. See `jobs::audit`.
+  audited_era      TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_artifacts_corpus     ON artifacts(corpus_id, ordinal);
 CREATE INDEX IF NOT EXISTS idx_artifacts_embed      ON artifacts(embed_state);

@@ -264,6 +264,21 @@ impl Store {
         .transpose()
     }
 
+    /// The open rows of one merge, a row per original folded into it.
+    pub async fn open_merge_rows(&self, merged: &str) -> Result<Vec<Action>> {
+        sqlx::query_as!(
+            crate::store::actions::ActionRow,
+            r#"SELECT id AS "id!", at AS "at!", job AS "job!", kind AS "kind!", subject_id AS "subject_id!", survivor_id AS "survivor_id?", detail AS "detail?", evidence_json AS "evidence_json!", pair_score AS "pair_score?", undone_at AS "undone_at?", undone_by AS "undone_by?", undone_reason AS "undone_reason?" FROM corpus_actions
+              WHERE survivor_id = ? AND kind = 'merge' AND undone_at IS NULL
+              ORDER BY at ASC, id ASC"#,
+            merged
+        ).fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(read)
+        .collect()
+    }
+
     /// Undone or not. Counted per job: a shared count let one job's actions spend another's budget.
     /// Only what the base did on its own: a row a person asked for (`asked_by`) spends nothing.
     pub async fn actions_since(&self, job: Job, at: i64) -> Result<i64> {
