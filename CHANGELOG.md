@@ -5,6 +5,8 @@ Versions are CalVer (`YYYY.MMDD.N`); the release workflow turns `[Unreleased]` i
 
 ## [Unreleased]
 
+## [2026.1129.0] - 2026-11-29
+
 ### Added
 - `scripts/probe-decide.sh` measures a decision endpoint.
 - Insights shows what the base is unsure about, with a button per answer. Nothing produces these rows yet.
