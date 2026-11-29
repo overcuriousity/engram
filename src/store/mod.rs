@@ -388,11 +388,9 @@ impl Store {
         self.retire_ask_band().await
     }
 
-    /// There are two bands: a row from when the base asked a person is rewritten as one of them.
-    /// One a person answered is an act that was carried out, its outcome and pick as they were.
-    /// One nobody answered is left, done, and marked so that its subject is nominated afresh.
-    /// No row stays `open` or `lapsed`. At every open, since a base may come back from an older
-    /// binary; on a base with no such row both statements change nothing.
+    /// A row from when the base asked a person becomes one of the two bands: answered, an act
+    /// carried out; unanswered, left and marked so its subject is nominated afresh. Run at every
+    /// open, since a base may come back from an older binary.
     async fn retire_ask_band(&self) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         sqlx::query!(

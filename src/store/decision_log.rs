@@ -636,10 +636,9 @@ impl Store {
         .await?)
     }
 
-    /// Since the act line last moved: model acts kept or undone and the rows a person once
-    /// answered, a correction or a later undo counting as undone, a merge once however many rows
-    /// it wrote. No refused act, check or pursuit gate. A near miss is a read left with its top
-    /// in `[from, act_at)`; `restricted`, `no_writer` and `too_long` were not left by the line.
+    /// Since the act line last moved: acts kept or undone (a correction counts as undone, a merge
+    /// once); no refused act, check or pursuit gate. A near miss is a read left with its top in
+    /// `[from, act_at)`; `restricted`, `no_writer` and `too_long` were not left by the line.
     pub async fn act_record(
         &self,
         question_id: &str,
