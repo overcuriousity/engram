@@ -5,6 +5,9 @@ Versions are CalVer (`YYYY.MMDD.N`); the release workflow turns `[Unreleased]` i
 
 ## [Unreleased]
 
+### Fixed
+- The BOOX calendar showed nothing from engram's calendar: it syncs only by `sync-collection` (RFC 6578), which engram refused. engram now answers it, with a sync token that says what changed and what left since the last sync.
+
 ## [2026.1219.3] - 2026-12-19
 
 ### Added
