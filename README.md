@@ -148,6 +148,9 @@ archives you made; encrypting and shipping them is yours to do.
 - **Browser extension** — Chrome and Firefox. [extension/README.md](extension/README.md).
 - **iOS Shortcut** — a token from `/extension/install`.
 - **MCP** — `/mcp` with an API token.
+- **Calendar** — CalDAV at `/dav/`: reminders as to-dos, dates as events, and
+  ticking a to-do done completes the reminder. Any name, an API token as the
+  password; Settings shows the address. [docs/api.md](docs/api.md#calendar-caldav).
 
 ## Configuration
 

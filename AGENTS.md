@@ -13,7 +13,7 @@ https://github.com/overcuriousity/overcuriousity-dev-manifest/tree/v2026.11.1/ma
 
 ## Layout
 
-- `src/web/` routes, templates (`templates/`), the security layer (`security/`), live updates, prefs, Trash.
+- `src/web/` routes, templates (`templates/`), the security layer (`security/`), CalDAV (`dav/`), live updates, prefs, Trash.
 - `src/core/` capture, search, ask, curation; `src/jobs/` the queue's stages; `src/infer/` model endpoints.
 - `src/store/` the per-tenant SQLite store and the control database, each with its own migrator.
 - `src/vector/` Qdrant, SQLite (contained) and in-memory vector stores behind one trait.

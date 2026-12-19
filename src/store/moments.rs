@@ -845,6 +845,22 @@ impl Store {
         rows.into_iter().map(row_of).collect()
     }
 
+    /// What a calendar shows: every open reminder (dated or not, snoozed or not), the reminders
+    /// done since `done_since`, and every date. Filtered by status as `moments_between` is.
+    pub async fn calendar_rows(&self, done_since: i64) -> Result<Vec<DueRow>> {
+        let rows = sqlx::query_as!(
+
+    DueSql,
+    r#"SELECT m.id AS "id?", m.artifact_id AS "artifact_id!", m.kind AS "kind!", m.at AS "at?", m.until AS "until?", m.tz AS "tz!", m.rule AS "rule?", m.source AS "source!", m.span AS "span?", m.done_at AS "done_at?", m.snoozed_until AS "snoozed_until?", m.notified_at AS "notified_at?", m.moved_from AS "moved_from?", m.moved_at AS "moved_at?", m.series_id AS "series_id?", m.origin_corpus_id AS "origin_corpus_id?", m.created_at AS "created_at!", a.title AS "title?", a.text AS "text!", a.provenance AS "provenance!" FROM moments m JOIN artifacts a ON a.id = m.artifact_id WHERE a.status <> 'trashed'
+               AND ((m.kind = 'due' AND ((m.done_at IS NULL AND a.status = 'active') OR m.done_at >= ?))
+                    OR (m.kind = 'event' AND a.status = 'active' AND m.at IS NOT NULL))
+             ORDER BY m.created_at, m.id"#,
+            done_since
+        ).fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(row_of).collect()
+    }
+
     /// `done_at IS NULL` stops two concurrent presses both arming a successor.
     pub async fn mark_done(&self, id: &str, at: i64) -> Result<bool> {
         Ok(sqlx::query!(

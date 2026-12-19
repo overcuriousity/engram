@@ -8,6 +8,7 @@ pub mod auth_routes;
 pub mod client;
 pub mod corpus;
 pub mod corpus_view;
+pub mod dav;
 pub mod day;
 pub mod decide;
 pub mod due;
@@ -56,12 +57,13 @@ pub const API_PER_MINUTE: u32 = 600;
 pub const API_BURST: u32 = 120;
 
 /// Rewrites a 401 on a plain page load into the login redirect, and nothing else.
-/// Not under `/api` or `/mcp`, and not an htmx fetch: those need the real status.
+/// Not under `/api`, `/dav` or `/mcp`, and not an htmx fetch: those need the real status.
 async fn redirect_unauthenticated_browsers(req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
     let is_page_load = req.method() == Method::GET
         && !req.headers().contains_key("hx-request")
         && !path.starts_with("/api/")
+        && !path.starts_with("/dav")
         && path != "/mcp";
 
     // Kept before the request is consumed; `auth_routes::safe_next` decides whether it is followed.
@@ -166,6 +168,7 @@ pub fn router(state: AppState) -> Router {
         .merge(insights::routes())
         .merge(due::routes())
         .merge(day::routes())
+        .merge(dav::routes())
         .merge(crate::mcp::mcp_router(state.clone()))
         .nest(
             "/api/v1",
