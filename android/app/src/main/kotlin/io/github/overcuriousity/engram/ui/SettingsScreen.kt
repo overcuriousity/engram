@@ -219,11 +219,18 @@ fun SettingsScreen(engram: Engram, onScreen: (Screen) -> Unit = {}, onQueue: () 
         // The web's toggle. Kept on the phone: nothing about it is the base's.
         Section("Theme") {
             val theme by engram.theme.collectAsStateWithLifecycle()
+            val paper by engram.paper.collectAsStateWithLifecycle()
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 for (m in ThemeMode.entries) {
-                    FilterChip(selected = theme.equals(m.name, ignoreCase = true), onClick = { engram.setTheme(m.name.lowercase()) }, label = { Text(m.name) })
+                    FilterChip(
+                        selected = !paper && theme.equals(m.name, ignoreCase = true), enabled = !paper,
+                        onClick = { engram.setTheme(m.name.lowercase()) }, label = { Text(m.name) },
+                    )
                 }
             }
+            // E-ink: black on white, no motion, fewer redraws. On by default on a BOOX.
+            FilterChip(selected = paper, onClick = { engram.setPaper(!paper) }, label = { Text(if (paper) "Paper · on" else "Paper · off") })
+            Text("For e-ink screens: always light, no motion", style = MaterialTheme.typography.bodySmall, color = muted())
         }
         Section("Insights") {
             GoLine("What this memory is like", null) { onScreen(Screen.Insights) }

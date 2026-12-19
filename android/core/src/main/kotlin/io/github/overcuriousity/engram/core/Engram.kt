@@ -177,6 +177,13 @@ class Engram internal constructor(
         theme.value = word
     }
 
+    /** Paper mode, the look for an e-ink screen. Unset, it follows the device: on for a BOOX. */
+    val paper = MutableStateFlow(prefs.getBoolean("paper", paperByDefault(Build.MANUFACTURER, Build.BRAND)))
+    fun setPaper(on: Boolean) {
+        prefs.edit().putBoolean("paper", on).apply()
+        paper.value = on
+    }
+
     internal fun transport(): Transport? = when (contained) {
         null -> store.current.value?.let { Transport(it, userAgent) }
         else -> contained.connected.value?.let { Transport(it, userAgent, source = "contained") }
