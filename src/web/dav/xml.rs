@@ -35,6 +35,11 @@ pub enum Report {
         want: Want,
         hrefs: Vec<String>,
     },
+    /// RFC 6578: what changed since `token` (empty for everything).
+    Sync {
+        want: Want,
+        token: String,
+    },
     Unsupported,
 }
 
@@ -94,6 +99,14 @@ pub fn report(body: &str) -> Result<Report, BadBody> {
     let doc = parse(body)?;
     let root = doc.root_element();
     let want = want_of(child(root, DAV, "prop"));
+    if root.tag_name().namespace() == Some(DAV) && root.tag_name().name() == "sync-collection" {
+        let token = child(root, DAV, "sync-token")
+            .and_then(|t| t.text())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        return Ok(Report::Sync { want, token });
+    }
     if root.tag_name().namespace() != Some(CALDAV) {
         return Ok(Report::Unsupported);
     }
@@ -174,6 +187,11 @@ pub struct Entry {
 }
 
 pub fn multistatus(entries: &[Entry]) -> String {
+    multistatus_with_token(entries, None)
+}
+
+/// A sync-collection answer ends with the token to come back with.
+pub fn multistatus_with_token(entries: &[Entry], token: Option<&str>) -> String {
     let mut out = String::from(
         r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:cs="http://calendarserver.org/ns/">"#,
     );
@@ -204,6 +222,11 @@ pub fn multistatus(entries: &[Entry]) -> String {
             out.push_str("</d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat>");
         }
         out.push_str("</d:response>");
+    }
+    if let Some(t) = token {
+        out.push_str("<d:sync-token>");
+        out.push_str(&escape(t));
+        out.push_str("</d:sync-token>");
     }
     out.push_str("</d:multistatus>");
     out

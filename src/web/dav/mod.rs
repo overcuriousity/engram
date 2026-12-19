@@ -2,6 +2,7 @@
 //! but for ticking a reminder done or open again. The password is an API token, sent as HTTP Basic.
 
 pub mod ical;
+pub mod sync;
 pub mod xml;
 
 use crate::store::moments::{DueRow, Kind};
@@ -136,6 +137,7 @@ struct Item {
 struct Calendar {
     items: Vec<Item>,
     ctag: String,
+    sync: sync::State,
 }
 
 impl Calendar {
@@ -166,9 +168,26 @@ impl Calendar {
                 }
             })
             .collect();
+        let items: Vec<Item> = items;
+        let store = &tenant.core.store;
+        let mut sync: sync::State = store
+            .meta_get(sync::META_KEY)
+            .await?
+            .and_then(|j| serde_json::from_str(&j).ok())
+            .unwrap_or_default();
+        let now: Vec<(String, String)> = items
+            .iter()
+            .map(|i| (i.row.moment.id.clone(), i.etag.clone()))
+            .collect();
+        if sync.advance(&now) {
+            let j = serde_json::to_string(&sync)
+                .map_err(|e| crate::error::Error::Store(format!("dav sync state: {e}")))?;
+            store.meta_set(sync::META_KEY, &j).await?;
+        }
         Ok(Calendar {
             items,
             ctag: hex::encode(tag.finalize())[..32].to_string(),
+            sync,
         })
     }
 
@@ -220,10 +239,12 @@ fn value(res: &Res, p: &Prop, cal: Option<&Calendar>, item: Option<&Item>) -> Op
         }
         (DAV, "supported-report-set", Res::Calendar) => Some(
             "<d:supported-report><d:report><c:calendar-query/></d:report></d:supported-report>\
-             <d:supported-report><d:report><c:calendar-multiget/></d:report></d:supported-report>"
+             <d:supported-report><d:report><c:calendar-multiget/></d:report></d:supported-report>\
+             <d:supported-report><d:report><d:sync-collection/></d:report></d:supported-report>"
                 .into(),
         ),
         (CS, "getctag", Res::Calendar) => cal.map(|c| c.ctag.clone()),
+        (DAV, "sync-token", Res::Calendar) => cal.map(|c| xml::escape(&c.sync.token())),
         (DAV, "current-user-privilege-set", Res::Calendar | Res::Item(_)) => Some(privileges(true)),
         (DAV, "current-user-privilege-set", _) => Some(privileges(false)),
         (DAV, "getetag", Res::Item(_)) => item.map(|i| xml::escape(&i.etag)),
@@ -427,6 +448,29 @@ async fn answer(
                         .collect();
                     multistatus(&entries)
                 }
+                Report::Sync { want, token } => match c.sync.since(&token) {
+                    Some((changed, left)) => {
+                        let mut entries: Vec<Entry> = changed
+                            .iter()
+                            .filter_map(|id| c.get(id))
+                            .map(|i| item_entry(&want, c, i))
+                            .collect();
+                        entries.extend(left.iter().map(|id| gone(&href(&Res::Item(id.clone())))));
+                        (
+                            StatusCode::MULTI_STATUS,
+                            [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+                            xml::multistatus_with_token(&entries, Some(&c.sync.token())),
+                        )
+                            .into_response()
+                    }
+                    // RFC 6578 3.2: the client starts over with an empty token.
+                    None => (
+                        StatusCode::FORBIDDEN,
+                        [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+                        r#"<?xml version="1.0" encoding="utf-8"?><d:error xmlns:d="DAV:"><d:valid-sync-token/></d:error>"#,
+                    )
+                        .into_response(),
+                },
                 Report::Unsupported => refused(
                     StatusCode::FORBIDDEN,
                     "engram answers calendar-query and calendar-multiget.",

@@ -473,8 +473,102 @@ async fn a_bad_request_body_is_a_bad_request() {
             "REPORT",
             "/dav/calendars/engram/",
             &[],
-            "<d:sync-collection xmlns:d=\"DAV:\"/>",
+            "<c:free-busy-query xmlns:c=\"urn:ietf:params:xml:ns:caldav\"/>",
         )
         .await;
     assert_eq!(s, StatusCode::FORBIDDEN, "an unsupported report");
+}
+
+fn sync_body(token: &str) -> String {
+    format!(
+        r#"<?xml version="1.0"?><d:sync-collection xmlns:d="DAV:"><d:sync-token>{token}</d:sync-token><d:sync-level>1</d:sync-level><d:prop><d:getetag/></d:prop></d:sync-collection>"#
+    )
+}
+
+/// The token a multistatus ends with.
+fn token_of(body: &str) -> String {
+    let start = body.rfind("<d:sync-token>").expect("a sync-token") + "<d:sync-token>".len();
+    let end = body[start..].find("</d:sync-token>").unwrap() + start;
+    body[start..end].to_string()
+}
+
+#[tokio::test]
+async fn the_calendar_offers_a_sync_token_and_the_sync_collection_report() {
+    let d = dav().await;
+    let (_, b) = d
+        .propfind(
+            "/dav/calendars/engram/",
+            "0",
+            "<d:sync-token/><d:supported-report-set/>",
+        )
+        .await;
+    assert!(b.contains("<d:sync-token>urn:engram:sync:"), "{b}");
+    assert!(b.contains("<d:sync-collection/>"), "{b}");
+}
+
+#[tokio::test]
+async fn a_sync_starts_with_everything_and_then_sends_only_what_changed() {
+    let d = dav().await;
+    let due = d.moment("Pay rent", Kind::Due, Some(AT)).await;
+    let event = d.moment("Dentist appointment", Kind::Event, Some(AT)).await;
+    let cal = "/dav/calendars/engram/";
+
+    // An empty token: every item, and a token to come back with.
+    let (s, _, b) = d.send("REPORT", cal, &[], &sync_body("")).await;
+    assert_eq!(s, StatusCode::MULTI_STATUS, "{b}");
+    assert!(
+        b.contains(&format!("{due}.ics")) && b.contains(&format!("{event}.ics")),
+        "{b}"
+    );
+    assert!(b.contains("<d:getetag>"), "{b}");
+    let first = token_of(&b);
+
+    // Nothing changed: nothing listed, the same token.
+    let (_, _, b) = d.send("REPORT", cal, &[], &sync_body(&first)).await;
+    assert!(!b.contains("<d:response>"), "{b}");
+    assert_eq!(token_of(&b), first);
+
+    // A reminder ticked done: only it is listed.
+    let (s, _, _) = d
+        .send("PUT", &format!("{cal}{due}.ics"), &[], &todo("COMPLETED"))
+        .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, _, b) = d.send("REPORT", cal, &[], &sync_body(&first)).await;
+    assert!(
+        b.contains(&format!("{due}.ics")) && !b.contains(&format!("{event}.ics")),
+        "{b}"
+    );
+    let second = token_of(&b);
+    assert_ne!(second, first);
+
+    // A date that is gone is listed as gone, from either token.
+    sqlx::query("DELETE FROM moments WHERE id = ?")
+        .bind(&event)
+        .execute(&d.core.store.pool)
+        .await
+        .unwrap();
+    for from in [&first, &second] {
+        let (_, _, b) = d.send("REPORT", cal, &[], &sync_body(from)).await;
+        assert!(
+            b.contains(&format!(
+                "<d:href>{cal}{event}.ics</d:href><d:status>HTTP/1.1 404 Not Found</d:status>"
+            )),
+            "{b}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_token_engram_never_gave_asks_for_a_fresh_sync() {
+    let d = dav().await;
+    let (s, _, b) = d
+        .send(
+            "REPORT",
+            "/dav/calendars/engram/",
+            &[],
+            &sync_body("urn:engram:sync:999"),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(b.contains("<d:valid-sync-token/>"), "{b}");
 }

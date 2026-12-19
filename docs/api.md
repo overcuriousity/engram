@@ -205,8 +205,10 @@ refusal is a `401` with `WWW-Authenticate: Basic`, never the login page.
 - `SUMMARY` is the label; `DESCRIPTION` the opening where the label is a name, and the
   artifact's page where `server.public_url` is set (also as `URL`).
 - `PROPFIND` (depth 0 and 1) and `REPORT` `calendar-query` (component and time-range; the range
-  narrows events only, reminders are always listed) and `calendar-multiget`. The calendar's
-  `getctag` and each item's `ETag` follow its content.
+  narrows events only, reminders are always listed), `calendar-multiget` and `sync-collection`
+  (RFC 6578; the BOOX calendar syncs only this way). The calendar's `getctag`, `sync-token` and
+  each item's `ETag` follow its content. A sync token is answered with what changed and what left
+  since; one engram cannot answer is `403` with `valid-sync-token`, and the client starts over.
 - The one write: a `PUT` of a `VTODO` that is `COMPLETED` marks the reminder done, as
   `POST /moments/{id}/done` does; one that is not marks it open again. The rest of the body is
   ignored and no `ETag` is returned, so the client fetches what engram kept. A stale `If-Match`
