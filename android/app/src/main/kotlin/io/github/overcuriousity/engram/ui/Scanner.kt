@@ -1,6 +1,7 @@
 package io.github.overcuriousity.engram.ui
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -12,9 +13,7 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.border
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -38,20 +37,61 @@ import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import java.util.concurrent.Executors
 
-/** CameraX preview with ZXing on every frame. Calls back once per distinct text. */
+internal enum class Permission { NotAsked, Granted, Refused }
+internal enum class Bind { Pending, Bound, Failed }
+internal enum class ScannerState { Asking, Starting, Live, Unavailable }
+internal enum class Lens { Back, Front }
+
+/** Unavailable is the one answer the pair screen acts on: it then leads with the link and the paste field. */
+internal fun scannerState(hasFeature: Boolean, permission: Permission, bind: Bind): ScannerState = when {
+    !hasFeature || permission == Permission.Refused -> ScannerState.Unavailable
+    permission == Permission.NotAsked -> ScannerState.Asking
+    bind == Bind.Failed -> ScannerState.Unavailable
+    bind == Bind.Bound -> ScannerState.Live
+    else -> ScannerState.Starting
+}
+
+/** A tablet may have only a front camera; it can still read a code held up to it. */
+internal fun chooseLens(hasBack: Boolean, hasFront: Boolean): Lens? = when {
+    hasBack -> Lens.Back
+    hasFront -> Lens.Front
+    else -> null
+}
+
+internal fun hasCamera(context: Context): Boolean =
+    context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
+
+/**
+ * CameraX preview with ZXing on every frame. Calls back once per distinct text.
+ * Without a camera, its permission or a lens that binds, it calls [onUnavailable] once and shows nothing.
+ */
 @Composable
-fun Scanner(modifier: Modifier = Modifier, onText: (String) -> Unit) {
+fun Scanner(modifier: Modifier = Modifier, onText: (String) -> Unit, onUnavailable: () -> Unit = {}) {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current
-    var granted by remember {
-        mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
+    val hasFeature = remember { hasCamera(context) }
+    var permission by remember {
+        mutableStateOf(
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                Permission.Granted
+            } else {
+                Permission.NotAsked
+            },
+        )
     }
-    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted = it }
-    LaunchedEffect(Unit) { if (!granted) ask.launch(Manifest.permission.CAMERA) }
-    if (!granted) {
-        Text("Camera · needed to scan", style = MaterialTheme.typography.bodySmall, color = muted())
-        return
+    var bind by remember { mutableStateOf(Bind.Pending) }
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        permission = if (it) Permission.Granted else Permission.Refused
     }
+    val state = scannerState(hasFeature, permission, bind)
+    LaunchedEffect(state) {
+        when (state) {
+            ScannerState.Asking -> ask.launch(Manifest.permission.CAMERA)
+            ScannerState.Unavailable -> onUnavailable()
+            else -> {}
+        }
+    }
+    if (state == ScannerState.Unavailable || state == ScannerState.Asking) return
 
     val reader = remember {
         MultiFormatReader().apply { setHints(mapOf(DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE))) }
@@ -76,18 +116,38 @@ fun Scanner(modifier: Modifier = Modifier, onText: (String) -> Unit) {
             // erased the wordmark, the heading and the line telling you where
             // the code comes from.
             view.implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-            val future = ProcessCameraProvider.getInstance(ctx)
-            future.addListener({
-                val provider = future.get()
-                val preview = Preview.Builder().build().also { it.surfaceProvider = view.surfaceProvider }
-                val analysis = ImageAnalysis.Builder().setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
-                analysis.setAnalyzer(executor) { img ->
-                    decode(img, reader)?.let { t -> if (t != last) { last = t; onText(t) } }
-                    img.close()
-                }
-                provider.unbindAll()
-                provider.bindToLifecycle(lifecycle, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
-            }, ContextCompat.getMainExecutor(ctx))
+            // Every step can throw on a device whose camera is missing, busy or
+            // broken; an uncaught throw here ends the app, so each one fails soft.
+            try {
+                val future = ProcessCameraProvider.getInstance(ctx)
+                future.addListener({
+                    bind = try {
+                        val provider = future.get()
+                        val lens = chooseLens(
+                            provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA),
+                            provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA),
+                        )
+                        if (lens == null) {
+                            Bind.Failed
+                        } else {
+                            val preview = Preview.Builder().build().also { it.surfaceProvider = view.surfaceProvider }
+                            val analysis = ImageAnalysis.Builder().setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
+                            analysis.setAnalyzer(executor) { img ->
+                                decode(img, reader)?.let { t -> if (t != last) { last = t; onText(t) } }
+                                img.close()
+                            }
+                            val selector = if (lens == Lens.Back) CameraSelector.DEFAULT_BACK_CAMERA else CameraSelector.DEFAULT_FRONT_CAMERA
+                            provider.unbindAll()
+                            provider.bindToLifecycle(lifecycle, selector, preview, analysis)
+                            Bind.Bound
+                        }
+                    } catch (e: Exception) {
+                        Bind.Failed
+                    }
+                }, ContextCompat.getMainExecutor(ctx))
+            } catch (e: Exception) {
+                bind = Bind.Failed
+            }
             view
         },
     )

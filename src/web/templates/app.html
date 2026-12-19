@@ -7,10 +7,12 @@
   <dd><span class="oc-value oc-mono">{{ origin }}
   </span>{% let copy_label = "server address" %}{% let copy_value = origin.as_str() %}{% include "_copy.html" %}</dd>
 </dl>
-<p>In the app, choose <em>Scan to pair</em>.</p>
+<p>In the app, open <em>Pair</em> and scan the code.</p>
 {% match code %}
 {% when Some with ((uri, svg)) %}
 <div class="qr">{{ svg|safe }}</div>
+<p><a class="oc-btn oc-btn--primary" href="{{ uri }}">Open in the app</a></p>
+<p>On the device itself: tap to open the app.</p>
 <dl class="oc-facts">
   <dt>Link</dt>
   <dd><span class="oc-value oc-mono break-all">{{ uri }}
