@@ -20,6 +20,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import io.github.overcuriousity.engram.core.ClaimRefused
 import io.github.overcuriousity.engram.core.Engram
@@ -57,6 +58,8 @@ fun PairScreen(engram: Engram, initialText: String?, knownOrigin: String? = null
     }
 
     var offered by remember { mutableStateOf<PairUri?>(null) }
+    val context = LocalContext.current
+    var scanning by remember { mutableStateOf(hasCamera(context)) }
 
     fun act(arrival: Arrival) {
         when (arrival) {
@@ -79,15 +82,25 @@ fun PairScreen(engram: Engram, initialText: String?, knownOrigin: String? = null
     Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Wordmark()
         Text("Pair", style = MaterialTheme.typography.titleLarge)
-        Text(
-            if (knownOrigin != null) "Open $knownOrigin/ui/app and press the button" else "Open Settings → Pair the app on your engram",
-            style = MaterialTheme.typography.bodySmall, color = muted(),
-        )
+        if (scanning) {
+            Text(
+                if (knownOrigin != null) "Open $knownOrigin/ui/app and press the button" else "Open Settings → Pair the app on your engram",
+                style = MaterialTheme.typography.bodySmall, color = muted(),
+            )
+        } else {
+            // No camera, or none it may use: the link on the page is the way in,
+            // and the paste field below takes the code when the link cannot open the app.
+            Text(otherRoute(knownOrigin), style = MaterialTheme.typography.bodyLarge)
+        }
         // The scanner takes what is left between the heading and the two ways
         // in at the bottom: the screen is a viewfinder, and the paste field is
         // the way through when the code is on something that cannot be held up
         // to a camera.
-        if (busy == null) Scanner(Modifier.fillMaxWidth().weight(1f), onText = ::take) else Spacer(Modifier.weight(1f))
+        if (scanning && busy == null) {
+            Scanner(Modifier.fillMaxWidth().weight(1f), onText = ::take, onUnavailable = { scanning = false })
+        } else {
+            Spacer(Modifier.weight(1f))
+        }
         OutlinedTextField(
             value = text, onValueChange = { text = it }, label = { Text("or paste the code") },
             modifier = Modifier.fillMaxWidth(),
@@ -111,6 +124,10 @@ fun PairScreen(engram: Engram, initialText: String?, knownOrigin: String? = null
         )
     }
 }
+
+/** The way in on a device whose camera cannot scan: the pairing page's link, opened in this device's browser. */
+internal fun otherRoute(knownOrigin: String?): String =
+    "Open ${knownOrigin ?: "your engram"}, Settings → Pair the app, in this device's browser and tap the link."
 
 /** What becomes of a pairing code. */
 internal sealed interface Arrival {

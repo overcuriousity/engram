@@ -5,6 +5,9 @@ Versions are CalVer (`YYYY.MMDD.N`); the release workflow turns `[Unreleased]` i
 
 ## [Unreleased]
 
+### Fixed
+- The Android app no longer ends while pairing on a device without a usable camera. With no camera, the camera permission refused, or a camera that does not start, the Pair screen says to open the pairing page in this device's browser and tap the link, above the paste field. A device with only a front camera scans with that.
+
 ## [2026.1129.2] - 2026-11-29
 
 ### Added
