@@ -418,15 +418,11 @@ async fn answer(
                     let entries: Vec<_> = hrefs
                         .iter()
                         .map(|h| match resolve(path_of(h)) {
-                            Some(Res::Item(id)) if c.get(&id).is_some() => {
-                                item_entry(&want, c, c.get(&id).expect("checked"))
-                            }
-                            _ => Entry {
-                                href: h.clone(),
-                                found: vec![],
-                                missing: vec![],
-                                status: Some("404 Not Found"),
+                            Some(Res::Item(id)) => match c.get(&id) {
+                                Some(i) => item_entry(&want, c, i),
+                                None => gone(h),
                             },
+                            _ => gone(h),
                         })
                         .collect();
                     multistatus(&entries)
@@ -445,6 +441,16 @@ async fn answer(
         ),
         _ => (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, ALLOW)]).into_response(),
     })
+}
+
+/// A multiget's name for something that is not, or no longer, on the calendar.
+fn gone(href: &str) -> Entry {
+    Entry {
+        href: href.to_string(),
+        found: vec![],
+        missing: vec![],
+        status: Some("404 Not Found"),
+    }
 }
 
 fn bad_body() -> Response {
