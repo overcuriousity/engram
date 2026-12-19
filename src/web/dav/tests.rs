@@ -542,6 +542,7 @@ async fn a_sync_starts_with_everything_and_then_sends_only_what_changed() {
     assert_ne!(second, first);
 
     // A date that is gone is listed as gone, from either token.
+    // runtime: a test removing a row behind the calendar's back.
     sqlx::query("DELETE FROM moments WHERE id = ?")
         .bind(&event)
         .execute(&d.core.store.pool)
