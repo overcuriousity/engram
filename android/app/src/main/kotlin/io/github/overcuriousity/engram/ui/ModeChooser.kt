@@ -46,6 +46,7 @@ private fun Choice(term: String, gloss: String, onClick: () -> Unit) {
 @Composable
 fun SwitchDialog(to: Mode, onSwitch: () -> Unit, onStay: () -> Unit) {
     AlertDialog(
+        modifier = Modifier.dialogEdge(),
         onDismissRequest = onStay,
         title = { Text(if (to == Mode.server) "Switch to a server?" else "Switch to this phone?") },
         text = { Text("Separate bases · nothing is copied") },

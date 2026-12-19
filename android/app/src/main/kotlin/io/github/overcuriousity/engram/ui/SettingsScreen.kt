@@ -104,6 +104,7 @@ fun SettingsScreen(engram: Engram, onScreen: (Screen) -> Unit = {}, onQueue: () 
                 Line("change", muted = true)
             }
             if (choosing) AlertDialog(
+                modifier = Modifier.dialogEdge(),
                 onDismissRequest = { choosing = false },
                 title = { Text("Capture language") },
                 text = {
@@ -258,6 +259,7 @@ fun SettingsScreen(engram: Engram, onScreen: (Screen) -> Unit = {}, onQueue: () 
         ) { Text("Unpair") }
     }
     if (confirmUnpair) AlertDialog(
+        modifier = Modifier.dialogEdge(),
         onDismissRequest = { confirmUnpair = false },
         title = { Text("Unpair this phone?") },
         text = { Text("Queued captures stay until you pair again.") },

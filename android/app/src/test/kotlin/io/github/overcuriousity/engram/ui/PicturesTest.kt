@@ -182,6 +182,18 @@ class PicturesTest {
         save(if (paper) "mode-chooser-paper" else "mode-chooser")
     }
 
+    /** The pairing question on paper: outlined, since a white dialog on white has no edge on e-ink. */
+    @Test fun thePairOfferOnPaper() {
+        compose.setContent {
+            EngramTheme(paper = true) {
+                Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background)) {
+                    PairOffer(io.github.overcuriousity.engram.core.PairUri.parse("engram://pair?o=https://engram.example&c=x&v=1.0.0")!!, "http://127.0.0.1:8080", {}, {})
+                }
+            }
+        }
+        save("pair-offer-paper")
+    }
+
     /** A model's row in each thing it can be, then the offer on Ask. */
     @Test fun modelsAndTheAskOffer() = models(paper = false)
 

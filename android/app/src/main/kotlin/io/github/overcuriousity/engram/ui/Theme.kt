@@ -2,6 +2,8 @@ package io.github.overcuriousity.engram.ui
 
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.border
+import androidx.compose.material3.AlertDialogDefaults
 import androidx.compose.foundation.IndicationNodeFactory
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.LocalOverscrollFactory
@@ -152,6 +154,11 @@ val LocalPaper = staticCompositionLocalOf { false }
 /** On paper a card is white on white, so it takes an outline; elsewhere its fill sets it apart. */
 @Composable
 fun cardBorder(): BorderStroke? = if (LocalPaper.current) BorderStroke(1.dp, MaterialTheme.colorScheme.outline) else null
+
+/** On paper a dialog is white on white and the dim behind it may not show: it takes an outline, as BOOX's own do. */
+@Composable
+fun Modifier.dialogEdge(): Modifier =
+    if (LocalPaper.current) border(1.dp, MaterialTheme.colorScheme.outline, AlertDialogDefaults.shape) else this
 
 /** No ripple, no pressed shade: each would be a redraw, and e-ink flashes for every one. */
 private object NoIndication : IndicationNodeFactory {

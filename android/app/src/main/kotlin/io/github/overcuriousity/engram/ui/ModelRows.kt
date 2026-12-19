@@ -83,6 +83,7 @@ fun ModelRow(
 @Composable
 fun MeteredDialog(size: String, onAnyway: () -> Unit, onWait: () -> Unit, onDismiss: () -> Unit) {
     AlertDialog(
+        modifier = Modifier.dialogEdge(),
         onDismissRequest = onDismiss,
         title = { Text("Metered network · $size") },
         confirmButton = { TextButton(onClick = onAnyway) { Text("Download anyway") } },
