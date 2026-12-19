@@ -34,11 +34,17 @@ data class MicState(val listening: Boolean = false, val busy: Boolean = false, v
  */
 @Composable
 fun MicButton(state: MicState, onDown: () -> Unit, onUp: () -> Unit, modifier: Modifier = Modifier) {
-    val tint = if (state.listening) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+    // Paper: no translucency (e-ink cannot show it), so busy is a grey icon; and a 48 dp target.
+    val paper = LocalPaper.current
+    val tint = when {
+        state.listening -> MaterialTheme.colorScheme.onPrimary
+        paper && state.busy -> MaterialTheme.colorScheme.outlineVariant
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
     Box(
         modifier
-            .size(40.dp)
-            .alpha(if (state.busy) 0.5f else 1f)
+            .size(if (paper) 48.dp else 40.dp)
+            .alpha(if (state.busy && !paper) 0.5f else 1f)
             .background(if (state.listening) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainer, CircleShape)
             .semantics { role = Role.Button; contentDescription = "Hold to dictate" }
             .pointerInput(state.busy) {

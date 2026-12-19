@@ -259,6 +259,7 @@ fun WhenDialog(
         ) { DatePicker(state = date) }
     } else {
         AlertDialog(
+            modifier = Modifier.dialogEdge(),
             onDismissRequest = onDismiss,
             title = { Text("At what time?") },
             text = { TimePicker(state = time) },

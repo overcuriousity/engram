@@ -119,6 +119,7 @@ fun PairScreen(engram: Engram, initialText: String?, knownOrigin: String? = null
 
     oldServer?.let { uri ->
         AlertDialog(
+            modifier = Modifier.dialogEdge(),
             onDismissRequest = { oldServer = null },
             title = { Text("Server ${uri.serverVersion} · app expects $MIN_SERVER") },
             text = { Text("Some things may not work.") },
@@ -163,6 +164,7 @@ internal object PairConsent {
 @Composable
 internal fun PairOffer(uri: PairUri, replaces: String?, onPair: () -> Unit, onCancel: () -> Unit) {
     AlertDialog(
+        modifier = Modifier.dialogEdge(),
         onDismissRequest = onCancel,
         title = { Text(uri.origin) },
         text = { if (replaces != null) Text("Replaces $replaces") },

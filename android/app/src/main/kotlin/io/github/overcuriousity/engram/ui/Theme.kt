@@ -1,6 +1,19 @@
 package io.github.overcuriousity.engram.ui
 
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.border
+import androidx.compose.material3.AlertDialogDefaults
+import androidx.compose.foundation.IndicationNodeFactory
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.LocalOverscrollFactory
+import androidx.compose.foundation.interaction.InteractionSource
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.LocalRippleConfiguration
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.node.DelegatableNode
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -42,6 +55,48 @@ object EngramColors {
     val mutedDark = Color(0xFF8185A3)
     val dueLight = Color(0xFFA15A1A)
     val dueDark = Color(0xFFE0A060)
+
+    // Paper: e-ink shows a few greys and no hue, and a translucent fill not at
+    // all. Every colour is opaque, text is black or a grey at 7:1 or better,
+    // and a state is carried by a word, a weight or a border rather than a tint.
+    private val ink = Color(0xFF000000)
+    private val paperWhite = Color(0xFFFFFFFF)
+    private val graphite = Color(0xFF333333)
+    private val shade = Color(0xFFD9D9D9)
+    private val tint = Color(0xFFEEEEEE)
+    val paper = lightColorScheme(
+        primary = ink, onPrimary = paperWhite, primaryContainer = shade, onPrimaryContainer = ink, inversePrimary = paperWhite,
+        secondary = graphite, onSecondary = paperWhite, secondaryContainer = shade, onSecondaryContainer = ink,
+        tertiary = graphite, onTertiary = paperWhite, tertiaryContainer = shade, onTertiaryContainer = ink,
+        background = paperWhite, onBackground = ink, surface = paperWhite, onSurface = ink,
+        surfaceVariant = paperWhite, onSurfaceVariant = graphite, surfaceTint = paperWhite,
+        inverseSurface = ink, inverseOnSurface = paperWhite,
+        error = ink, onError = paperWhite, errorContainer = shade, onErrorContainer = ink,
+        outline = ink, outlineVariant = Color(0xFF808080), scrim = ink,
+        surfaceBright = paperWhite, surfaceDim = shade,
+        surfaceContainerLowest = paperWhite, surfaceContainerLow = paperWhite, surfaceContainer = tint,
+        surfaceContainerHigh = paperWhite, surfaceContainerHighest = shade,
+    )
+    val mutedPaper = Color(0xFF4D4D4D)
+    val duePaper = ink
+
+    /** Every slot of [paper] by name, for the test that none is translucent. */
+    internal fun paperSlots(): Map<String, Color> = with(paper) {
+        mapOf(
+            "primary" to primary, "onPrimary" to onPrimary, "primaryContainer" to primaryContainer, "onPrimaryContainer" to onPrimaryContainer,
+            "inversePrimary" to inversePrimary, "secondary" to secondary, "onSecondary" to onSecondary,
+            "secondaryContainer" to secondaryContainer, "onSecondaryContainer" to onSecondaryContainer,
+            "tertiary" to tertiary, "onTertiary" to onTertiary, "tertiaryContainer" to tertiaryContainer, "onTertiaryContainer" to onTertiaryContainer,
+            "background" to background, "onBackground" to onBackground, "surface" to surface, "onSurface" to onSurface,
+            "surfaceVariant" to surfaceVariant, "onSurfaceVariant" to onSurfaceVariant, "surfaceTint" to surfaceTint,
+            "inverseSurface" to inverseSurface, "inverseOnSurface" to inverseOnSurface,
+            "error" to error, "onError" to onError, "errorContainer" to errorContainer, "onErrorContainer" to onErrorContainer,
+            "outline" to outline, "outlineVariant" to outlineVariant, "scrim" to scrim,
+            "surfaceBright" to surfaceBright, "surfaceDim" to surfaceDim, "surfaceContainerLowest" to surfaceContainerLowest,
+            "surfaceContainerLow" to surfaceContainerLow, "surfaceContainer" to surfaceContainer,
+            "surfaceContainerHigh" to surfaceContainerHigh, "surfaceContainerHighest" to surfaceContainerHighest,
+        )
+    }
 }
 
 val Atkinson = FontFamily(
@@ -63,6 +118,12 @@ val EngramType = Typography(
     labelLarge = TextStyle(fontFamily = Atkinson, fontSize = 14.sp, fontWeight = FontWeight.Medium),
 )
 
+/** Paper's type: the two small sizes 2 sp larger, since thin grey strokes break up on e-ink. */
+val PaperType = EngramType.copy(
+    labelSmall = EngramType.labelSmall.copy(fontSize = EngramType.labelSmall.fontSize.value.plus(2).sp),
+    bodySmall = EngramType.bodySmall.copy(fontSize = EngramType.bodySmall.fontSize.value.plus(2).sp),
+)
+
 val EngramShapes = Shapes(
     small = RoundedCornerShape(3.dp),
     medium = RoundedCornerShape(6.dp),
@@ -74,17 +135,46 @@ val EngramShapes = Shapes(
 private fun isDark(): Boolean = MaterialTheme.colorScheme.background == EngramColors.dark.background
 
 @Composable
-fun muted(): Color = if (isDark()) EngramColors.mutedDark else EngramColors.mutedLight
+fun muted(): Color = when {
+    LocalPaper.current -> EngramColors.mutedPaper
+    isDark() -> EngramColors.mutedDark
+    else -> EngramColors.mutedLight
+}
 
 @Composable
-fun due(): Color = if (isDark()) EngramColors.dueDark else EngramColors.dueLight
+fun due(): Color = when {
+    LocalPaper.current -> EngramColors.duePaper
+    isDark() -> EngramColors.dueDark
+    else -> EngramColors.dueLight
+}
+
+/** Whether Paper mode is in force: the screens ask it where they would otherwise move or tint. */
+val LocalPaper = staticCompositionLocalOf { false }
+
+/** On paper a card is white on white, so it takes an outline; elsewhere its fill sets it apart. */
+@Composable
+fun cardBorder(): BorderStroke? = if (LocalPaper.current) BorderStroke(1.dp, MaterialTheme.colorScheme.outline) else null
+
+/** On paper a dialog is white on white and the dim behind it may not show: it takes an outline, as BOOX's own do. */
+@Composable
+fun Modifier.dialogEdge(): Modifier =
+    if (LocalPaper.current) border(1.dp, MaterialTheme.colorScheme.outline, AlertDialogDefaults.shape) else this
+
+/** No ripple, no pressed shade: each would be a redraw, and e-ink flashes for every one. */
+private object NoIndication : IndicationNodeFactory {
+    override fun create(interactionSource: InteractionSource): DelegatableNode = object : Modifier.Node() {}
+    override fun equals(other: Any?) = other === this
+    override fun hashCode() = 0
+}
 
 /** The web's toggle: follow the system, or one of the two on purpose. */
 enum class ThemeMode { System, Light, Dark }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun EngramTheme(mode: ThemeMode = ThemeMode.System, content: @Composable () -> Unit) {
-    val dark = when (mode) {
+fun EngramTheme(mode: ThemeMode = ThemeMode.System, paper: Boolean = false, content: @Composable () -> Unit) {
+    // Paper is always light: e-ink has no dark that is not also slower to read.
+    val dark = !paper && when (mode) {
         ThemeMode.System -> isSystemInDarkTheme()
         ThemeMode.Light -> false
         ThemeMode.Dark -> true
@@ -97,9 +187,24 @@ fun EngramTheme(mode: ThemeMode = ThemeMode.System, content: @Composable () -> U
         activity?.enableEdgeToEdge(style, style)
     }
     MaterialTheme(
-        colorScheme = if (dark) EngramColors.dark else EngramColors.light,
-        typography = EngramType,
+        colorScheme = when {
+            paper -> EngramColors.paper
+            dark -> EngramColors.dark
+            else -> EngramColors.light
+        },
+        typography = if (paper) PaperType else EngramType,
         shapes = EngramShapes,
-        content = content,
-    )
+    ) {
+        if (paper) {
+            CompositionLocalProvider(
+                LocalPaper provides true,
+                LocalRippleConfiguration provides null,
+                LocalIndication provides NoIndication,
+                LocalOverscrollFactory provides null,
+                content = content,
+            )
+        } else {
+            content()
+        }
+    }
 }

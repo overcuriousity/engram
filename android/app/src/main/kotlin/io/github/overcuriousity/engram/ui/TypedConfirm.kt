@@ -20,6 +20,7 @@ import androidx.compose.ui.Modifier
 fun TypedConfirm(name: String, action: String, onConfirm: () -> Unit, onDismiss: () -> Unit) {
     var typed by remember { mutableStateOf("") }
     AlertDialog(
+        modifier = Modifier.dialogEdge(),
         onDismissRequest = onDismiss,
         title = { Text("Cannot be undone") },
         text = {

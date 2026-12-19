@@ -40,7 +40,7 @@ fun HitRow(
     val h = row.hit
     val (name, named) = nameOf(h)
     Column(
-        Modifier.fillMaxWidth().clickable { onOpen(h.artifactId) }.alpha(if (row.past) 0.62f else 1f).padding(16.dp, 10.dp),
+        Modifier.fillMaxWidth().clickable { onOpen(h.artifactId) }.alpha(if (row.past && !LocalPaper.current) 0.62f else 1f).padding(16.dp, 10.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             when {

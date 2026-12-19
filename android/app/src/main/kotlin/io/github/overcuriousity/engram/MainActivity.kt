@@ -41,7 +41,8 @@ class MainActivity : ComponentActivity() {
             val current by Engram.current.collectAsStateWithLifecycle()
             val engram = current ?: app.engram
             val theme by engram.theme.collectAsStateWithLifecycle()
-            EngramTheme(mode = ThemeMode.entries.firstOrNull { it.name.equals(theme, ignoreCase = true) } ?: ThemeMode.System) {
+            val paper by engram.paper.collectAsStateWithLifecycle()
+            EngramTheme(mode = ThemeMode.entries.firstOrNull { it.name.equals(theme, ignoreCase = true) } ?: ThemeMode.System, paper = paper) {
                 // The screens before there is a connection have no Scaffold, and
                 // text outside a Surface is black whatever the theme says.
                 androidx.compose.material3.Surface(color = androidx.compose.material3.MaterialTheme.colorScheme.background) {

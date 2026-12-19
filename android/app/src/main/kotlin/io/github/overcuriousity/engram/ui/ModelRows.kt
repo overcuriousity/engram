@@ -65,12 +65,13 @@ fun ModelRow(
         }
         when (progress.state) {
             Progress.State.Running -> if (!installed) {
+                val bytes = pacedValue(progress.bytes, 1_000)
                 LinearProgressIndicator(
-                    progress = { progress.bytes.toFloat() / progress.of.coerceAtLeast(1) }, modifier = Modifier.fillMaxWidth(),
+                    progress = { bytes.toFloat() / progress.of.coerceAtLeast(1) }, modifier = Modifier.fillMaxWidth(),
                     // The theme's own colours: Material's default track is a lavender this app has nowhere else.
                     color = MaterialTheme.colorScheme.primary, trackColor = MaterialTheme.colorScheme.surfaceContainer, drawStopIndicator = {},
                 )
-                Text("${sizeWords(progress.bytes)} of ${sizeWords(progress.of)}", style = MaterialTheme.typography.bodySmall, color = muted())
+                Text("${sizeWords(bytes)} of ${sizeWords(progress.of)}", style = MaterialTheme.typography.bodySmall, color = muted())
             }
             Progress.State.Waiting -> if (!installed) Text("Waiting for Wi-Fi", style = MaterialTheme.typography.bodySmall, color = muted())
             Progress.State.Failed -> if (!installed) Text("failed · ${progress.error ?: "unknown"}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
@@ -82,6 +83,7 @@ fun ModelRow(
 @Composable
 fun MeteredDialog(size: String, onAnyway: () -> Unit, onWait: () -> Unit, onDismiss: () -> Unit) {
     AlertDialog(
+        modifier = Modifier.dialogEdge(),
         onDismissRequest = onDismiss,
         title = { Text("Metered network · $size") },
         confirmButton = { TextButton(onClick = onAnyway) { Text("Download anyway") } },
