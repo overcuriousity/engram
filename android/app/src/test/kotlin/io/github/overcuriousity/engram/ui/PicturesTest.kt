@@ -89,14 +89,16 @@ class PicturesTest {
 
     @Test fun anAnswerWithFormulasDark() = formulas(ThemeMode.Dark, "math-dark")
 
-    private fun formulas(mode: ThemeMode, name: String) {
+    @Test fun anAnswerWithFormulasOnPaper() = formulas(ThemeMode.Dark, "math-paper", paper = true)
+
+    private fun formulas(mode: ThemeMode, name: String, paper: Boolean = false) {
         val answer = "Die Lernregel des Perzeptrons:\n\n" +
             "\$\$w_i \\leftarrow w_i + \\eta \\cdot c \\cdot [h(x) - c(x)]\$\$\n\n" +
             "- **Lernrate \$\\eta\$:** bestimmt die Schrittweite, mit \$0 < \\eta \\le 1\$.\n" +
             "- Für \$h(x) = c(x)\$ bleibt \$w_i\$ gleich; sonst wandert es um \$\\frac{\\eta}{2}\$ und mehr.\n\n" +
             "Ein Preis von 5$ und 10$ bleibt Text, und \$\\undefinedthing\$ zeigt seine Quelle."
         compose.setContent {
-            EngramTheme(mode) {
+            EngramTheme(mode, paper) {
                 // A surface, as every screen has, so the text takes the
                 // theme's colour and the formulas are seen to follow it.
                 androidx.compose.material3.Surface(Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.background) {
@@ -107,7 +109,12 @@ class PicturesTest {
         save(name)
     }
 
-    @Test fun aResultList() {
+    @Test fun aResultList() = results(paper = false)
+
+    /** The same list in Paper mode, for e-ink: black on white, no tint. */
+    @Test fun aResultListOnPaper() = results(paper = true)
+
+    private fun results(paper: Boolean) {
         val hits = listOf(
             Hit("a", title = "Qdrant payload filters", text = "Filters narrow a search before the vectors are compared, and a payload index is what makes that fast.", primed = true),
             Hit("b", title = "Kapitel 3", borrowedName = true, text = "Der Vorgang setzt voraus, dass das Journal noch steht und nicht rotiert wurde."),
@@ -116,13 +123,13 @@ class PicturesTest {
             Hit("e", title = "Pay rent", text = "Pay rent by the third.", pastCliff = true, weak = true, retired = true),
         )
         compose.setContent {
-            EngramTheme {
+            EngramTheme(paper = paper) {
                 Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background)) {
                     ReadFrame(ReadState(Read(hits, 1_000L, Reach.Unreachable, loading = false)) {}) { Rail(railOf(it)) {} }
                 }
             }
         }
-        save("results-unreachable")
+        save(if (paper) "results-unreachable-paper" else "results-unreachable")
     }
 
     @Test fun nothingClose() {
@@ -161,23 +168,32 @@ class PicturesTest {
     }
 
     /** A new install's first screen. */
-    @Test fun theChooser() {
+    @Test fun theChooser() = chooser(paper = false)
+
+    /** On paper its two choices are outlined: white cards on white would not show. */
+    @Test fun theChooserOnPaper() = chooser(paper = true)
+
+    private fun chooser(paper: Boolean) {
         compose.setContent {
-            EngramTheme {
+            EngramTheme(paper = paper) {
                 Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background)) { ModeChooser(true, "334 MB", {}, {}) }
             }
         }
-        save("mode-chooser")
+        save(if (paper) "mode-chooser-paper" else "mode-chooser")
     }
 
     /** A model's row in each thing it can be, then the offer on Ask. */
-    @Test fun modelsAndTheAskOffer() {
+    @Test fun modelsAndTheAskOffer() = models(paper = false)
+
+    @Test fun modelsAndTheAskOfferOnPaper() = models(paper = true)
+
+    private fun models(paper: Boolean) {
         val all = io.github.overcuriousity.engram.core.contained.ModelManifest.all
         val embed = all[0]; val ask = all[1]; val large = all[2]
         fun p(bytes: Long, of: Long, st: io.github.overcuriousity.engram.core.contained.Progress.State, e: String? = null) =
             io.github.overcuriousity.engram.core.contained.Progress(bytes, of, st, e)
         compose.setContent {
-            EngramTheme {
+            EngramTheme(paper = paper) {
                 Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background).padding(16.dp)) {
                     ModelRow(embed, p(embed.bytes, embed.bytes, St.Done), true, {}, {}, {})
                     ModelRow(ask, p(512_000_000, ask.bytes, St.Running), false, {}, {}, {})
@@ -187,7 +203,7 @@ class PicturesTest {
                 }
             }
         }
-        save("models-and-ask-offer")
+        save(if (paper) "models-and-ask-offer-paper" else "models-and-ask-offer")
     }
 
     /** The reminder editor under an artifact, open on #133's misread one-off, in light and dark. */

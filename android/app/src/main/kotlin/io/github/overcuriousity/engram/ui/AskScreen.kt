@@ -13,7 +13,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -84,13 +83,19 @@ fun AskScreen(
     // already kept is shown rather than asked for again: an ask is a model
     // call, and turning the phone must not cost one.
     var presses by remember { mutableIntStateOf(0) }
+    val paper = LocalPaper.current
     LaunchedEffect(asking, presses) {
         job?.cancel()
         state = null
         if (asking.isBlank()) return@LaunchedEffect
         val kept = if (presses == 0) engram.ask.kept(asking) else null
         if (kept != null) state = AskState(kept.question, Phase.Done, answer = kept.answer, citations = kept.answer.citations)
-        else job = scope.launch { engram.ask.run(asking).collect { state = it } }
+        else job = scope.launch {
+            val answer = engram.ask.run(asking)
+            // On paper the answer is redrawn at most every 700 ms, at a paragraph's end, and when it is done.
+            val drawn = if (paper) answer.paced(700) { it.phase != Phase.Writing || it.draft.endsWith("\n\n") } else answer
+            drawn.collect { state = it }
+        }
     }
     fun ask() { asking = text.trim(); presses++; keyboard?.hide() }
     val working = state?.phase.let { it == Phase.Retrieving || it == Phase.Writing }
@@ -170,7 +175,7 @@ private fun Answer(
 ) {
     val scope = rememberCoroutineScope()
     val working = s.phase == Phase.Retrieving || s.phase == Phase.Writing
-    if (working) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp))
+    if (working) Working(Modifier.fillMaxWidth().padding(top = 8.dp))
     // What the retrieval did before the model was asked anything, when there
     // was more of it than usual.
     if (s.phase == Phase.Retrieving) {
@@ -187,7 +192,7 @@ private fun Answer(
     }
 
     val answer = s.answer
-    Surface(color = MaterialTheme.colorScheme.surface, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth().padding(16.dp, 8.dp)) {
+    Surface(color = MaterialTheme.colorScheme.surface, shape = MaterialTheme.shapes.medium, border = cardBorder(), modifier = Modifier.fillMaxWidth().padding(16.dp, 8.dp)) {
         Column(Modifier.padding(14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) { Text("Answer", style = MaterialTheme.typography.labelLarge) }
             if (answer != null) {
@@ -276,7 +281,7 @@ private fun Citation(
 ) {
     val scope = rememberCoroutineScope()
     val (name, named) = nameOf(h)
-    Surface(color = MaterialTheme.colorScheme.surface, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth().padding(16.dp, 6.dp)) {
+    Surface(color = MaterialTheme.colorScheme.surface, shape = MaterialTheme.shapes.medium, border = cardBorder(), modifier = Modifier.fillMaxWidth().padding(16.dp, 6.dp)) {
         Column(Modifier.padding(14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("[$n]", Modifier.padding(end = 8.dp), style = MaterialTheme.typography.labelMedium, color = muted())

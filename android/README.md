@@ -18,6 +18,15 @@ Every write is an outbox row, delivered when the server is reachable and
 undoable while queued. A failed read says `Server unreachable` with the time of
 the held copy.
 
+## Paper mode
+
+For e-ink screens: Settings → Theme → Paper. On by default on a BOOX (an Onyx
+device), off elsewhere. Always light: black on white, muted text at 7:1 or
+better, opaque fills, cards outlined. No ripples, pressed shades, overscroll
+stretch or screen fades; a static "Working…" for a bar that would move;
+download progress at most once a second; Ask's answer redrawn at most every
+700 ms, at a paragraph's end, and when it is done. Small type is 2 sp larger.
+
 ## On this phone
 
 Contained mode runs the server's core (`contained` feature, as

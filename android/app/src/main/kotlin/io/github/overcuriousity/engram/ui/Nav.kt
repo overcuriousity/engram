@@ -1,5 +1,10 @@
 package io.github.overcuriousity.engram.ui
 
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import android.net.Uri
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
@@ -254,7 +259,13 @@ fun EngramApp(
             val onCorpus: (String) -> Unit = { go(Routes.corpus(it)) }
             // Home is registered with its optional arguments, and the graph
             // starts on the route as registered.
-            NavHost(nav, startDestination = if (startAt == Screen.Search) Routes.SEARCH else startAt.route) {
+            // Paper draws the next screen at once: a fade is a dozen redraws on e-ink.
+            val still = LocalPaper.current
+            NavHost(
+                nav, startDestination = if (startAt == Screen.Search) Routes.SEARCH else startAt.route,
+                enterTransition = { if (still) EnterTransition.None else fadeIn(tween(700)) },
+                exitTransition = { if (still) ExitTransition.None else fadeOut(tween(700)) },
+            ) {
                 composable(Routes.SEARCH, arguments = Routes.optional) { entry ->
                     val arg = { k: String -> entry.arguments?.getString(k).orEmpty() }
                     SearchScreen(

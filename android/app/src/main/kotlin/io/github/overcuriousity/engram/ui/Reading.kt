@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -74,7 +73,7 @@ fun <T> ReadFrame(
 @Composable
 fun <T> Waiting(state: ReadState<T>) {
     val r = state.read
-    if (r.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+    if (r.loading) Working(Modifier.fillMaxWidth())
     if (r.reach == Reach.Unreachable) Unreachable(r.fetchedAt, state.retry)
     r.error?.let { Text(it, Modifier.padding(16.dp, 8.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
 }

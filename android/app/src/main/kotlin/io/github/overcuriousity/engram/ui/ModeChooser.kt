@@ -34,7 +34,7 @@ fun ModeChooser(onPhoneOffered: Boolean, fetch: String, onPhone: () -> Unit, onS
 
 @Composable
 private fun Choice(term: String, gloss: String, onClick: () -> Unit) {
-    Surface(color = MaterialTheme.colorScheme.surface, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)) {
+    Surface(color = MaterialTheme.colorScheme.surface, shape = MaterialTheme.shapes.medium, border = cardBorder(), modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(term, style = MaterialTheme.typography.titleMedium)
             Text(gloss, style = MaterialTheme.typography.bodySmall, color = muted())

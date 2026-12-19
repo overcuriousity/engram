@@ -4,6 +4,7 @@ import android.content.Intent
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -198,7 +199,9 @@ private fun BandView(
     onArtifact: (String) -> Unit,
     owe: (String, String, String, String?, () -> Unit) -> Unit,
 ) {
-    Column(Modifier.fillMaxWidth().padding(vertical = 6.dp).then(if (b.gap) Modifier.background(MaterialTheme.colorScheme.error.copy(alpha = 0.06f)) else Modifier)) {
+    // A 6 % wash does not show on e-ink; paper outlines the gap instead.
+    val gapMark = if (LocalPaper.current) Modifier.border(1.dp, MaterialTheme.colorScheme.outline) else Modifier.background(MaterialTheme.colorScheme.error.copy(alpha = 0.06f))
+    Column(Modifier.fillMaxWidth().padding(vertical = 6.dp).then(if (b.gap) gapMark else Modifier)) {
         SelectionContainer {
             Column(Modifier.padding(16.dp, 4.dp)) {
                 b.lines.forEach { l ->
@@ -230,7 +233,7 @@ private fun BandView(
 /** The `_artifact.html` card: the text as text, and the way to the artifact's own page where edit and delete live. */
 @Composable
 private fun ArtifactCard(engram: Engram, c: Chunk, onArtifact: (String) -> Unit) {
-    Surface(color = MaterialTheme.colorScheme.surface, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth().padding(16.dp, 6.dp).clickable { onArtifact(c.id) }) {
+    Surface(color = MaterialTheme.colorScheme.surface, shape = MaterialTheme.shapes.medium, border = cardBorder(), modifier = Modifier.fillMaxWidth().padding(16.dp, 6.dp).clickable { onArtifact(c.id) }) {
         Column(Modifier.padding(14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (c.named) Label(c.title!!, true, Modifier.weight(1f), maxLines = 1)

@@ -566,6 +566,7 @@ private fun OfferCard(engram: Engram, onArtifact: (String) -> Unit) {
     Surface(
         color = MaterialTheme.colorScheme.surface,
         shape = MaterialTheme.shapes.medium,
+        border = cardBorder(),
         modifier = Modifier.fillMaxWidth().padding(16.dp, 12.dp).clickable { onArtifact(o.artifactId) },
     ) {
         Column(Modifier.padding(14.dp)) {

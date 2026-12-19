@@ -6,6 +6,7 @@ Versions are CalVer (`YYYY.MMDD.N`); the release workflow turns `[Unreleased]` i
 ## [Unreleased]
 
 ### Added
+- Paper mode in the Android app, for e-ink: Settings → Theme → Paper, on by default on a BOOX (Onyx) device. Black on white with no translucent fills, muted text at 7:1, outlined cards, no ripples, overscroll stretch or screen fades, a static "Working…" in place of moving bars, download progress at most once a second, Ask's answer redrawn at most every 700 ms or at a paragraph's end, and the two small type sizes 2 sp larger.
 - Pair the app shows the pairing link as a button, "Open in the app", for the device the page is open on: a tablet without a camera pairs by tapping it in its own browser.
 
 ### Fixed
