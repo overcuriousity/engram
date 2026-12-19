@@ -49,6 +49,8 @@ struct SettingsTemplate {
     synthesizes: bool,
     /// The place only feeds the context offer.
     recommends: bool,
+    /// What a calendar app is given: `<public_url>/dav/`, or this browser's host where none is set.
+    caldav: String,
 }
 
 impl SettingsTemplate {
@@ -94,7 +96,11 @@ async fn token_rows(tenant: &Tenant) -> Result<Vec<TokenRow>> {
         .collect())
 }
 
-async fn settings(tenant: Tenant, headers: axum::http::HeaderMap) -> UiResult<Response> {
+async fn settings(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    tenant: Tenant,
+    headers: axum::http::HeaderMap,
+) -> UiResult<Response> {
     let chosen = tenant.core.store.control.lang(&tenant.user.subject).await?;
     let browser = headers
         .get(axum::http::header::ACCEPT_LANGUAGE)
@@ -163,8 +169,29 @@ async fn settings(tenant: Tenant, headers: axum::http::HeaderMap) -> UiResult<Re
         browser_lang: browser.endonym(),
         synthesizes: tenant.core.synthesizes(),
         recommends: tenant.core.recommends(),
+        caldav: caldav_address(&state, &headers),
     })
     .into_response())
+}
+
+/// The deployment's own address where it states one; otherwise the host this page was asked of,
+/// which on a loopback or LAN install is the one the calendar can reach too.
+fn caldav_address(state: &AppState, headers: &axum::http::HeaderMap) -> String {
+    let base = state
+        .config
+        .server
+        .public_url
+        .as_deref()
+        .map(|u| u.trim().trim_end_matches('/').to_string())
+        .filter(|u| !u.is_empty())
+        .or_else(|| {
+            headers
+                .get(axum::http::header::HOST)
+                .and_then(|h| h.to_str().ok())
+                .map(|h| format!("http://{h}"))
+        })
+        .unwrap_or_default();
+    format!("{base}/dav/")
 }
 
 /// Takes judgements, situations (rows and point centroids) and observations with it; accepted settings stay.
@@ -587,6 +614,7 @@ mod tests {
             browser_lang: "English",
             synthesizes: true,
             recommends: true,
+            caldav: "https://engram.test/dav/".into(),
         })
         .unwrap()
     }
@@ -701,6 +729,29 @@ mod tests {
         let settings = get_body(&app, &cookie, "/ui/settings").await;
         assert!(!settings.contains("place-switch"), "{settings}");
         assert!(settings.contains("/ui/settings/lang"), "{settings}");
+    }
+
+    #[tokio::test]
+    async fn settings_tells_a_calendar_app_where_to_look_and_what_password_to_use() {
+        let (app, cookie) = app_with_cookie(crate::core::test_support::test_core().await).await;
+        let res = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get("/ui/settings")
+                    .header("cookie", &cookie)
+                    .header("host", "engram.lan:8080")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let settings = crate::web::test_support::body_of(res).await;
+        assert!(settings.contains("Calendar (CalDAV)"), "{settings}");
+        assert!(
+            settings.contains("http://engram.lan:8080/dav/"),
+            "{settings}"
+        );
+        assert!(settings.contains("password: an API token"), "{settings}");
     }
 
     #[tokio::test]

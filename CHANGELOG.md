@@ -5,6 +5,9 @@ Versions are CalVer (`YYYY.MMDD.N`); the release workflow turns `[Unreleased]` i
 
 ## [Unreleased]
 
+### Added
+- A calendar app can show engram's reminders and dates: CalDAV at `/dav/` (found from `/.well-known/caldav`), with an API token as the password. Open reminders are to-dos due at their time, or at the snooze end; dates are events. Ticking a to-do done in the calendar completes the reminder, and unticking it reopens it; nothing else is written. Apps that only subscribe get the same calendar at `/dav/engram.ics`. Settings shows the address under Devices.
+
 ## [2026.1129.2] - 2026-11-29
 
 ### Added
