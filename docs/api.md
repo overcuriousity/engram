@@ -191,6 +191,29 @@ appears once.
 page says what it did. `retrieval` is `null` where no searches are recorded —
 never `0.00`, which would read as a score rather than as an absence.
 
+## Calendar (CalDAV)
+
+`/dav/` serves one calendar per person to a calendar app (RFC 4791); `/.well-known/caldav`
+leads there. The password is an API token, sent as HTTP Basic; the name is not checked. A
+refusal is a `401` with `WWW-Authenticate: Basic`, never the login page.
+
+- An open reminder is a `VTODO` with `DUE` at its time, or at the snooze end where that is
+  later; an undated one has no `DUE`. A reminder done in the last 30 days stays, `COMPLETED`.
+- A date (`kind` event) is a `VEVENT` with `DTSTART`, and `DTEND` where it has an end.
+- Every item is one row, so none carries an `RRULE`: a recurring reminder shows its next
+  occurrence, and the one after appears once it is done. Times are UTC.
+- `SUMMARY` is the label; `DESCRIPTION` the opening where the label is a name, and the
+  artifact's page where `server.public_url` is set (also as `URL`).
+- `PROPFIND` (depth 0 and 1) and `REPORT` `calendar-query` (component and time-range; the range
+  narrows events only, reminders are always listed) and `calendar-multiget`. The calendar's
+  `getctag` and each item's `ETag` follow its content.
+- The one write: a `PUT` of a `VTODO` that is `COMPLETED` marks the reminder done, as
+  `POST /moments/{id}/done` does; one that is not marks it open again. The rest of the body is
+  ignored and no `ETag` is returned, so the client fetches what engram kept. A stale `If-Match`
+  is `412`. Creating, deleting, a `PUT` on a date and `MKCALENDAR`, `PROPPATCH`, `MOVE`, `COPY`
+  are `403`.
+- `GET /dav/engram.ics` is the same calendar as one file, for apps that only subscribe.
+
 ## What does not cross
 
 API token management, the browser-extension offer and instance configuration

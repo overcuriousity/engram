@@ -26,6 +26,12 @@
   <li><div class="oc-list__main"><a class="oc-list__title" href="/ui/app">Pair the app</a></div></li>
   {# The extension mints its own token through /ui/pair; its tokens appear below. #}
   <li><div class="oc-list__main"><a class="oc-list__title" href="/extension/install">Install the browser extension</a></div></li>
+  {# Reminders as to-dos and dates as events, for a calendar app; ticking a to-do done completes the reminder. #}
+  <li><div class="oc-list__main">
+    <span class="oc-list__title">Calendar (CalDAV)</span>
+    <div class="oc-row"><code class="oc-mono select-all">{{ caldav }}</code>{% let copy_label = "address" %}{% let copy_value = caldav.as_str() %}{% include "_copy.html" %}</div>
+    <p class="muted">Name: anything · password: an API token from below</p>
+  </div></li>
 </ul>
 
 <h2 class="oc-text-section" id="tokens">API tokens</h2>

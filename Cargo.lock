@@ -1927,6 +1927,7 @@ dependencies = [
  "regex",
  "reqwest 0.13.5",
  "rmcp",
+ "roxmltree 0.21.1",
  "rubato",
  "rust-embed",
  "schemars 1.2.3",
