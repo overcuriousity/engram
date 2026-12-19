@@ -235,6 +235,23 @@ mod tests {
         assert!(!body.contains("engram_"), "a token was drawn on the page");
     }
 
+    /// A tablet without a camera opens this page in its own browser: the code must be a link it can tap.
+    #[tokio::test]
+    async fn the_code_is_a_link_for_the_device_itself() {
+        let core = crate::core::test_support::test_core().await;
+        let (app, cookie) = crate::web::test_support::app_with_cookie(core).await;
+        let res = app
+            .oneshot(with_cookie("POST", "/ui/app/grant", &cookie))
+            .await
+            .unwrap();
+        let body = crate::web::test_support::body_of(res).await;
+        assert!(
+            body.contains(r#"href="engram://pair?o=http%3A%2F%2F127.0.0.1%3A8080&#38;c="#),
+            "no tappable link in: {body}"
+        );
+        assert!(body.contains("On the device itself: tap to open the app."));
+    }
+
     fn claim_req(body: serde_json::Value) -> Request<Body> {
         Request::builder()
             .uri("/api/v1/pair/claim")
