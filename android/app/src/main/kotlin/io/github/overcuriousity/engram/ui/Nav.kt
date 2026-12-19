@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -240,7 +241,9 @@ fun EngramApp(
             }
         },
     ) { pad ->
-        Column(Modifier.padding(pad)) {
+        // Consumed as well as padded: a screen that pads for the system bars
+        // itself (Pair, also shown before there is a Scaffold) then adds nothing.
+        Column(Modifier.padding(pad).consumeWindowInsets(pad)) {
             if (refused) RefusedBanner(onRescan = { nav.navigate(Screen.Pair.route) })
             // A code scanned while already paired is how a phone moves to
             // another server, and how it recovers from `refused`. It used to

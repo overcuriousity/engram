@@ -7,6 +7,10 @@ Versions are CalVer (`YYYY.MMDD.N`); the release workflow turns `[Unreleased]` i
 
 ### Added
 - A calendar app can show engram's reminders and dates: CalDAV at `/dav/` (found from `/.well-known/caldav`), with an API token as the password. Open reminders are to-dos due at their time, or at the snooze end; dates are events. Ticking a to-do done in the calendar completes the reminder, and unticking it reopens it; nothing else is written. Apps that only subscribe get the same calendar at `/dav/engram.ics`. Settings shows the address under Devices.
+- Pair the app shows the pairing link as a button, "Open in the app", for the device the page is open on: a tablet without a camera pairs by tapping it in its own browser.
+
+### Fixed
+- The Android app no longer ends while pairing on a device without a usable camera. With no camera, the camera permission refused, or a camera that does not start, the Pair screen says to open the pairing page in this device's browser and tap the link, above the paste field. A device with only a front camera scans with that.
 
 ## [2026.1129.2] - 2026-11-29
 

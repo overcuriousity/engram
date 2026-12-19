@@ -58,7 +58,10 @@ built for `arm64-v8a`.
 ## Pairing
 
 Web: Settings → Pair the app. App: scan the code or paste the `engram://pair?…`
-text. The token is listed under Settings → API tokens, named for the phone.
+text. On a device without a usable camera (a BOOX tablet), open the pairing
+page in its own browser and tap **Open in the app**; the Pair screen then leads
+with that route. The token is listed under Settings → API tokens, named for the
+phone.
 
 ## Reminders
 
