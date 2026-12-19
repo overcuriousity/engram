@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
@@ -79,7 +80,9 @@ fun PairScreen(engram: Engram, initialText: String?, knownOrigin: String? = null
         }
     }
 
-    Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    // The app draws edge to edge and this screen has no Scaffold: without the
+    // insets the bottom bar covered the Pair button (seen on a BOOX tablet).
+    Column(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Wordmark()
         Text("Pair", style = MaterialTheme.typography.titleLarge)
         if (scanning) {
