@@ -1455,6 +1455,8 @@ pub struct RerankRole {
     #[serde(default)]
     pub api_key: Option<String>,
     pub style: RerankStyle,
+    #[serde(default)]
+    pub scores: RerankScores,
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
     /// Where the reranker is consulted; both by default, `apply = ["ask"]` spares search latency.
@@ -1563,6 +1565,17 @@ impl RerankStyle {
             RerankStyle::Vllm => "v1/models",
         }
     }
+}
+
+/// The scale the endpoint's scores come on. It depends on the model and its server, and the reply
+/// does not say, so it is configured.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RerankScores {
+    #[default]
+    Logit,
+    /// 0 to 1, as Qwen3-Reranker answers; converted to log-odds.
+    Probability,
 }
 
 /// The speech-to-text model behind the search-box microphone (OpenAI `audio/transcriptions`);
@@ -3217,6 +3230,23 @@ mode = "off"
             !role.applies_to(RerankApply::Search),
             "apply = [\"ask\"] must switch the reranker off for search"
         );
+    }
+
+    #[test]
+    fn rerank_scores_are_logits_unless_said_otherwise() {
+        let _guard = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let rerank = "\n[infer.rerank]\nbase_url = \"http://localhost:8081\"\nmodel = \"r\"\nstyle = \"vllm\"\n";
+        let p = write(&dir, &format!("{MINIMAL}{rerank}"));
+        let role = Config::load(Some(&p)).unwrap().infer.rerank.unwrap();
+        assert_eq!(role.scores, RerankScores::Logit);
+
+        let p = write(
+            &dir,
+            &format!("{MINIMAL}{rerank}scores = \"probability\"\n"),
+        );
+        let role = Config::load(Some(&p)).unwrap().infer.rerank.unwrap();
+        assert_eq!(role.scores, RerankScores::Probability);
     }
 
     #[test]
