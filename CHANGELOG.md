@@ -5,6 +5,8 @@ Versions are CalVer (`YYYY.MMDD.N`); the release workflow turns `[Unreleased]` i
 
 ## [Unreleased]
 
+## [2026.1221.1] - 2026-12-21
+
 ### Added
 - `[infer.rerank].scores`: `"logit"` (the default) or `"probability"`, for a reranker that answers 0 to 1, such as Qwen3-Reranker on llama.cpp. Probabilities are converted to log-odds before the relevance cliff is read; unconverted, the cliff fell too early and ask packed too few notes.
 
