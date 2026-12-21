@@ -3,8 +3,8 @@ use super::{
     SynthesisBudget, Synthesizer, Transcriber, prompt,
 };
 use crate::config::{
-    AskRole, CeilingParam, EmbedRole, RerankRole, RerankStyle, SynthesizeRole, TierConfig,
-    TranscribeRole,
+    AskRole, CeilingParam, EmbedRole, RerankRole, RerankScores, RerankStyle, SynthesizeRole,
+    TierConfig, TranscribeRole,
 };
 use crate::error::{Error, Result};
 use async_trait::async_trait;
@@ -699,6 +699,7 @@ impl Embedder for HttpEmbedder {
 pub struct HttpReranker {
     ep: Endpoint,
     style: RerankStyle,
+    scores: RerankScores,
 }
 
 impl HttpReranker {
@@ -712,6 +713,26 @@ impl HttpReranker {
                 "rerank",
             ),
             style: cfg.style,
+            scores: cfg.scores,
+        }
+    }
+
+    /// Every score leaves here as a logit: the cliff compares gaps, and probabilities squash all
+    /// the gaps below the top hit.
+    fn logit(&self, score: f64) -> Result<f32> {
+        match self.scores {
+            RerankScores::Logit => Ok(score as f32),
+            RerankScores::Probability if (0.0..=1.0).contains(&score) => {
+                // A server rounds to 0 or 1 what has no finite log-odds.
+                let p = score.clamp(1e-7, 1.0 - 1e-7);
+                Ok((p / (1.0 - p)).ln() as f32)
+            }
+            RerankScores::Probability => Err(Error::Inference {
+                role: "rerank",
+                detail: format!(
+                    "score {score} is not a probability; set infer.rerank.scores = \"logit\""
+                ),
+            }),
         }
     }
 }
@@ -726,7 +747,15 @@ impl Reranker for HttpReranker {
     ) -> Result<Vec<(usize, f32)>> {
         // There is no standard rerank endpoint, so the style is configured rather than guessed.
         let (path, body) = match self.style {
-            RerankStyle::Tei => ("rerank", json!({ "query": query, "texts": docs })),
+            // TEI applies a sigmoid unless told not to.
+            RerankStyle::Tei => (
+                "rerank",
+                json!({
+                    "query": query,
+                    "texts": docs,
+                    "raw_scores": self.scores == RerankScores::Logit,
+                }),
+            ),
             RerankStyle::Cohere => (
                 "rerank",
                 json!({ "model": self.ep.model, "query": query, "documents": docs, "top_n": top_n }),
@@ -754,12 +783,12 @@ impl Reranker for HttpReranker {
                 let idx = item["index"].as_u64()? as usize;
                 let score = item["score"]
                     .as_f64()
-                    .or_else(|| item["relevance_score"].as_f64())?
-                    as f32;
+                    .or_else(|| item["relevance_score"].as_f64())?;
                 Some((idx, score))
             })
             .filter(|(i, _)| *i < docs.len())
-            .collect();
+            .map(|(i, score)| Ok((i, self.logit(score)?)))
+            .collect::<Result<_>>()?;
 
         out.sort_by(|a, b| b.1.total_cmp(&a.1));
         out.truncate(top_n);
@@ -1352,7 +1381,9 @@ mod tests {
             judge: None,
         }
     }
-    use crate::config::{AskRole, EmbedRole, RerankRole, RerankStyle, SynthesizeRole};
+    use crate::config::{
+        AskRole, EmbedRole, RerankRole, RerankScores, RerankStyle, SynthesizeRole,
+    };
     use crate::infer::{Completer, Embedder, Reranker, Synthesizer};
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1838,6 +1869,107 @@ mod tests {
         assert!(e.to_string().contains("skipped"), "got: {e}");
     }
 
+    fn rerank_role(base_url: String, style: RerankStyle, scores: RerankScores) -> RerankRole {
+        RerankRole {
+            base_url,
+            model: "r".into(),
+            api_key: None,
+            style,
+            scores,
+            timeout_secs: crate::config::DEFAULT_TIMEOUT_SECS,
+            apply: vec![
+                crate::config::RerankApply::Ask,
+                crate::config::RerankApply::Search,
+            ],
+        }
+    }
+
+    /// What `HttpReranker` makes of these scores, sent in order from a vLLM-style endpoint.
+    async fn reranked(scores: &[f64], scale: RerankScores) -> Result<Vec<(usize, f32)>> {
+        let results: Vec<_> = scores
+            .iter()
+            .enumerate()
+            .map(|(i, s)| serde_json::json!({"index": i, "relevance_score": s}))
+            .collect();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/rerank"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"results": results})),
+            )
+            .mount(&server)
+            .await;
+        let docs = vec!["d".to_string(); scores.len()];
+        HttpReranker::new(&rerank_role(server.uri(), RerankStyle::Vllm, scale))
+            .rerank("q", &docs, docs.len())
+            .await
+    }
+
+    #[tokio::test]
+    async fn probabilities_put_the_cliff_where_their_logits_do() {
+        let logits = [-1.6, -2.4, -2.9, -3.4, -3.9, -4.0, -8.0, -8.3, -8.6f64];
+        let probabilities = logits.map(|x| 1.0 / (1.0 + (-x).exp()));
+        for (sent, scale) in [
+            (logits, RerankScores::Logit),
+            (probabilities, RerankScores::Probability),
+        ] {
+            let got: Vec<f32> = reranked(&sent, scale)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(_, s)| s)
+                .collect();
+            assert_eq!(
+                crate::core::search::cliff(&got),
+                Some(6),
+                "{scale:?}: {got:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_saturated_probability_stays_finite() {
+        let got = reranked(&[1.0, 0.5, 0.0], RerankScores::Probability)
+            .await
+            .unwrap();
+        assert!(got.iter().all(|(_, s)| s.is_finite()), "{got:?}");
+        assert_eq!(got[1], (1, 0.0), "even odds are a logit of zero");
+        assert!(got[0].1 > 10.0 && got[2].1 < -10.0, "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn a_logit_from_an_endpoint_said_to_send_probabilities_is_refused() {
+        let e = reranked(&[3.2, -1.0], RerankScores::Probability)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("infer.rerank.scores"), "got: {e}");
+    }
+
+    #[tokio::test]
+    async fn tei_is_asked_for_logits_unless_it_sends_probabilities() {
+        for (scale, raw) in [
+            (RerankScores::Logit, true),
+            (RerankScores::Probability, false),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/rerank"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!([{"index":0,"score":0.5}])),
+                )
+                .mount(&server)
+                .await;
+            HttpReranker::new(&rerank_role(server.uri(), RerankStyle::Tei, scale))
+                .rerank("q", &["d".to_string()], 1)
+                .await
+                .unwrap();
+            let sent = server.received_requests().await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&sent[0].body).unwrap();
+            assert_eq!(body["raw_scores"], raw, "{scale:?}");
+        }
+    }
+
     #[tokio::test]
     async fn the_reranker_reads_both_wire_shapes_and_drops_bad_indexes() {
         // An index outside the batch is dropped rather than panicking.
@@ -1872,17 +2004,7 @@ mod tests {
                 .respond_with(ResponseTemplate::new(200).set_body_json(reply))
                 .mount(&server)
                 .await;
-            let cfg = RerankRole {
-                base_url: server.uri(),
-                model: "r".into(),
-                api_key: None,
-                style,
-                timeout_secs: crate::config::DEFAULT_TIMEOUT_SECS,
-                apply: vec![
-                    crate::config::RerankApply::Ask,
-                    crate::config::RerankApply::Search,
-                ],
-            };
+            let cfg = rerank_role(server.uri(), style, RerankScores::Logit);
             let batch: Vec<String> = (0..docs).map(|i| format!("d{i}")).collect();
             let out = HttpReranker::new(&cfg)
                 .rerank("q", &batch, 5)

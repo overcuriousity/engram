@@ -5,6 +5,12 @@ Versions are CalVer (`YYYY.MMDD.N`); the release workflow turns `[Unreleased]` i
 
 ## [Unreleased]
 
+### Added
+- `[infer.rerank].scores`: `"logit"` (the default) or `"probability"`, for a reranker that answers 0 to 1, such as Qwen3-Reranker on llama.cpp. Probabilities are converted to log-odds before the relevance cliff is read; unconverted, the cliff fell too early and ask packed too few notes.
+
+### Fixed
+- A reranker served by text-embeddings-inference (`style = "tei"`) is asked for raw scores. By default it answers with a sigmoid applied, which moved the relevance cliff.
+
 ## [2026.1219.4] - 2026-12-19
 
 ### Fixed

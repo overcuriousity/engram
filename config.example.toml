@@ -195,6 +195,9 @@ base_url = "http://localhost:8001"
 model = "bge-reranker-v2-m3"
 # "tei", "cohere" or "vllm".
 style = "tei"
+# The scale its scores come on: "logit" (bge) or "probability" (0 to 1, e.g. Qwen3-Reranker on
+# llama.cpp). The wrong one moves the cliff and what ask packs.
+# scores = "logit"
 # Where it is consulted.
 # apply = ["ask", "search"]
 
