@@ -12,7 +12,11 @@ import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.test.onAllNodesWithText
 import io.github.overcuriousity.engram.core.read.Beside
+import io.github.overcuriousity.engram.core.read.DueRow
+import io.github.overcuriousity.engram.core.read.Examples
+import io.github.overcuriousity.engram.core.read.Status
 import io.github.overcuriousity.engram.core.read.Hit
 import io.github.overcuriousity.engram.core.read.SetAsideRow
 import io.github.overcuriousity.engram.core.read.Reach
@@ -61,6 +65,35 @@ class PicturesTest {
             }
         }
         save("home-box")
+    }
+
+    @Test fun homeOnAPhone() = home("home-phone")
+
+    @Test @Config(qualifiers = "w360dp-h780dp-xxhdpi") fun homeOnANarrowPhone() = home("home-narrow", ThemeMode.Dark)
+
+    /** The tablet of the BOOX screenshots: 1000 dp wide, on paper. */
+    @Test @Config(qualifiers = "w1000dp-h1300dp-hdpi") fun homeOnAPaperTablet() = home("home-paper-tablet", paper = true)
+
+    private fun home(name: String, mode: ThemeMode = ThemeMode.Light, paper: Boolean = false) {
+        val engram = io.github.overcuriousity.engram.core.Engram.get(androidx.test.core.app.ApplicationProvider.getApplicationContext())
+        val soon = System.currentTimeMillis() / 1000 + 7_200
+        fun row(id: String, title: String, named: Boolean, rule: String?) =
+            DueRow(io.github.overcuriousity.engram.core.read.Moment(id, id, soon, rule, source = "read"), title, named)
+        compose.setContent {
+            EngramTheme(mode, paper) {
+                Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background)) {
+                    HomeBox(text = "", onText = {})
+                    BoxHint(Status(examples = Examples(remind = "remind me tomorrow about the dentist")), onExample = {})
+                    val settled = Settled()
+                    DueLine(engram, row("a", "Daily reminder at noon for the dog's tablet", true, "FREQ=DAILY"), settled, {})
+                    DueLine(engram, row("b", "Read up on the Hough transform, then segmentation and alpha matting", false, null), settled, {})
+                    SearchVerdictBar(SearchVerdict()) {}
+                    TabBar(BAR, "search") {}
+                }
+            }
+        }
+        compose.onAllNodesWithText("Later")[0].performClick()
+        save(name)
     }
 
     /** An artifact's text, as text: the note from the screenshot that used to show its asterisks. */

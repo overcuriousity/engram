@@ -17,11 +17,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -114,15 +112,15 @@ fun CorpusScreen(
             }
             // The actions: delete last and at the far end, so the one thing
             // here that cannot be undone is never flush against three that can.
-            FlowRow(Modifier.fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(0.dp), verticalArrangement = Arrangement.spacedBy(0.dp)) {
+            FlowRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(0.dp)) {
                 if (p != null && !p.restored && !p.unread) {
-                    TextButton(onClick = { owe("Source · re-segmented", "POST", Api.corpusReprocess(id), Api.json("stage" to "segment")) }) { Text("Re-segment") }
+                    ActionButton(onClick = { owe("Source · re-segmented", "POST", Api.corpusReprocess(id), Api.json("stage" to "segment")) }) { Text("Re-segment") }
                 }
-                if (p?.image == true) TextButton(onClick = { owe("Photo · re-read", "POST", Api.corpusReprocess(id), Api.json("stage" to "describe")) }) { Text("Re-read") }
-                if (p?.pdf == true) TextButton(onClick = { owe("PDF · re-extracted", "POST", Api.corpusReprocess(id), Api.json("stage" to "extract")) }) { Text("Re-extract") }
-                TextButton(
+                if (p?.image == true) ActionButton(onClick = { owe("Photo · re-read", "POST", Api.corpusReprocess(id), Api.json("stage" to "describe")) }) { Text("Re-read") }
+                if (p?.pdf == true) ActionButton(onClick = { owe("PDF · re-extracted", "POST", Api.corpusReprocess(id), Api.json("stage" to "extract")) }) { Text("Re-extract") }
+                ActionButton(
                     onClick = { deleting = c.title ?: opening(c.text, 60).ifEmpty { c.origin } },
-                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                    danger = true,
                 ) { Text("Delete") }
             }
             said?.let { Text(it, Modifier.padding(16.dp, 2.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.tertiary) }
@@ -136,10 +134,10 @@ fun CorpusScreen(
                     Notice("Placeholder source", "Restored artifacts, joined. Not the original document.")
                 }
                 p.coverage?.let { Text("$it of this capture's wording survived into an artifact.", Modifier.padding(16.dp, 4.dp), style = MaterialTheme.typography.bodySmall, color = muted()) }
-                if (p.promoted.isNotEmpty()) FlowRow(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(0.dp)) {
-                    Text("Promoted:", Modifier.padding(top = 12.dp), style = MaterialTheme.typography.bodySmall, color = muted())
+                if (p.promoted.isNotEmpty()) FlowRow(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(0.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+                    Text("Promoted:", style = MaterialTheme.typography.bodySmall, color = muted())
                     p.promoted.forEach { w ->
-                        TextButton(onClick = { owe("Promotion · undone", "POST", Api.unpromote(id, w.idx)) }) { Text("lines ${w.from}–${w.to} · Undo", style = MaterialTheme.typography.bodySmall) }
+                        ActionButton(onClick = { owe("Promotion · undone", "POST", Api.unpromote(id, w.idx)) }) { Text("lines ${w.from}–${w.to} · Undo") }
                     }
                 }
             }
@@ -217,7 +215,7 @@ private fun BandView(
             Column(Modifier.padding(16.dp, 4.dp)) {
                 Text("lines ${b.from}–${b.to} · nothing was written from these", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
                 b.reread?.let { w ->
-                    TextButton(onClick = {
+                    ActionButton(onClick = {
                         owe("Passage · re-read", "POST", Api.corpusReread(corpusId), Api.json("from" to b.from, "to" to b.to)) {}
                     }) { Text("Read this again — $w") }
                 }

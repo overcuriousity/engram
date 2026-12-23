@@ -12,12 +12,10 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -130,11 +128,11 @@ fun AskScreen(
         )
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
             // A way out of a wait whose length nothing on the page predicts.
-            if (working) TextButton(onClick = {
+            if (working) ActionButton(onClick = {
                 job?.cancel()
                 state = state?.copy(phase = Phase.Failed, error = "stopped")
             }) { Text("Stop") }
-            Button(onClick = ::ask, enabled = text.isNotBlank() && !working) { Text("Ask") }
+            PrimaryButton(onClick = ::ask, enabled = text.isNotBlank() && !working) { Text("Ask") }
         }
 
         val s = state
@@ -230,7 +228,7 @@ private fun Answer(
                 var kept by remember(ev) { mutableStateOf<Kept?>(null) }
                 var keepSaid by remember(ev) { mutableStateOf<String?>(null) }
                 val k = kept
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(0.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(0.dp), itemVerticalAlignment = Alignment.CenterVertically) {
                     when {
                         k != null -> {
                             Text(
@@ -239,21 +237,21 @@ private fun Answer(
                                     k.parked -> "kept · ${k.nearDupePercent}% like an existing source"
                                     else -> "kept"
                                 },
-                                Modifier.padding(8.dp, 12.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.tertiary,
+                                Modifier.padding(vertical = 12.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.tertiary,
                             )
-                            TextButton(onClick = { onCorpus(k.id) }) { Text("view source") }
+                            ActionButton(onClick = { onCorpus(k.id) }) { Text("View source") }
                         }
                         else -> {
                             // A button, not a link to the capture box: keeping an
                             // answer stores it, here, as an ordinary source.
-                            TextButton(onClick = {
+                            ActionButton(onClick = {
                                 scope.launch {
                                     val r = engram.reader.call("POST", Api.askKeep(ev), null, Decode.kept)
                                     if (r.value != null) kept = r.value else keepSaid = r.error ?: "Server unreachable"
                                 }
                             }) { Text("Keep this answer") }
-                            TextButton(onClick = { onEditFirst(answer.answer, ev, s.question) }) { Text("edit first") }
-                            keepSaid?.let { Text(it, Modifier.padding(8.dp, 12.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+                            ActionButton(onClick = { onEditFirst(answer.answer, ev, s.question) }) { Text("Edit first") }
+                            keepSaid?.let { Text(it, Modifier.padding(vertical = 12.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
                         }
                     }
                 }
@@ -288,18 +286,18 @@ private fun Citation(
                 if (named) Label(name, true, Modifier.weight(1f), maxLines = 1)
             }
             Markdown(h.text, Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodyMedium)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(0.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(0.dp), itemVerticalAlignment = Alignment.CenterVertically) {
                 if (event != null) {
                     val on = carried[n] == true
-                    TextButton(onClick = {
+                    ActionButton(onClick = {
                         scope.launch {
                             val r = engram.reader.call("POST", Api.askCarried(event), Api.json("n" to n), Decode.carried)
                             r.value?.let { carried[n] = it.carried }
                         }
-                    }) { Text(if (on) "✓ carried the answer" else "carried the answer") }
+                    }) { Text(if (on) "✓ Carried the answer" else "Carried the answer") }
                 }
-                TextButton(onClick = { onArtifact(h.artifactId) }) { Text("open") }
-                if (h.corpusId.isNotEmpty()) TextButton(onClick = { onCorpus(h.corpusId) }) { Text("source") }
+                ActionButton(onClick = { onArtifact(h.artifactId) }) { Text("Open") }
+                if (h.corpusId.isNotEmpty()) ActionButton(onClick = { onCorpus(h.corpusId) }) { Text("Source") }
             }
         }
     }

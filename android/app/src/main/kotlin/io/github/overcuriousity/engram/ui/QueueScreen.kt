@@ -13,7 +13,6 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberCoroutineScope
@@ -45,7 +44,7 @@ fun QueueScreen(engram: Engram) {
             Text("Queue", style = MaterialTheme.typography.titleLarge)
             // Held rows too: "now" means everything owed, and a hold is one
             // answer to one request, not a verdict.
-            TextButton(onClick = { scope.launch { engram.outbox.retryHeld(); Sync.kick(engram.app) } }) { Text("Deliver now") }
+            ActionButton(onClick = { scope.launch { engram.outbox.retryHeld(); Sync.kick(engram.app) } }) { Text("Deliver now") }
         }
         if (rows.isEmpty()) Text("Nothing owed", Modifier.padding(16.dp), color = muted())
         LazyColumn {
@@ -56,11 +55,11 @@ fun QueueScreen(engram: Engram) {
                     supportingContent = { Text(rowWords(row, now), style = MaterialTheme.typography.bodySmall, color = muted()) },
                     trailingContent = {
                         if (row.state == State.held) {
-                            Row {
-                                TextButton(onClick = {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                ActionButton(onClick = {
                                     scope.launch { if (engram.outbox.retry(row.id)) Sync.kick(engram.app) }
                                 }) { Text("Retry") }
-                                TextButton(onClick = { scope.launch { engram.outbox.delete(row.id) } }) { Text("Delete") }
+                                ActionButton(onClick = { scope.launch { engram.outbox.delete(row.id) } }, danger = true) { Text("Delete") }
                             }
                         }
                     },

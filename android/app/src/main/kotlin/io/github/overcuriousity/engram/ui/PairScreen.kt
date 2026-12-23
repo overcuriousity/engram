@@ -8,11 +8,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -108,7 +106,7 @@ fun PairScreen(engram: Engram, initialText: String?, knownOrigin: String? = null
             value = text, onValueChange = { text = it }, label = { Text("or paste the code") },
             modifier = Modifier.fillMaxWidth(),
         )
-        Button(onClick = { take(text) }, enabled = busy == null && text.isNotBlank()) { Text("Pair") }
+        PrimaryButton(onClick = { take(text) }, enabled = busy == null && text.isNotBlank()) { Text("Pair") }
         busy?.let { Text("Pairing with $it…", style = MaterialTheme.typography.bodySmall) }
         error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
     }
@@ -123,8 +121,8 @@ fun PairScreen(engram: Engram, initialText: String?, knownOrigin: String? = null
             onDismissRequest = { oldServer = null },
             title = { Text("Server ${uri.serverVersion} · app expects $MIN_SERVER") },
             text = { Text("Some things may not work.") },
-            confirmButton = { TextButton(onClick = { oldServer = null; claim(uri) }) { Text("Pair anyway") } },
-            dismissButton = { TextButton(onClick = { oldServer = null }) { Text("Cancel") } },
+            confirmButton = { ActionButton(onClick = { oldServer = null; claim(uri) }) { Text("Pair anyway") } },
+            dismissButton = { ActionButton(onClick = { oldServer = null }) { Text("Cancel") } },
         )
     }
 }
@@ -168,8 +166,8 @@ internal fun PairOffer(uri: PairUri, replaces: String?, onPair: () -> Unit, onCa
         onDismissRequest = onCancel,
         title = { Text(uri.origin) },
         text = { if (replaces != null) Text("Replaces $replaces") },
-        confirmButton = { TextButton(onClick = onPair) { Text("Pair") } },
-        dismissButton = { TextButton(onClick = onCancel) { Text("Cancel") } },
+        confirmButton = { ActionButton(onClick = onPair) { Text("Pair") } },
+        dismissButton = { ActionButton(onClick = onCancel) { Text("Cancel") } },
     )
 }
 

@@ -3,11 +3,9 @@ package io.github.overcuriousity.engram.ui
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -30,11 +28,11 @@ fun TypedConfirm(name: String, action: String, onConfirm: () -> Unit, onDismiss:
             }
         },
         confirmButton = {
-            TextButton(
+            ActionButton(
                 onClick = onConfirm, enabled = typed == name,
-                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                danger = true,
             ) { Text(action) }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+        dismissButton = { ActionButton(onClick = onDismiss) { Text("Cancel") } },
     )
 }

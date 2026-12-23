@@ -71,7 +71,7 @@ class ReminderEditorTest {
     @Test fun anOrdinaryEntryOffersToMakeOneAndHasNothingToRemove() {
         compose.setContent { EngramTheme { ReminderEditor(null, onSave = { _, _, _ -> }, onRemove = {}) } }
         compose.onNodeWithText("+ reminder").performClick()
-        compose.onNodeWithText("when?").assertIsDisplayed()
+        compose.onNodeWithText("When?").assertIsDisplayed()
         compose.onNodeWithText("Save").assertIsNotEnabled()
         compose.onNodeWithText("Remove").assertDoesNotExist()
     }

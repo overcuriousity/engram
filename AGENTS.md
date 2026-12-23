@@ -46,6 +46,7 @@ https://github.com/overcuriousity/overcuriousity-dev-manifest/tree/v2026.11.1/ma
 | passkeys | none | owner's decision |
 | `oc-kit` dependency | ported into engram's own modules | owner's decision; `oc-check` is a dev-dependency only |
 | musl for both targets | aarch64 is `aarch64-unknown-linux-gnu` | bundled SQLite and the C dependencies were not tried under cargo-zigbuild |
+| type scale: ui 14, dense 13, micro 12 px | the Android app sets each role 2 sp larger, and 2 sp more on paper | owner's decision; the sizes were too small to read on a tablet |
 | no decorative motion | the vector background (`[ui.background]`) stays | owner's decision; it passes the CSP and contrast rules and is static under `prefers-reduced-motion` |
 | destructive actions offer Undo or a typed-name confirmation | a source with no name is deleted from a plain dialog that shows its opening | owner's decision; its only label is the first words of its text, which is not a thing to type |
 | from 150rem a third region (22rem) | none in the workspace: what is due stays under the box at every width | owner's decision |
