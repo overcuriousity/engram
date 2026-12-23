@@ -8,6 +8,9 @@ Versions are CalVer (`YYYY.MMDD.N`); the release workflow turns `[Unreleased]` i
 ### Changed
 - The Android app is easier to read and to press. Type is 2 sp larger on every screen, and 2 sp larger again on paper, so nothing is set below 14 sp, or 16 sp on paper. Every button is a box with a border instead of a bare word, the pills are gone, and deleting is marked. A chosen chip takes the accent, not a stock lavender. On paper a disabled button stays readable. The open tab is filled and marked from above, and a reminder's title may take two lines.
 
+### Security
+- `ammonia` 4.2.7, which cleans the HTML engram shows, closes RUSTSEC-2026-0716. engram does not name the `set` tag it concerns among those it adds.
+
 ## [2026.1221.1] - 2026-12-21
 
 ### Added
