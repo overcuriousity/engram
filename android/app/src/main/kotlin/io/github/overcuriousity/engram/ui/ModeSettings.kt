@@ -3,9 +3,6 @@ package io.github.overcuriousity.engram.ui
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.material3.Button
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -50,7 +47,7 @@ fun ModeSection(engram: Engram) {
     SettingsSection("Mode") {
         if (engram.mode == Mode.contained) {
             SettingsLine("On this phone")
-            OutlinedButton(onClick = { asking = Mode.server }) { Text("Switch to a server") }
+            ActionButton(onClick = { asking = Mode.server }) { Text("Switch to a server") }
             // The one place that says what model work is waiting, and why.
             val status = rememberRead(engram, Api.status(), Decode.status)
             status.read.value?.let { SettingsLine(backgroundWords(it.waitingGeneration, engram.passWanted), muted = true) }
@@ -59,7 +56,7 @@ fun ModeSection(engram: Engram) {
             SettingsLine("version ${paired?.serverVersion ?: "—"}", muted = true)
             SettingsLine(paired?.deviceName ?: "", muted = true)
             SettingsLine(if (paired?.pin != null) "pinned · ${paired!!.pin!!.take(12)}…" else "public certificate · no pin", muted = true)
-            if (Core.available) OutlinedButton(onClick = { asking = Mode.contained }) { Text("Switch to this phone") }
+            if (Core.available) ActionButton(onClick = { asking = Mode.contained }) { Text("Switch to this phone") }
         }
     }
     asking?.let { to ->
@@ -96,15 +93,15 @@ fun AskSection(engram: Engram) {
     }
     SettingsSection("Ask") {
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            FilterChip(selected = via == AskVia.device, onClick = { set(AskVia.device) }, label = { Text("On this phone") })
-            FilterChip(selected = via == AskVia.endpoint, onClick = { set(AskVia.endpoint) }, label = { Text("Endpoint") })
-            FilterChip(selected = via == AskVia.off, onClick = { set(AskVia.off) }, label = { Text("Off") })
+            ChoiceChip(selected = via == AskVia.device, onClick = { set(AskVia.device) }, label = { Text("On this phone") })
+            ChoiceChip(selected = via == AskVia.endpoint, onClick = { set(AskVia.endpoint) }, label = { Text("Endpoint") })
+            ChoiceChip(selected = via == AskVia.off, onClick = { set(AskVia.off) }, label = { Text("Off") })
         }
         if (via == AskVia.endpoint) {
             OutlinedTextField(value = url, onValueChange = { url = it; saved = false }, label = { Text("Base URL") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(value = model, onValueChange = { model = it; saved = false }, label = { Text("Model") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(value = key, onValueChange = { key = it; saved = false }, label = { Text("API key") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
-            Button(enabled = url.isNotBlank() && model.isNotBlank(), onClick = {
+            PrimaryButton(enabled = url.isNotBlank() && model.isNotBlank(), onClick = {
                 engram.askEndpoint = Endpoint(url.trim(), model.trim(), key.trim().ifEmpty { null })
                 saved = true
                 scope.launch { engram.restartCore() }

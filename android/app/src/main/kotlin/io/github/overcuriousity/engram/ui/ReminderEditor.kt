@@ -6,12 +6,9 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Button
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -84,17 +81,17 @@ fun ReminderEditor(
     var typed by rememberSaveable(reminder) { mutableStateOf(reminder?.rule.takeIf { repeatOf(it) == CUSTOM } ?: "") }
     var picking by rememberSaveable { mutableStateOf(false) }
     Column(modifier) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = { open = !open }) { Text(reminderSummary(reminder)) }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+            ActionButton(onClick = { open = !open }) { Text(reminderSummary(reminder)) }
             reminder?.at?.let { Text(fullWhen(it, zone), style = MaterialTheme.typography.labelSmall, color = due()) }
-            undo?.let { TextButton(onClick = it) { Text("Undo") } }
+            undo?.let { ActionButton(onClick = it) { Text("Undo") } }
         }
         if (open) {
-            Column(Modifier.padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                TextButton(onClick = { picking = true }) { Text(at?.let { fullWhen(it, zone) } ?: "when?") }
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                ActionButton(onClick = { picking = true }) { Text(at?.let { fullWhen(it, zone) } ?: "When?") }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     (REPEATS.map { it.first } + CUSTOM).forEach { name ->
-                        FilterChip(selected = repeat == name, onClick = { repeat = name }, label = { Text(name) })
+                        ChoiceChip(selected = repeat == name, onClick = { repeat = name }, label = { Text(name) })
                     }
                 }
                 if (repeat == CUSTOM) OutlinedTextField(
@@ -106,8 +103,8 @@ fun ReminderEditor(
                     placeholder = { Text("FREQ=WEEKLY;BYDAY=MO", fontFamily = Mono) },
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { at?.let { onSave(it, zone.id, ruleOf(repeat, typed)); open = false } }, enabled = at != null) { Text("Save") }
-                    if (reminder != null) TextButton(onClick = { onRemove(); open = false }) { Text("Remove") }
+                    PrimaryButton(onClick = { at?.let { onSave(it, zone.id, ruleOf(repeat, typed)); open = false } }, enabled = at != null) { Text("Save") }
+                    if (reminder != null) ActionButton(onClick = { onRemove(); open = false }) { Text("Remove") }
                 }
             }
         }

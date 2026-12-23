@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -25,6 +24,6 @@ fun DownloadScreen(engram: Engram, missing: List<Model>, onChanged: () -> Unit, 
         Wordmark()
         Text("On this phone", style = MaterialTheme.typography.titleLarge)
         missing.forEach { ModelLine(engram, it, onChanged) }
-        TextButton(onClick = onServer) { Text("With a server instead") }
+        ActionButton(onClick = onServer) { Text("With a server instead") }
     }
 }

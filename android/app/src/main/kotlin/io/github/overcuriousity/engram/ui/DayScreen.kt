@@ -10,7 +10,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -41,11 +40,11 @@ fun DayScreen(
     val state = rememberRead(engram, Api.day(date.toString(), zone.id), Decode.day)
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = { onDay(date.minusDays(1)) }) { Text("‹") }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            ActionButton(onClick = { onDay(date.minusDays(1)) }) { Text("‹") }
             Text(dayHeading(date), Modifier.weight(1f), textAlign = TextAlign.Center, style = MaterialTheme.typography.titleMedium)
             // No tomorrow: nothing has happened on it.
-            TextButton(onClick = { onDay(date.plusDays(1)) }, enabled = date < today) { Text("›") }
+            ActionButton(onClick = { onDay(date.plusDays(1)) }, enabled = date < today) { Text("›") }
         }
         // Today's page is also where what is due *now* belongs; the day's own
         // "was due" below is what fell on this date, settled or not.

@@ -49,6 +49,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.takeOrElse
 import androidx.core.graphics.withSave
@@ -93,7 +94,7 @@ private val NO_MARKING = Marking(emptyList(), SpanStyle(), null)
 @Composable
 fun Verbatim(text: String, modifier: Modifier = Modifier) {
     SelectionContainer(modifier) {
-        Text(text, style = MaterialTheme.typography.bodyMedium.copy(fontFamily = Mono, lineHeight = 20.sp))
+        Text(text, style = MaterialTheme.typography.bodyMedium.copy(fontFamily = Mono, lineHeight = 1.4.em))
     }
 }
 
@@ -238,7 +239,7 @@ fun inlines(list: List<Inline>, m: Marking = NO_MARKING, style: TextStyle = Mate
             val f = laid[math]
             if (f == null) {
                 // What the web does with a formula it cannot read: its source, as code.
-                withStyle(SpanStyle(fontFamily = Mono, background = codeBg, fontSize = 13.sp)) { append(math.tex) }
+                withStyle(SpanStyle(fontFamily = Mono, background = codeBg, fontSize = 0.9.em)) { append(math.tex) }
             } else {
                 val id = "math:${formulas.size}"
                 formulas[id] = with(density) {
@@ -407,7 +408,7 @@ private fun AnnotatedString.Builder.append(
     list.forEach { i ->
         when (i) {
             is Inline.Text -> append(i.text)
-            is Inline.Code -> withStyle(SpanStyle(fontFamily = Mono, background = codeBg, fontSize = 13.sp)) { append(i.text) }
+            is Inline.Code -> withStyle(SpanStyle(fontFamily = Mono, background = codeBg, fontSize = 0.9.em)) { append(i.text) }
             is Inline.Strong -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { append(i.inlines, link, codeBg, onCite, math) }
             is Inline.Emph -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(i.inlines, link, codeBg, onCite, math) }
             is Inline.Strike -> withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) { append(i.inlines, link, codeBg, onCite, math) }

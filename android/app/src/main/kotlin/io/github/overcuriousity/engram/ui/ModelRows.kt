@@ -12,7 +12,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -45,7 +44,7 @@ fun ModelRow(
     onTerms: (String) -> Unit = {},
 ) {
     Column(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(model.name, style = MaterialTheme.typography.bodyMedium)
                 val gloss = "${sizeWords(model.bytes)} · ${model.licence}"
@@ -56,11 +55,11 @@ fun ModelRow(
                 )
             }
             when {
-                installed -> { Text("Installed", style = MaterialTheme.typography.bodySmall, color = muted()); TextButton(onClick = onRemove) { Text("Remove") } }
-                progress.state == Progress.State.Running -> TextButton(onClick = onCancel) { Text("Cancel") }
-                progress.state == Progress.State.Waiting -> TextButton(onClick = onCancel) { Text("Cancel") }
-                progress.state == Progress.State.Failed -> TextButton(onClick = onDownload) { Text("Retry") }
-                else -> TextButton(onClick = onDownload) { Text("Download") }
+                installed -> { Text("Installed", style = MaterialTheme.typography.bodySmall, color = muted()); ActionButton(onClick = onRemove) { Text("Remove") } }
+                progress.state == Progress.State.Running -> ActionButton(onClick = onCancel) { Text("Cancel") }
+                progress.state == Progress.State.Waiting -> ActionButton(onClick = onCancel) { Text("Cancel") }
+                progress.state == Progress.State.Failed -> ActionButton(onClick = onDownload) { Text("Retry") }
+                else -> ActionButton(onClick = onDownload) { Text("Download") }
             }
         }
         when (progress.state) {
@@ -86,8 +85,8 @@ fun MeteredDialog(size: String, onAnyway: () -> Unit, onWait: () -> Unit, onDism
         modifier = Modifier.dialogEdge(),
         onDismissRequest = onDismiss,
         title = { Text("Metered network · $size") },
-        confirmButton = { TextButton(onClick = onAnyway) { Text("Download anyway") } },
-        dismissButton = { TextButton(onClick = onWait) { Text("Wait for Wi-Fi") } },
+        confirmButton = { ActionButton(onClick = onAnyway) { Text("Download anyway") } },
+        dismissButton = { ActionButton(onClick = onWait) { Text("Wait for Wi-Fi") } },
     )
 }
 

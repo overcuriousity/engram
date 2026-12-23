@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -18,14 +17,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AssistChip
-import androidx.compose.material3.Button
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -336,10 +331,11 @@ fun HomeBox(
             items(files) { u -> AssistChip(onClick = { onDrop(u) }, label = { Text(u.lastPathSegment ?: "file", maxLines = 1) }) }
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = onAttach) { Text("Attach") }
-            TextButton(onClick = onPhoto) { Text("Photo") }
-            TextButton(onClick = { more = !more }) { Text(if (more) "Less" else "Title · note") }
-            Spacer(Modifier.weight(1f))
+            FlowRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ActionButton(onClick = onAttach) { Text("Attach") }
+                ActionButton(onClick = onPhoto) { Text("Photo") }
+                ActionButton(onClick = { more = !more }) { Text(if (more) "Less" else "Title · note") }
+            }
             // Held, not pressed: the web's button and every messenger's.
             if (mic != null) MicButton(mic, onDown = onMicDown, onUp = onMicUp)
         }
@@ -351,8 +347,8 @@ fun HomeBox(
             OutlinedTextField(value = note, onValueChange = onNote, label = { Text("Note") }, modifier = Modifier.fillMaxWidth())
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
-            if (askOpen) OutlinedButton(onClick = onAsk, enabled = text.isNotBlank()) { Text("Ask") }
-            Button(onClick = onCapture, enabled = text.isNotBlank() || files.isNotEmpty()) { Text("Capture") }
+            if (askOpen) ActionButton(onClick = onAsk, enabled = text.isNotBlank()) { Text("Ask") }
+            PrimaryButton(onClick = onCapture, enabled = text.isNotBlank() || files.isNotEmpty()) { Text("Capture") }
         }
     }
 }
@@ -372,9 +368,9 @@ fun BoxHint(doors: Status?, onExample: (String) -> Unit) {
             style = MaterialTheme.typography.bodySmall, color = muted(),
         )
         if (ex != null && ex.remind.isNotEmpty()) {
-            FlowRow(verticalArrangement = Arrangement.spacedBy(0.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("Try", Modifier.padding(top = 10.dp), style = MaterialTheme.typography.bodySmall, color = muted())
-                TextButton(onClick = { onExample(ex.remind) }) { Text("“${ex.remind}”", style = MaterialTheme.typography.bodySmall) }
+            FlowRow(verticalArrangement = Arrangement.spacedBy(0.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+                Text("Try", style = MaterialTheme.typography.bodySmall, color = muted())
+                ActionButton(onClick = { onExample(ex.remind) }) { Text("“${ex.remind}”") }
             }
         }
     }
@@ -402,8 +398,8 @@ private fun KindChips(engram: Engram, category: String, onCategory: (String) -> 
     Row(Modifier.padding(16.dp, 0.dp), verticalAlignment = Alignment.CenterVertically) {
         Text("Kind", Modifier.padding(end = 8.dp), style = MaterialTheme.typography.labelSmall, color = muted())
         LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            item { FilterChip(selected = category.isEmpty(), onClick = { onCategory("") }, label = { Text("All") }) }
-            items(kinds) { k -> FilterChip(selected = category == k.value, onClick = { onCategory(k.value) }, label = { Text(k.value) }) }
+            item { ChoiceChip(selected = category.isEmpty(), onClick = { onCategory("") }, label = { Text("All") }) }
+            items(kinds) { k -> ChoiceChip(selected = category == k.value, onClick = { onCategory(k.value) }, label = { Text(k.value) }) }
         }
     }
 }
@@ -469,7 +465,7 @@ private fun GapButton(engram: Engram, event: String, q: String) {
         Text(s, Modifier.padding(16.dp, 4.dp), style = MaterialTheme.typography.bodySmall, color = muted())
         return
     }
-    OutlinedButton(onClick = {
+    ActionButton(onClick = {
         scope.launch {
             val r = engram.reader.call("POST", Api.searchGap(event), Api.json("q" to q), Decode.gap)
             said = when {
@@ -578,7 +574,7 @@ private fun OfferCard(engram: Engram, onArtifact: (String) -> Unit) {
             }
             // The parameters, visible: whoever wants to know exactly, expands it.
             if (o.rung != "random") {
-                TextButton(onClick = { details = !details }) { Text(if (details) "Less" else "Details", style = MaterialTheme.typography.labelSmall) }
+                ActionButton(onClick = { details = !details }) { Text(if (details) "Less" else "Details") }
                 if (details) Text("rung ${o.rung} · ${o.events} occasion${if (o.events != 1L) "s" else ""}", style = MaterialTheme.typography.labelSmall.copy(fontFamily = Mono), color = muted())
             }
         }

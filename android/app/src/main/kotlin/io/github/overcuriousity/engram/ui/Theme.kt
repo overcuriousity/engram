@@ -50,11 +50,13 @@ object EngramColors {
         error = Color(0xFFE77676), tertiary = Color(0xFF4CAF7D), secondary = Color(0xFFE8A839),
     )
 
-    /** `--color-fg-muted` and `--color-due`, which Material has no slot for. */
+    /** `--color-fg-muted`, `--color-due` and `--color-border-strong`, which Material has no slot for. */
     val mutedLight = Color(0xFF6C6C65)
     val mutedDark = Color(0xFF8185A3)
     val dueLight = Color(0xFFA15A1A)
     val dueDark = Color(0xFFE0A060)
+    val strongLight = Color(0xFFC9C3B4)
+    val strongDark = Color(0xFF2E3244)
 
     // Paper: e-ink shows a few greys and no hue, and a translucent fill not at
     // all. Every colour is opaque, text is black or a grey at 7:1 or better,
@@ -106,22 +108,34 @@ val Atkinson = FontFamily(
 )
 val Mono = FontFamily(Font(R.font.jetbrains_mono_400, FontWeight.Normal))
 
-/** The tokens' type scale at 16 px: micro, dense, ui, prose, section, page, and mono. */
+/**
+ * The tokens' roles, each a step larger than on the web: a phone and a tablet
+ * are held further off than their pixels suggest. Micro, dense, ui, prose,
+ * section, page, mono, and the words on buttons.
+ */
 val EngramType = Typography(
-    labelSmall = TextStyle(fontFamily = Atkinson, fontSize = 12.sp),
-    bodySmall = TextStyle(fontFamily = Atkinson, fontSize = 13.sp),
-    bodyMedium = TextStyle(fontFamily = Atkinson, fontSize = 14.sp),
-    bodyLarge = TextStyle(fontFamily = Atkinson, fontSize = 16.sp),
-    titleMedium = TextStyle(fontFamily = Atkinson, fontSize = 18.sp, fontWeight = FontWeight.Medium),
-    titleLarge = TextStyle(fontFamily = Atkinson, fontSize = 22.sp, fontWeight = FontWeight.SemiBold),
-    labelMedium = TextStyle(fontFamily = Mono, fontSize = 13.sp),
-    labelLarge = TextStyle(fontFamily = Atkinson, fontSize = 14.sp, fontWeight = FontWeight.Medium),
+    labelSmall = TextStyle(fontFamily = Atkinson, fontSize = 14.sp),
+    bodySmall = TextStyle(fontFamily = Atkinson, fontSize = 15.sp),
+    bodyMedium = TextStyle(fontFamily = Atkinson, fontSize = 16.sp),
+    bodyLarge = TextStyle(fontFamily = Atkinson, fontSize = 18.sp),
+    titleMedium = TextStyle(fontFamily = Atkinson, fontSize = 20.sp, fontWeight = FontWeight.Medium),
+    titleLarge = TextStyle(fontFamily = Atkinson, fontSize = 24.sp, fontWeight = FontWeight.SemiBold),
+    labelMedium = TextStyle(fontFamily = Mono, fontSize = 15.sp),
+    labelLarge = TextStyle(fontFamily = Atkinson, fontSize = 16.sp, fontWeight = FontWeight.Medium),
 )
 
-/** Paper's type: the two small sizes 2 sp larger, since thin grey strokes break up on e-ink. */
+private fun TextStyle.larger() = copy(fontSize = (fontSize.value + 2).sp)
+
+/** Paper's type: every size 2 sp larger, since thin strokes break up on e-ink. */
 val PaperType = EngramType.copy(
-    labelSmall = EngramType.labelSmall.copy(fontSize = EngramType.labelSmall.fontSize.value.plus(2).sp),
-    bodySmall = EngramType.bodySmall.copy(fontSize = EngramType.bodySmall.fontSize.value.plus(2).sp),
+    labelSmall = EngramType.labelSmall.larger(),
+    bodySmall = EngramType.bodySmall.larger(),
+    bodyMedium = EngramType.bodyMedium.larger(),
+    bodyLarge = EngramType.bodyLarge.larger(),
+    titleMedium = EngramType.titleMedium.larger(),
+    titleLarge = EngramType.titleLarge.larger(),
+    labelMedium = EngramType.labelMedium.larger(),
+    labelLarge = EngramType.labelLarge.larger(),
 )
 
 val EngramShapes = Shapes(
@@ -146,6 +160,14 @@ fun due(): Color = when {
     LocalPaper.current -> EngramColors.duePaper
     isDark() -> EngramColors.dueDark
     else -> EngramColors.dueLight
+}
+
+/** The edge of a control, a step stronger than a card's. */
+@Composable
+fun strongBorder(): Color = when {
+    LocalPaper.current -> MaterialTheme.colorScheme.outline
+    isDark() -> EngramColors.strongDark
+    else -> EngramColors.strongLight
 }
 
 /** Whether Paper mode is in force: the screens ask it where they would otherwise move or tint. */

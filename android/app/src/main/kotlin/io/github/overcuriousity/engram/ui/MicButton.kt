@@ -1,6 +1,7 @@
 package io.github.overcuriousity.engram.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
@@ -34,7 +35,7 @@ data class MicState(val listening: Boolean = false, val busy: Boolean = false, v
  */
 @Composable
 fun MicButton(state: MicState, onDown: () -> Unit, onUp: () -> Unit, modifier: Modifier = Modifier) {
-    // Paper: no translucency (e-ink cannot show it), so busy is a grey icon; and a 48 dp target.
+    // Paper: no translucency (e-ink cannot show it), so busy is a grey icon.
     val paper = LocalPaper.current
     val tint = when {
         state.listening -> MaterialTheme.colorScheme.onPrimary
@@ -43,9 +44,10 @@ fun MicButton(state: MicState, onDown: () -> Unit, onUp: () -> Unit, modifier: M
     }
     Box(
         modifier
-            .size(if (paper) 48.dp else 40.dp)
+            .size(48.dp)
             .alpha(if (state.busy && !paper) 0.5f else 1f)
-            .background(if (state.listening) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainer, CircleShape)
+            .background(if (state.listening) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant, CircleShape)
+            .border(1.dp, strongBorder(), CircleShape)
             .semantics { role = Role.Button; contentDescription = "Hold to dictate" }
             .pointerInput(state.busy) {
                 if (state.busy) return@pointerInput
@@ -57,6 +59,6 @@ fun MicButton(state: MicState, onDown: () -> Unit, onUp: () -> Unit, modifier: M
             },
         contentAlignment = Alignment.Center,
     ) {
-        Icon(painterResource(R.drawable.ic_mic), contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
+        Icon(painterResource(R.drawable.ic_mic), contentDescription = null, tint = tint, modifier = Modifier.size(24.dp))
     }
 }

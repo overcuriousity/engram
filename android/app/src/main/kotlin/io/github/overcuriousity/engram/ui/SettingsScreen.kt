@@ -1,5 +1,6 @@
 package io.github.overcuriousity.engram.ui
 
+import androidx.compose.foundation.layout.FlowRow
 import android.Manifest
 import android.content.Intent
 import android.net.Uri
@@ -16,16 +17,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -81,11 +77,11 @@ fun SettingsScreen(engram: Engram, onScreen: (Screen) -> Unit = {}, onQueue: () 
                 noDistributor -> {
                     Line("No UnifiedPush distributor", muted = true)
                     Line("Reminders need one · ntfy or NextPush, from F-Droid", muted = true)
-                    TextButton(onClick = {
+                    ActionButton(onClick = {
                         ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://unifiedpush.org/users/distributors/")))
                     }) { Text("Distributors") }
                 }
-                else -> Button(onClick = { PushRegistrar.ensure(ctx, engram) { noDistributor = true } }) {
+                else -> ActionButton(onClick = { PushRegistrar.ensure(ctx, engram) { noDistributor = true } }) {
                     Text("Register for reminders")
                 }
             }
@@ -123,7 +119,7 @@ fun SettingsScreen(engram: Engram, onScreen: (Screen) -> Unit = {}, onQueue: () 
                         }
                     }
                 },
-                confirmButton = { TextButton(onClick = { choosing = false }) { Text("Close") } },
+                confirmButton = { ActionButton(onClick = { choosing = false }) { Text("Close") } },
             )
         }
         // The channels a due reminder is pushed to. The phone's own
@@ -150,8 +146,8 @@ fun SettingsScreen(engram: Engram, onScreen: (Screen) -> Unit = {}, onQueue: () 
                 n?.upLegacy == true -> Line("Legacy endpoint · plaintext. Pair the app to encrypt.", muted = true)
                 n?.upDevice != null -> Line("Registered by ${n.upDevice} · encrypted", muted = true)
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                Button(enabled = known, onClick = {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ActionButton(enabled = known, onClick = {
                     scope.launch {
                         val r = engram.reader.call("PUT", Api.NOTIFY, Api.json("gotify_url" to url, "gotify_token" to token, "up_endpoint" to endpoint), Decode.nothing)
                         result = if (r.value != null) "Saved." else r.error ?: "Server unreachable"
@@ -159,7 +155,7 @@ fun SettingsScreen(engram: Engram, onScreen: (Screen) -> Unit = {}, onQueue: () 
                     }
                 }) { Text("Save") }
                 for ((label, channel) in listOf("Test Gotify" to "gotify", "Test UnifiedPush" to "unifiedpush")) {
-                    TextButton(onClick = {
+                    ActionButton(onClick = {
                         scope.launch {
                             val r = engram.reader.call("POST", Api.NOTIFY_TEST, Api.json("channel" to channel), Decode.notifyTested)
                             result = r.value?.let { if (it.sent) "Sent." else it.error } ?: r.error ?: "Server unreachable"
@@ -199,7 +195,7 @@ fun SettingsScreen(engram: Engram, onScreen: (Screen) -> Unit = {}, onQueue: () 
                 else -> {
                     Line("Searches — ${fs.captured} captured, ${fs.pending} waiting" + (f.asks?.let { "; questions — ${it.asked} asked, ${it.judged} judged" } ?: "") + ".", muted = true)
                     purged?.let { Line(it, muted = true) }
-                    OutlinedButton(onClick = { purging = true }, colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
+                    ActionButton(onClick = { purging = true }, danger = true) {
                         Text("Delete recorded searches")
                     }
                 }
@@ -223,14 +219,14 @@ fun SettingsScreen(engram: Engram, onScreen: (Screen) -> Unit = {}, onQueue: () 
             val paper by engram.paper.collectAsStateWithLifecycle()
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 for (m in ThemeMode.entries) {
-                    FilterChip(
+                    ChoiceChip(
                         selected = !paper && theme.equals(m.name, ignoreCase = true), enabled = !paper,
                         onClick = { engram.setTheme(m.name.lowercase()) }, label = { Text(m.name) },
                     )
                 }
             }
             // E-ink: black on white, no motion, fewer redraws. On by default on a BOOX.
-            FilterChip(selected = paper, onClick = { engram.setPaper(!paper) }, label = { Text(if (paper) "Paper · on" else "Paper · off") })
+            ChoiceChip(selected = paper, onClick = { engram.setPaper(!paper) }, label = { Text(if (paper) "Paper · on" else "Paper · off") })
             Text("For e-ink screens: always light, no motion", style = MaterialTheme.typography.bodySmall, color = muted())
         }
         Section("Insights") {
@@ -253,9 +249,9 @@ fun SettingsScreen(engram: Engram, onScreen: (Screen) -> Unit = {}, onQueue: () 
             Line(engram.situation.bundle(placeOn).toString(), muted = true, mono = true)
         }
         // Shown where there is a server to unpair from, whichever mode is on.
-        if (c != null) OutlinedButton(
+        if (c != null) ActionButton(
             onClick = { confirmUnpair = true },
-            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+            danger = true,
         ) { Text("Unpair") }
     }
     if (confirmUnpair) AlertDialog(
@@ -264,9 +260,9 @@ fun SettingsScreen(engram: Engram, onScreen: (Screen) -> Unit = {}, onQueue: () 
         title = { Text("Unpair this phone?") },
         text = { Text("Queued captures stay until you pair again.") },
         confirmButton = {
-            TextButton(onClick = { confirmUnpair = false; PushRegistrar.forget(ctx); onUnpair() }) { Text("Unpair") }
+            ActionButton(onClick = { confirmUnpair = false; PushRegistrar.forget(ctx); onUnpair() }, danger = true) { Text("Unpair") }
         },
-        dismissButton = { TextButton(onClick = { confirmUnpair = false }) { Text("Keep") } },
+        dismissButton = { ActionButton(onClick = { confirmUnpair = false }) { Text("Keep") } },
     )
 }
 

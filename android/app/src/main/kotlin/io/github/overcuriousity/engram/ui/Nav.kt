@@ -1,5 +1,19 @@
 package io.github.overcuriousity.engram.ui
 
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.graphics.Color
+import androidx.compose.material3.NavigationBarDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.foundation.layout.wrapContentHeight
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.background
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.tween
@@ -18,15 +32,10 @@ import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -123,6 +132,34 @@ fun Wordmark() {
         )
         Spacer(Modifier.width(6.dp))
         Text("engram", fontFamily = Atkinson, fontWeight = FontWeight.Medium, fontSize = 22.sp, letterSpacing = (-0.3).sp)
+    }
+}
+
+/** The places, as words. The open one is filled, underlined from above and heavier, so it shows without colour too. */
+@Composable
+internal fun TabBar(tabs: List<Screen>, current: String?, onGo: (Screen) -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Column(Modifier.fillMaxWidth().background(scheme.surface).windowInsetsPadding(NavigationBarDefaults.windowInsets)) {
+        HorizontalDivider(color = strongBorder())
+        Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min).selectableGroup()) {
+            tabs.forEach { s ->
+                val on = current == s.route
+                Column(
+                    Modifier.weight(1f).fillMaxHeight()
+                        .selectable(selected = on, role = Role.Tab, onClick = { onGo(s) })
+                        .background(if (on) scheme.primaryContainer else Color.Transparent),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Box(Modifier.fillMaxWidth().height(3.dp).background(if (on) scheme.primary else Color.Transparent))
+                    Text(
+                        s.label, Modifier.heightIn(min = 56.dp).wrapContentHeight().padding(horizontal = 4.dp),
+                        style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center,
+                        fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium,
+                        color = if (on) scheme.onSurface else scheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -223,27 +260,18 @@ fun EngramApp(
                     // everything has gone through. Settings keeps the way in.
                     if (queueWorthAGlance(owed)) {
                         val n = queuedCount(owed)
-                        TextButton(onClick = { go(Screen.Queue.route) }) { Text(if (n > 0) "Queue $n" else "Queue") }
+                        ActionButton(onClick = { go(Screen.Queue.route) }, modifier = Modifier.padding(end = 8.dp)) { Text(if (n > 0) "Queue $n" else "Queue") }
                     }
-                    TextButton(onClick = { go(Screen.Settings.route) }) { Text("Settings") }
+                    ActionButton(onClick = { go(Screen.Settings.route) }, modifier = Modifier.padding(end = 12.dp)) { Text("Settings") }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
             )
         },
         bottomBar = {
-            NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
-                // The route as registered carries its optional arguments; the
-                // bar's word is what stands before them.
-                val current = nav.currentBackStackEntryAsState().value?.destination?.route?.substringBefore('?')
-                bar.forEach { s ->
-                    NavigationBarItem(
-                        selected = current == s.route,
-                        onClick = { nav.navigate(s.route) { launchSingleTop = true; popUpTo(Routes.SEARCH) } },
-                        icon = {},
-                        label = { Text(s.label) },
-                    )
-                }
-            }
+            // The route as registered carries its optional arguments; the
+            // bar's word is what stands before them.
+            val current = nav.currentBackStackEntryAsState().value?.destination?.route?.substringBefore('?')
+            TabBar(bar, current) { s -> nav.navigate(s.route) { launchSingleTop = true; popUpTo(Routes.SEARCH) } }
         },
     ) { pad ->
         // Consumed as well as padded: a screen that pads for the system bars
@@ -335,7 +363,7 @@ fun EngramApp(
 @Composable
 fun RefusedBanner(onRescan: () -> Unit) {
     Notice("Unpaired on the server · queue holds", tone = Tone.Error) {
-        TextButton(onClick = onRescan) { Text("Scan a new code") }
+        ActionButton(onClick = onRescan) { Text("Scan a new code") }
     }
 }
 
@@ -367,7 +395,7 @@ fun PinMismatchScreen(e: PinMismatch, onUnpair: () -> Unit) {
         Text("Served", style = MaterialTheme.typography.labelSmall)
         Text(e.served, style = MaterialTheme.typography.labelMedium)
         Spacer(Modifier.height(24.dp))
-        Button(onClick = onUnpair, colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)) {
+        ActionButton(onClick = onUnpair, danger = true) {
             Text("Unpair")
         }
     }

@@ -13,12 +13,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -152,13 +149,13 @@ fun ArtifactScreen(
                     OutlinedTextField(value = draft, onValueChange = { editing = it }, modifier = Modifier.fillMaxWidth(), minLines = 6)
                     saidNo?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
                     Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = {
+                        PrimaryButton(onClick = {
                             scope.launch {
                                 val r = engram.reader.call("PATCH", Api.artifactEdit(c.id), Api.json("text" to draft), Decode.nothing)
                                 if (r.value != null) { editing = null; state.retry() } else saidNo = r.error ?: "Server unreachable"
                             }
                         }, enabled = draft.isNotBlank()) { Text("Save and re-embed") }
-                        TextButton(onClick = { editing = null }) { Text("Cancel") }
+                        ActionButton(onClick = { editing = null }) { Text("Cancel") }
                     }
                 }
             } else {
@@ -166,8 +163,8 @@ fun ArtifactScreen(
                 // written as markdown by a model. The same rule as `artifact_html`.
                 if (c.provenance == "passage") Verbatim(c.text, Modifier.padding(16.dp, 8.dp))
                 else Markdown(c.text, Modifier.padding(16.dp, 8.dp))
-                Row(Modifier.padding(horizontal = 8.dp)) {
-                    TextButton(onClick = { editing = c.text }) { Text("Edit") }
+                Row(Modifier.padding(horizontal = 16.dp)) {
+                    ActionButton(onClick = { editing = c.text }) { Text("Edit") }
                 }
             }
             // Under the text, once it has been read: was it the one? Only where
@@ -217,7 +214,7 @@ fun ArtifactScreen(
                         undo = h?.let { owed -> { scope.launch { if (engram.outbox.undo(owed.row)) held = null } } },
                     )
                     ab.condensed?.let { action ->
-                        TextButton(onClick = {
+                        ActionButton(onClick = {
                             scope.launch { engram.outbox.enqueueCall("Condensation · undone", "POST", Api.condensationUndo(action)); Sync.kick(engram.app); state.retry() }
                         }) { Text("Restore the last version") }
                     }
@@ -251,13 +248,13 @@ fun ArtifactScreen(
             if (links.isNotEmpty()) {
                 SectionHead("Seen together")
                 links.forEach { l ->
-                    Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    Row(Modifier.padding(end = 16.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) { RelatedLine(l, onArtifact) }
                         // The operator saying this pair does not belong together. Final for that pair.
-                        TextButton(onClick = {
+                        ActionButton(onClick = {
                             dismissed += l.id
                             scope.launch { engram.outbox.enqueueCall("Link · not related", "POST", Api.dismissLink(id, l.id)); Sync.kick(engram.app) }
-                        }) { Text("Not related", style = MaterialTheme.typography.labelSmall) }
+                        }) { Text("Not related") }
                     }
                 }
             }
@@ -334,23 +331,23 @@ fun Decisions(
             ArtifactAnswer.Delete -> "Deleted · in Trash for 30 days"
         }
         Notice(words, tone = Tone.Ok) {
-            decided.row?.let { row -> TextButton(onClick = { onUndo(row) }) { Text("Undo") } }
+            decided.row?.let { row -> ActionButton(onClick = { onUndo(row) }) { Text("Undo") } }
         }
         return
     }
     chunk.supersededBy?.let { winner ->
         Notice("Hidden from results", "A newer near-copy was kept.") {
-            TextButton(onClick = { onWinner(winner) }) { Text("The one kept") }
+            ActionButton(onClick = { onWinner(winner) }) { Text("The one kept") }
         }
     }
     if (chunk.supersededBy == null && chunk.status == "deprecated") {
         Notice("Hidden as stale", "Out of search and Ask; still stored.")
     }
     val answers = answersFor(chunk.status, chunk.supersededBy)
-    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(0.dp)) {
-        if (ArtifactAnswer.Reactivate in answers) TextButton(onClick = onReactivate) { Text(if (chunk.supersededBy != null) "Put it back" else "Reactivate") }
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (ArtifactAnswer.Reactivate in answers) ActionButton(onClick = onReactivate) { Text(if (chunk.supersededBy != null) "Put it back" else "Reactivate") }
         Spacer(Modifier.weight(1f))
-        TextButton(onClick = onDelete, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("Delete") }
+        ActionButton(onClick = onDelete, danger = true) { Text("Delete") }
     }
 }
 

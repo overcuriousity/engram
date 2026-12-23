@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -98,13 +97,13 @@ fun <T> held(state: ReadState<T>): T? {
 fun Unreachable(fetchedAt: Long?, onRetry: () -> Unit) {
     Surface(color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
         Row(
-            Modifier.padding(start = 16.dp, end = 4.dp),
+            Modifier.padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             val when_ = fetchedAt?.let { " · " + fetchedWords(it, System.currentTimeMillis(), ZoneId.systemDefault()) } ?: ""
             Text("Server unreachable$when_", style = MaterialTheme.typography.bodySmall)
-            TextButton(onClick = onRetry) { Text("Retry") }
+            ActionButton(onClick = onRetry) { Text("Retry") }
         }
     }
 }

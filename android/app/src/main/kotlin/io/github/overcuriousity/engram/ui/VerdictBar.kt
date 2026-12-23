@@ -6,13 +6,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import io.github.overcuriousity.engram.core.Engram
@@ -34,21 +34,21 @@ data class SearchVerdict(val state: String = "", val already: Boolean = false, v
 /** The bar as drawn, apart from the server, so the rule about what each state offers can be checked without one. */
 @Composable
 fun SearchVerdictBar(v: SearchVerdict, onVerdict: (String) -> Unit) {
-    FlowRow(Modifier.fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(0.dp), verticalArrangement = Arrangement.spacedBy(0.dp)) {
+    FlowRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(0.dp), itemVerticalAlignment = Alignment.CenterVertically) {
         when {
-            v.error != null -> Text(v.error, Modifier.padding(8.dp, 12.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-            v.already -> Text("nothing to record — that search was already judged.", Modifier.padding(8.dp, 12.dp), style = MaterialTheme.typography.bodySmall, color = muted())
+            v.error != null -> Text(v.error, Modifier.padding(vertical = 12.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            v.already -> Text("nothing to record — that search was already judged.", Modifier.padding(vertical = 12.dp), style = MaterialTheme.typography.bodySmall, color = muted())
             v.state.isEmpty() -> {
-                Text("Was this what you were looking for?", Modifier.padding(8.dp, 12.dp), style = MaterialTheme.typography.bodySmall, color = muted())
-                TextButton(onClick = { onVerdict("hit") }) { Text("Yes") }
-                TextButton(onClick = { onVerdict("no") }) { Text("No") }
-                TextButton(onClick = { onVerdict("skip") }) { Text("Not sure") }
+                Text("Was this what you were looking for?", Modifier.padding(vertical = 12.dp), style = MaterialTheme.typography.bodySmall, color = muted())
+                ActionButton(onClick = { onVerdict("hit") }) { Text("Yes") }
+                ActionButton(onClick = { onVerdict("no") }) { Text("No") }
+                ActionButton(onClick = { onVerdict("skip") }) { Text("Not sure") }
             }
             // No undo: a skip is not a verdict, so there is nothing to take back.
-            v.state == "skip" -> Text("left unanswered", Modifier.padding(8.dp, 12.dp), style = MaterialTheme.typography.bodySmall, color = muted())
+            v.state == "skip" -> Text("left unanswered", Modifier.padding(vertical = 12.dp), style = MaterialTheme.typography.bodySmall, color = muted())
             else -> {
-                Text(if (v.state == "hit") "yes, this was it" else "not this one", Modifier.padding(8.dp, 12.dp), style = MaterialTheme.typography.bodySmall, color = muted())
-                TextButton(onClick = { onVerdict("none") }) { Text("Undo") }
+                Text(if (v.state == "hit") "yes, this was it" else "not this one", Modifier.padding(vertical = 12.dp), style = MaterialTheme.typography.bodySmall, color = muted())
+                ActionButton(onClick = { onVerdict("none") }) { Text("Undo") }
             }
         }
     }
@@ -72,18 +72,18 @@ data class AskVerdict(val verdict: String? = null, val error: String? = null)
 
 @Composable
 fun AskVerdictBar(v: AskVerdict, onVerdict: (String) -> Unit) {
-    FlowRow(Modifier.fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(0.dp), verticalArrangement = Arrangement.spacedBy(0.dp)) {
+    FlowRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(0.dp), itemVerticalAlignment = Alignment.CenterVertically) {
         when {
-            v.error != null -> Text(v.error, Modifier.padding(8.dp, 12.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            v.error != null -> Text(v.error, Modifier.padding(vertical = 12.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             v.verdict == null -> {
-                Text("Was this right?", Modifier.padding(8.dp, 12.dp), style = MaterialTheme.typography.bodySmall, color = muted())
-                TextButton(onClick = { onVerdict("right") }) { Text("Right") }
-                TextButton(onClick = { onVerdict("wrong") }) { Text("Wrong") }
-                TextButton(onClick = { onVerdict("nothing_here") }) { Text("Nothing here") }
+                Text("Was this right?", Modifier.padding(vertical = 12.dp), style = MaterialTheme.typography.bodySmall, color = muted())
+                ActionButton(onClick = { onVerdict("right") }) { Text("Right") }
+                ActionButton(onClick = { onVerdict("wrong") }) { Text("Wrong") }
+                ActionButton(onClick = { onVerdict("nothing_here") }) { Text("Nothing here") }
             }
             else -> {
-                Text("judged ${v.verdict}", Modifier.padding(8.dp, 12.dp), style = MaterialTheme.typography.bodySmall, color = muted())
-                TextButton(onClick = { onVerdict("none") }) { Text("Undo") }
+                Text("judged ${v.verdict}", Modifier.padding(vertical = 12.dp), style = MaterialTheme.typography.bodySmall, color = muted())
+                ActionButton(onClick = { onVerdict("none") }) { Text("Undo") }
             }
         }
     }

@@ -10,7 +10,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -50,7 +49,7 @@ fun SwitchDialog(to: Mode, onSwitch: () -> Unit, onStay: () -> Unit) {
         onDismissRequest = onStay,
         title = { Text(if (to == Mode.server) "Switch to a server?" else "Switch to this phone?") },
         text = { Text("Separate bases · nothing is copied") },
-        confirmButton = { TextButton(onClick = onSwitch) { Text("Switch") } },
-        dismissButton = { TextButton(onClick = onStay) { Text("Stay") } },
+        confirmButton = { ActionButton(onClick = onSwitch) { Text("Switch") } },
+        dismissButton = { ActionButton(onClick = onStay) { Text("Stay") } },
     )
 }

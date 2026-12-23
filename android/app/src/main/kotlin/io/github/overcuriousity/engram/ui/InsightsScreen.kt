@@ -14,7 +14,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -286,12 +285,12 @@ fun Journal(
                     Text("⚠ $it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
                 }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(onClick = { onOpen(row) }) { Text("Open") }
+                    ActionButton(onClick = { onOpen(row) }) { Text("Open") }
                     // A kind this build has never heard of draws no buttons.
                     // It is still worth showing: what the base did is worth
                     // knowing even where this app cannot answer it.
                     actionsFor(row.kind).forEach { a ->
-                        TextButton(onClick = {
+                        ActionButton(onClick = {
                             scope.launch {
                                 val id = onAction(row, a)
                                 answered += keyOf(row)
@@ -321,12 +320,12 @@ data class Undoable(val outboxId: String, val subject: String, val words: String
 private fun UndoBar(words: String, onUndo: () -> Unit) {
     Surface(color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
         Row(
-            Modifier.padding(start = 16.dp, end = 4.dp),
+            Modifier.padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(words, style = MaterialTheme.typography.bodySmall)
-            TextButton(onClick = onUndo) { Text("Undo") }
+            ActionButton(onClick = onUndo) { Text("Undo") }
         }
     }
 }

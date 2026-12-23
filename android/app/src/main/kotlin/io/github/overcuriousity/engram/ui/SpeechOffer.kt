@@ -2,7 +2,6 @@ package io.github.overcuriousity.engram.ui
 
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 
@@ -18,7 +17,7 @@ fun SpeechOfferDialog(model: @Composable () -> Unit, onNotNow: () -> Unit, onDis
         onDismissRequest = onDismiss,
         title = { Text("Dictation · no model yet") },
         text = { model() },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
-        dismissButton = { TextButton(onClick = onNotNow) { Text("Not now") } },
+        confirmButton = { ActionButton(onClick = onDismiss) { Text("Close") } },
+        dismissButton = { ActionButton(onClick = onNotNow) { Text("Not now") } },
     )
 }

@@ -2,7 +2,6 @@ package io.github.overcuriousity.engram.ui
 
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.unit.sp
 import io.github.overcuriousity.engram.core.paperByDefault
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -53,10 +52,16 @@ class PaperTest {
         assertTrue(contrast(s.onSecondaryContainer, s.secondaryContainer) >= 7.0)
     }
 
-    @Test fun paperSmallTypeIsTwoPointsLarger() {
-        assertEquals(EngramType.labelSmall.fontSize.value + 2, PaperType.labelSmall.fontSize.value)
-        assertEquals(EngramType.bodySmall.fontSize.value + 2, PaperType.bodySmall.fontSize.value)
-        assertEquals(EngramType.bodyLarge.fontSize, PaperType.bodyLarge.fontSize)
-        assertEquals(14.sp, PaperType.labelSmall.fontSize)
+    @Test fun everyPaperSizeIsTwoPointsLarger() {
+        for ((screen, paper) in sizes(EngramType).zip(sizes(PaperType))) assertEquals(screen + 2, paper)
     }
+
+    @Test fun nothingIsSetBelowFourteen() {
+        assertEquals(14f, sizes(EngramType).min())
+        assertEquals(16f, sizes(PaperType).min())
+    }
+
+    /** The slots the app sets; the rest are Material's own. */
+    private fun sizes(t: androidx.compose.material3.Typography) =
+        listOf(t.labelSmall, t.bodySmall, t.bodyMedium, t.bodyLarge, t.titleMedium, t.titleLarge, t.labelMedium, t.labelLarge).map { it.fontSize.value }
 }

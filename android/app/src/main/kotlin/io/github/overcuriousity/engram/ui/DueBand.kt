@@ -18,7 +18,6 @@ import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TimePicker
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.material3.rememberTimePickerState
@@ -107,8 +106,8 @@ fun DueBand(engram: Engram, onArtifact: (String) -> Unit, head: Boolean = false)
         val shown = if (all) page.items else page.items.take(DUE_FOLD)
         shown.forEach { key(it.moment.id) { DueLine(engram, it, settled, onArtifact) } }
         val hidden = page.items.size - shown.size
-        if (hidden > 0) TextButton(onClick = { all = true }, modifier = Modifier.padding(start = 8.dp)) { Text("$hidden more · show all") }
-        else if (all && page.items.size > DUE_FOLD) TextButton(onClick = { all = false }, modifier = Modifier.padding(start = 8.dp)) { Text("Show less") }
+        if (hidden > 0) ActionButton(onClick = { all = true }, modifier = Modifier.padding(start = 16.dp)) { Text("$hidden more · show all") }
+        else if (all && page.items.size > DUE_FOLD) ActionButton(onClick = { all = false }, modifier = Modifier.padding(start = 16.dp)) { Text("Show less") }
         if (coming.isNotEmpty()) {
             Text("Coming up", Modifier.padding(16.dp, 6.dp), style = MaterialTheme.typography.labelSmall, color = muted())
             coming.forEach { r ->
@@ -171,18 +170,18 @@ internal fun DueLine(engram: Engram, row: DueRow, settled: Settled, onArtifact: 
         }
     }
     just[m.id]?.let { j ->
-        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(j.verb, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = muted(), textDecoration = TextDecoration.LineThrough)
-            j.row?.let { r -> TextButton(onClick = { scope.launch { if (engram.outbox.undo(r)) just.remove(m.id) } }) { Text("Undo") } }
+            j.row?.let { r -> ActionButton(onClick = { scope.launch { if (engram.outbox.undo(r)) just.remove(m.id) } }) { Text("Undo") } }
         }
         return
     }
     if (m.id in gone) return
 
-    Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+    Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 4.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Column(Modifier.weight(1f).clickable { onArtifact(m.artifactId) }.touchTarget().padding(vertical = 4.dp)) {
-                Label(row.title, row.named, maxLines = 1)
+                Label(row.title, row.named)
                 val words = buildList {
                     row.at?.let { add(dueWords(it, now)); add(fullWhen(it, zone)) }
                     if (m.rule != null) add("repeats ↻")
@@ -190,26 +189,26 @@ internal fun DueLine(engram: Engram, row: DueRow, settled: Settled, onArtifact: 
                 }
                 if (words.isNotEmpty()) Text(words.joinToString(" · "), style = MaterialTheme.typography.labelSmall, color = if (row.at != null) due() else muted())
             }
-            TextButton(onClick = { owe("Done") { engram.outbox.enqueueDone(m.id) } }) { Text("Done") }
-            if (!undated) TextButton(onClick = { later = !later }) { Text("later") }
+            ActionButton(onClick = { owe("Done") { engram.outbox.enqueueDone(m.id) } }) { Text("Done") }
+            if (!undated) ActionButton(onClick = { later = !later }) { Text("Later") }
         }
         // A row with no date is asking for one: the field is the whole of what
         // the row is for, and it is not behind a fold.
         if (undated || later) {
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(0.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(0.dp), itemVerticalAlignment = Alignment.CenterVertically) {
                 if (!undated) {
-                    Text("snooze", Modifier.padding(top = 12.dp), style = MaterialTheme.typography.labelSmall, color = muted())
+                    Text("Snooze", style = MaterialTheme.typography.labelSmall, color = muted())
                     for ((label, word) in listOf("1h" to "hour", "Tomorrow" to "tomorrow", "Monday" to "monday")) {
-                        TextButton(onClick = {
+                        ActionButton(onClick = {
                             snoozeUntil(word, now, zone)?.let { until -> owe("Snoozed until ${fullWhen(until, zone)}") { engram.outbox.enqueueSnooze(m.id, until) } }
                         }) { Text(label) }
                     }
                 }
-                TextButton(onClick = { picking = true }) { Text(if (undated) "Set date" else "Move") }
+                ActionButton(onClick = { picking = true }) { Text(if (undated) "Set date" else "Move") }
                 // The row most likely to be a misreading is the one asking for
                 // a date it never had, so this sits beside the field. A
                 // reminder somebody set themselves is not offered it.
-                if (read) TextButton(onClick = {
+                if (read) ActionButton(onClick = {
                     scope.launch {
                         val r = engram.reader.call("POST", Api.notAReminder(m.id), null, Decode.notAReminder)
                         if (r.value != null) gone += m.id
@@ -251,11 +250,11 @@ fun WhenDialog(
         DatePickerDialog(
             onDismissRequest = onDismiss,
             confirmButton = {
-                TextButton(onClick = {
+                ActionButton(onClick = {
                     date.selectedDateMillis?.let { day = Instant.ofEpochMilli(it).atZone(ZoneOffset.UTC).toLocalDate() }
                 }) { Text("Next") }
             },
-            dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+            dismissButton = { ActionButton(onClick = onDismiss) { Text("Cancel") } },
         ) { DatePicker(state = date) }
     } else {
         AlertDialog(
@@ -264,11 +263,11 @@ fun WhenDialog(
             title = { Text("At what time?") },
             text = { TimePicker(state = time) },
             confirmButton = {
-                TextButton(onClick = {
+                ActionButton(onClick = {
                     onPick(day!!.atTime(LocalTime.of(time.hour, time.minute)).atZone(zone).toEpochSecond())
                 }) { Text("Set") }
             },
-            dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+            dismissButton = { ActionButton(onClick = onDismiss) { Text("Cancel") } },
         )
     }
 }
