@@ -1012,6 +1012,9 @@ CREATE TABLE IF NOT EXISTS todo_links (
   dropped     TEXT,
   -- What Nextcloud would not take, as `base`.
   refused     TEXT,
+  -- 1: its to-do could not be found, and a person wants the reminder kept. Once the to-do turns
+  -- out to be gone, the reminder goes out again.
+  keep        INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (account, uid),
   UNIQUE (account, moment_id)
 );

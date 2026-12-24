@@ -12,13 +12,13 @@ use sha2::Digest as _;
 
 use super::client::Client;
 use super::merge::Verdict;
-use super::pass::{Pair, Plan, Settings, Step, apply, is_current, plan};
+use super::pass::{Pair, Plan, Settings, Step, Unplaced, apply, is_current, plan};
 use super::{Account, TodoError};
 use crate::core::Core;
 use crate::core::moments::default_zone_name;
 use crate::error::{Error, Result};
 use crate::store::artifacts::ArtifactStatus;
-use crate::store::todo_links::{Link, Run, State as LinkState, Why};
+use crate::store::todo_links::{Link, Run, Why};
 
 pub use ticker::spawn_ticker;
 
@@ -84,6 +84,12 @@ pub struct Shown {
     pub removed_there: Vec<String>,
     /// How many of the ticked lists Nextcloud no longer has.
     pub missing_lists: usize,
+    /// Their to-do was not where it was, and nobody can say where it is. Nothing is done for them.
+    pub unclear: Vec<String>,
+    /// Edited or finished in Nextcloud, so to be changed in engram.
+    pub changed_here: Vec<String>,
+    /// The same the other way round.
+    pub changed_there: Vec<String>,
     of: Of,
 }
 
@@ -96,6 +102,7 @@ struct Of {
     added: Vec<String>,
     lost: Vec<String>,
     unplaced: Vec<String>,
+    changed: Vec<String>,
 }
 
 impl Of {
@@ -106,12 +113,14 @@ impl Of {
             missing: plan.missing_lists.clone(),
             added: plan.additions(),
             lost: lost(plan).map(|p| p.link.uid.clone()).collect(),
-            unplaced: plan.unplaced.iter().map(|u| u.uid.clone()).collect(),
+            unplaced: in_doubt(plan).map(|u| u.uid.clone()).collect(),
+            changed: plan.changes(),
         }
     }
 
-    /// Whether a plan adds and loses nothing that was not shown.
-    fn covers(&self, now: &Of) -> bool {
+    /// Whether a plan adds, loses and changes nothing that was not shown. To keep what is lost also
+    /// speaks for what was in doubt; and while a sync that ran is held, changes are nothing new.
+    fn covers(&self, now: &Of, phase: Phase, a: Answer) -> bool {
         let all = |now: &[String], seen: &[String]| {
             let seen: HashSet<&String> = seen.iter().collect();
             now.iter().all(|n| seen.contains(n))
@@ -119,8 +128,12 @@ impl Of {
         let doubtful = [&self.lost[..], &self.unplaced[..]].concat();
         all(&now.missing, &self.missing)
             && all(&now.added, &self.added)
-            && all(&now.lost, &self.lost)
+            && match a {
+                Answer::KeepAndRestore => all(&now.lost, &doubtful),
+                Answer::Start | Answer::DeleteThem => all(&now.lost, &self.lost),
+            }
             && all(&now.unplaced, &doubtful)
+            && (phase == Phase::Held || all(&now.changed, &self.changed))
     }
 }
 
@@ -144,6 +157,11 @@ pub struct State {
     pub digest: String,
     /// A list that is not ticked cannot be searched, and some of the missing to-dos may be there.
     pub held_back: bool,
+    /// As in `shown`, and empty where nothing is. Where these are all there is to a hold, only
+    /// `KeepAndRestore` ends it: there is nothing to delete.
+    pub unclear: Vec<String>,
+    pub changed_here: Vec<String>,
+    pub changed_there: Vec<String>,
 }
 
 /// `Shown` as stored, with the phase it was found in: a restored base has changed its own since.
@@ -221,18 +239,23 @@ fn lost(plan: &Plan) -> impl Iterator<Item = &Pair> {
     })
 }
 
+/// The pairs that may turn out to be lost, which a kept one cannot.
+fn in_doubt(plan: &Plan) -> impl Iterator<Item = &Unplaced> {
+    plan.unplaced.iter().filter(|u| !u.kept)
+}
+
 /// Whether nothing is to be deleted and nothing may turn out to be.
 fn is_whole(plan: &Plan) -> bool {
-    plan.unplaced.is_empty() && lost(plan).next().is_none()
+    lost(plan).next().is_none() && in_doubt(plan).next().is_none()
 }
 
 /// Whether a person has to be asked first. What cannot be placed counts: found gone in one pass
 /// after another, too much would go in small parts.
 fn is_too_much(plan: &Plan) -> bool {
     let many = |n: usize| n > FREE_DELETIONS && 2 * n > plan.linked_open;
-    let there = plan.unplaced.iter().filter(|u| u.there).count();
-    many(plan.removed_here().len() + plan.unplaced.len() - there)
-        || many(plan.removed_there().len() + there)
+    let (there, here): (Vec<_>, Vec<_>) = in_doubt(plan).partition(|u| u.there);
+    many(plan.removed_here().len() + here.len())
+        || many(plan.removed_there().len() + there.len())
         || (!plan.missing_lists.is_empty() && !is_whole(plan))
 }
 
@@ -240,7 +263,7 @@ fn is_too_much(plan: &Plan) -> bool {
 fn emptied(plan: &Plan) -> Vec<String> {
     let used: HashSet<&String> = lost(plan)
         .map(|p| &p.link.list)
-        .chain(plan.unplaced.iter().map(|u| &u.list))
+        .chain(in_doubt(plan).map(|u| &u.list))
         .collect();
     let missing = plan.missing_lists.iter();
     missing.filter(|l| !used.contains(l)).cloned().collect()
@@ -349,12 +372,16 @@ pub async fn answer(
         Err(e) => return sync.failed(run, phase, &e).await,
     };
     let mut shown = match shown {
-        Some((shown, _)) if shown.of.covers(&Of::new(account, &plan)) => shown.of,
+        Some((shown, _)) if shown.of.covers(&Of::new(account, &plan), phase, a) => shown.of,
         _ => return sync.wait(run, phase, &plan).await,
     };
     match a {
         Answer::Start if is_too_much(&plan) => sync.wait(run, Phase::Held, &plan).await,
         Answer::Start => sync.carry_out(run, plan).await.map(drop),
+        // What is in doubt is not theirs to delete, so there is nothing this word is about.
+        Answer::DeleteThem if shown.lost.is_empty() && !is_whole(&plan) => {
+            sync.wait(run, phase, &plan).await
+        }
         Answer::DeleteThem => {
             let missing = std::mem::take(&mut plan.missing_lists);
             if !sync.carry_out(run, plan).await? || missing.is_empty() {
@@ -371,12 +398,16 @@ pub async fn answer(
         }
         Answer::KeepAndRestore => {
             // The phase stays until each is safe: a pass that ran meanwhile would delete the rest.
-            if let Err(e) = sync.keep(&plan).await {
-                return sync.failed(run, phase, &e).await;
+            let kept = match sync.keep(&plan, &shown).await {
+                Ok(kept) => kept,
+                Err(e) => return sync.failed(run, phase, &e).await,
+            };
+            // What is kept goes out again, or meets its to-do as it is now.
+            for l in kept {
+                shown.added.push(format!("there {}", l.moment_id));
+                let sides = ["here", "there"].map(|side| format!("{side} {}", l.uid));
+                shown.changed.extend(sides);
             }
-            // What is kept goes out again.
-            let kept = lost(&plan).map(|p| format!("there {}", p.link.moment_id));
-            shown.added.extend(kept);
             let mut now = sync.plan().await;
             if let Ok(plan) = &now
                 && !plan.missing_lists.is_empty()
@@ -387,11 +418,15 @@ pub async fn answer(
                 now = sync.plan().await;
             }
             match now {
-                // Kept is all that is gone, so also what that is found out of only later.
-                Ok(plan) if !is_whole(&plan) || !shown.covers(&Of::new(&sync.account, &plan)) => {
-                    sync.wait(run, phase, &plan).await
+                Ok(plan) => {
+                    let now = Of::new(&sync.account, &plan);
+                    // Not so what was lost only now.
+                    if is_whole(&plan) && shown.covers(&now, phase, a) {
+                        sync.carry_out(run, plan).await.map(drop)
+                    } else {
+                        sync.wait(run, phase, &plan).await
+                    }
                 }
-                Ok(plan) => sync.carry_out(run, plan).await.map(drop),
                 Err(e) => sync.failed(run, phase, &e).await,
             }
         }
@@ -411,6 +446,16 @@ pub async fn state(core: &Core, account: &Account) -> Result<State> {
     let links = core.store.todo_links(&key).await?;
     let seen = core.store.todo_seen(&key).await?;
     let (shown, digest) = shown_in(&run, phase, account).unzip();
+    let (unclear, changed_here, changed_there) = shown
+        .as_ref()
+        .map(|s: &Shown| {
+            (
+                s.unclear.clone(),
+                s.changed_here.clone(),
+                s.changed_there.clone(),
+            )
+        })
+        .unwrap_or_default();
     let retried = run.failures > 0 && phase != Phase::Stopped && !is_refused(&run);
     Ok(State {
         phase,
@@ -427,6 +472,9 @@ pub async fn state(core: &Core, account: &Account) -> Result<State> {
         refused: links.iter().filter(|l| l.refused.is_some()).count(),
         digest: digest.unwrap_or_default(),
         held_back: run.held_back,
+        unclear,
+        changed_here,
+        changed_there,
     })
 }
 
@@ -484,12 +532,16 @@ impl<'a> Sync<'a> {
             removed_here: owned(plan.removed_here()),
             removed_there: owned(plan.removed_there()),
             missing_lists: plan.missing_lists.len(),
+            unclear: in_doubt(plan).map(|u| u.title.clone()).collect(),
+            changed_here: owned(plan.changed_here()),
+            changed_there: owned(plan.changed_there()),
             of: Of::new(&self.account, plan),
         };
         if phase == Phase::Held && Phase::parse(&run.phase) != Phase::Held {
             tracing::warn!(
                 here = shown.removed_here.len(),
                 there = shown.removed_there.len(),
+                unclear = shown.unclear.len(),
                 missing_lists = shown.missing_lists,
                 "the to-do sync deletes nothing until its owner has answered"
             );
@@ -555,30 +607,33 @@ impl<'a> Sync<'a> {
         Ok(())
     }
 
-    /// Has what one side lost written there again: by the next pass in Nextcloud, at once in
-    /// engram.
-    async fn keep(&self, plan: &Plan) -> std::result::Result<(), TodoError> {
+    /// Brings back what was removed in engram, and has the passes write again what is gone from
+    /// Nextcloud, once that is certain. Returns the links of all that was shown.
+    async fn keep(&self, plan: &Plan, shown: &Of) -> std::result::Result<Vec<Link>, TodoError> {
         let store = &self.core.store;
-        for p in lost(plan) {
+        let account = self.account.key();
+        let going = lost(plan).filter(|p| p.verdict == Verdict::RemoveThere);
+        let removed: HashSet<&String> = going
+            .map(|p| &p.link.uid)
+            .chain(in_doubt(plan).filter(|u| u.there).map(|u| &u.uid))
+            .collect();
+        let mut kept = Vec::new();
+        for uid in shown.lost.iter().chain(&shown.unplaced) {
             if !is_current(self.core, &self.account).await? {
                 return Err(TodoError::Account);
             }
-            let Some(mut link) = store.todo_link(&p.link.account, &p.link.uid).await? else {
+            let Some(link) = store.todo_link(&account, uid).await? else {
                 continue;
             };
-            if p.verdict == Verdict::RemoveThere {
+            if removed.contains(uid) {
                 self.bring_back(link).await?;
-                continue;
             }
-            // As after a deletion that was taken back: it goes out under the next UID.
-            link.state = LinkState::Removed;
-            link.href = String::new();
-            link.etag = None;
-            link.refused = None;
-            store.save_todo_link(&link).await?;
+            // Only now: a note made anew has its link stored anew.
+            store.keep_todo_link(&account, uid).await?;
+            kept.extend(store.todo_link(&account, uid).await?);
         }
         store.rearm_remind().await?;
-        Ok(())
+        Ok(kept)
     }
 
     /// A reminder that was removed in engram, as it was; where nothing is left of it, as a note

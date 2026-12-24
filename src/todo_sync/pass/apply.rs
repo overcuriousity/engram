@@ -4,7 +4,9 @@
 use chrono_tz::Tz;
 
 use super::local::Local;
-use super::{Entry, Export, Import, Outcome, Pair, Plan, Settings, Step, home_zone, is_current};
+use super::{
+    Entry, Export, Import, Outcome, Pair, Plan, Settings, Step, Twin, home_zone, is_current,
+};
 use crate::core::Core;
 use crate::store::todo_links::{Link, State};
 use crate::todo_sync::client::Client;
@@ -128,15 +130,9 @@ impl Applier<'_> {
         if !e.local.is_unchanged(self.core).await? {
             return Ok(Did::Nothing);
         }
-        // One of the two would be too many. A copy in a list that is not ticked is no concern of a
-        // reminder that goes out under a new UID.
-        let before = match &e.renews {
-            Some(old) => Some((old, false)),
-            None => e.retry.then_some((&e.link.uid, true)),
-        };
-        if let Some((uid, everywhere)) = before
-            && !self.is_lost(uid, everywhere).await?
-        {
+        // One of the two would be too many.
+        let before = e.renews.as_ref().unwrap_or(&e.link.uid);
+        if e.twin != Twin::Nowhere && !self.is_lost(before, e.twin == Twin::Everywhere).await? {
             return Ok(Did::Nothing);
         }
         let mut link = e.link;
@@ -307,6 +303,7 @@ impl Applier<'_> {
         link.href = String::new();
         link.etag = None;
         link.refused = None;
+        link.keep = false;
         store.save_todo_link(link).await?;
         Ok(())
     }

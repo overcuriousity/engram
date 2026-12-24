@@ -68,6 +68,10 @@ fn put(nc: &FakeCalDav, list: &str, uid: &str, title: &str) {
     );
 }
 
+fn errands(of: std::ops::Range<usize>) -> Vec<String> {
+    of.map(|i| format!("Errand {i}")).collect()
+}
+
 async fn remind(core: &Core, title: &str) -> String {
     let artifact_id = seed_artifact(core, title).await;
     let new = NewMoment {
@@ -141,6 +145,34 @@ impl World {
     fn hide_other(&self) {
         let href = self.nc.add_list("other", "Other");
         self.nc.refuse(&href, 500);
+    }
+
+    /// Has nobody say whether a missing to-do is gone: for want of a list that can be searched, or
+    /// as one entry is listed and never returned.
+    fn hide(&self, share: bool) {
+        if share {
+            self.hide_other();
+            return;
+        }
+        put(&self.nc, "home", "broken", "Never seen");
+        let href = self.nc.href("home", "broken").unwrap();
+        self.nc.withhold(&href);
+    }
+
+    fn unhide(&self, share: bool) {
+        if share {
+            self.nc.remove_list("other");
+        } else {
+            self.nc.delete("home", "broken");
+        }
+    }
+
+    async fn move_in_engram(&self, uid: &str) {
+        let links = self.links().await;
+        let l = links.iter().find(|l| l.uid == uid).unwrap();
+        let core = &self.core;
+        let moved = core.edit_reminder(&l.artifact_id, AT + 3_600, "Europe/Berlin", None);
+        moved.await.unwrap();
     }
 
     /// How many requests one look takes.
@@ -851,7 +883,9 @@ async fn a_restored_base_waits_for_the_owner() {
     if_due(&w.core, None).await.unwrap();
     assert_eq!((w.phase().await, w.open().await), (Phase::Review, 3));
     assert_eq!(w.writes(), writes);
-    assert_eq!(w.shown().await.removed_here, ["Errand 1"]);
+    let state = w.state().await;
+    assert_eq!(state.shown.unwrap().removed_here, ["Errand 1"]);
+    assert_eq!(state.changed_here, ["Errand 0"], "done since the backup");
 
     w.answer(Answer::Start).await;
     assert_eq!(open_in(&w.core).await, ["Errand 2"]);
@@ -1156,20 +1190,256 @@ async fn a_hold_does_not_end_while_a_pair_cannot_be_placed() {
     w.is_quiet("all back").await;
 }
 
-/// "Keep" is meant for all that is gone, also where that only shows later.
+/// A broken share, or one entry that is listed and never returned: either may last for good, so
+/// there is an answer that lets everything else go on.
 #[tokio::test]
-async fn keeping_waits_for_the_pairs_that_cannot_be_placed() {
+async fn keeping_ends_a_hold_that_nobody_can_clear_up() {
+    for share in [true, false] {
+        let case = format!("a share: {share}");
+        let w = running(8).await;
+        w.hide(share);
+        w.delete(6, false).await;
+        w.once().await;
+        let state = w.state().await;
+        assert_eq!((state.phase, state.held_back), (Phase::Held, share));
+        assert_eq!(state.unclear, errands(0..6), "{case}");
+        assert_eq!(state.shown.unwrap().unclear, state.unclear);
+
+        remind(&w.core, "Pay rent").await;
+        let writes = w.writes();
+        w.once().await;
+        w.answer(Answer::DeleteThem).await;
+        assert_eq!((w.phase().await, w.open().await), (Phase::Held, 9));
+        assert_eq!(w.writes(), writes, "{case}: there is nothing to delete");
+
+        w.answer(Answer::KeepAndRestore).await;
+        assert_eq!((w.phase().await, w.open().await), (Phase::Running, 9));
+        assert_eq!(w.nc.uids("tasks").len(), 3, "{case}: the rest syncs");
+        assert_eq!(w.state().await.held_back, share);
+        w.is_quiet(&case).await;
+
+        // Now it shows that they are gone.
+        w.unhide(share);
+        w.once().await;
+        let uids = w.nc.uids("tasks");
+        let sent = uids.iter().filter(|u| u.starts_with("engram-")).count();
+        assert_eq!((uids.len(), sent, w.open().await), (9, 7, 9), "{case}");
+        assert!(w.links().await.iter().all(|l| !l.keep), "{case}");
+        w.is_quiet(&case).await;
+    }
+}
+
+#[tokio::test]
+async fn a_kept_pair_that_is_found_is_a_pair_like_any_other() {
     let w = running(8).await;
-    w.hide_other();
+    w.hide(true);
     w.delete(6, false).await;
     w.once().await;
     w.answer(Answer::KeepAndRestore).await;
-    assert_eq!((w.phase().await, w.open().await), (Phase::Held, 8));
-    w.nc.remove_list("other");
+    assert_eq!(w.links().await.iter().filter(|l| l.keep).count(), 6);
+    for i in 0..5 {
+        w.put("tasks", i);
+    }
+    // One was moved to a list that is not ticked.
+    w.unhide(true);
+    w.nc.add_list("more", "More");
+    w.put("more", 5);
+    w.once().await;
+    assert!(w.links().await.iter().all(|l| !l.keep));
+    assert_eq!((w.open().await, w.nc.uids("tasks").len()), (8, 7));
+    w.is_quiet("found").await;
+    w.delete(5, false).await;
+    w.nc.delete("tasks", "u6");
+    w.once().await;
+    assert_eq!(w.phase().await, Phase::Held, "the word was not for these");
+    assert_eq!(w.shown().await.removed_here.len(), 6);
+}
+
+/// What a person removes in engram after the answer is no longer what was to be kept.
+#[tokio::test]
+async fn a_kept_reminder_can_still_be_removed() {
+    let w = running(8).await;
+    w.hide(false);
+    w.delete(6, false).await;
     w.once().await;
     w.answer(Answer::KeepAndRestore).await;
-    assert_eq!((w.open().await, w.nc.uids("tasks").len()), (8, 8));
+    w.delete(6, true).await;
+    w.once().await;
+    assert_eq!((w.phase().await, w.open().await), (Phase::Held, 2));
+    assert_eq!(w.state().await.unclear.len(), 6);
+    w.answer(Answer::KeepAndRestore).await;
+    assert_eq!((w.phase().await, w.open().await), (Phase::Running, 8));
+    w.delete(1, true).await;
+    w.unhide(false);
+    w.once().await;
+    assert_eq!((w.open().await, w.nc.uids("tasks").len()), (7, 7));
+    w.is_quiet("removed").await;
+}
+
+#[tokio::test]
+async fn keeping_lets_go_of_a_missing_list_that_nobody_can_clear_up() {
+    let w = running(1).await;
+    w.put("home", 9);
+    w.once().await;
+    w.hide(true);
+    w.nc.remove_list("home");
+    w.once().await;
+    assert_eq!(w.phase().await, Phase::Held);
+    assert_eq!(w.state().await.unclear, ["Errand 9"]);
+    w.answer(Answer::KeepAndRestore).await;
+    let state = w.state().await;
+    assert_eq!((state.phase, state.problem), (Phase::Running, None));
+    assert_eq!((w.account().await.lists.len(), w.open().await), (1, 2));
     w.is_quiet("kept").await;
+    w.unhide(true);
+    w.once().await;
+    assert_eq!((w.open().await, w.nc.uids("tasks").len()), (2, 2));
+    w.is_quiet("written again").await;
+}
+
+#[tokio::test]
+async fn delete_them_leaves_what_is_unclear() {
+    let w = running(9).await;
+    w.delete(6, true).await;
+    w.hide(true);
+    w.nc.delete("tasks", "u6");
+    w.nc.delete("tasks", "u7");
+    w.once().await;
+    let state = w.state().await;
+    assert_eq!((state.phase, &state.unclear), (Phase::Held, &errands(6..8)));
+    assert_eq!(state.shown.unwrap().removed_there.len(), 6);
+    w.answer(Answer::DeleteThem).await;
+    assert_eq!((w.phase().await, w.open().await), (Phase::Running, 3));
+    assert_eq!(w.nc.uids("tasks"), ["u8"]);
+    assert!(w.links().await.iter().all(|l| !l.keep));
+    w.is_quiet("deleted").await;
+}
+
+#[tokio::test]
+async fn a_kept_reminder_does_not_wait_for_a_list_that_went_missing_later() {
+    let w = running(0).await;
+    for i in 0..8 {
+        w.put("home", i);
+    }
+    w.once().await;
+    w.hide(true);
+    for i in 0..8 {
+        w.nc.delete("home", &format!("u{i}"));
+    }
+    w.once().await;
+    w.answer(Answer::KeepAndRestore).await;
+    w.nc.remove_list("home");
+    w.unhide(true);
+    w.once().await;
+    assert_eq!((w.phase().await, w.open().await), (Phase::Running, 8));
+    assert_eq!(w.nc.uids("tasks").len(), 8);
+    w.is_quiet("written again").await;
+}
+
+/// It was moved before it was removed, so its to-do changes with it.
+#[tokio::test]
+async fn keeping_after_a_restore_brings_a_reminder_back_as_it_was() {
+    let w = running(2).await;
+    w.move_in_engram("u0").await;
+    w.delete(1, true).await;
+    let mut run = w.core.store.todo_run().await.unwrap();
+    run.phase = "review".into();
+    w.core.store.save_todo_run(&run).await.unwrap();
+    w.once().await;
+    assert_eq!(w.shown().await.removed_there, ["Errand 0"]);
+    w.answer(Answer::KeepAndRestore).await;
+    assert_eq!((w.phase().await, w.open().await), (Phase::Running, 2));
+    w.is_quiet("kept").await;
+}
+
+/// Their to-dos are still there and repeat now, so they are no longer these reminders' own.
+#[tokio::test]
+async fn keeping_sends_out_again_what_repeats_in_nextcloud() {
+    let w = running(8).await;
+    for i in 0..6 {
+        let ics = w.nc.get("tasks", &format!("u{i}")).unwrap();
+        let ics = ics.replace("END:VTODO", "RRULE:FREQ=MONTHLY\r\nEND:VTODO");
+        w.nc.put("tasks", &format!("u{i}"), &ics);
+    }
+    w.once().await;
+    assert_eq!(w.phase().await, Phase::Held);
+    w.answer(Answer::KeepAndRestore).await;
+    assert_eq!((w.phase().await, w.open().await), (Phase::Running, 8));
+    assert_eq!(w.nc.uids("tasks").len(), 14);
+    w.is_quiet("kept").await;
+}
+
+#[tokio::test]
+async fn what_would_change_is_shown_where_the_sync_waits() {
+    let w = running(8).await;
+    w.delete(6, false).await;
+    w.tick("u7");
+    w.move_in_engram("u6").await;
+    w.once().await;
+    let state = w.state().await;
+    assert_eq!(state.phase, Phase::Held);
+    assert_eq!(state.changed_here, ["Errand 7"]);
+    assert_eq!(state.changed_there, ["Errand 6"]);
+    let shown = state.shown.unwrap();
+    assert_eq!(shown.changed_here, state.changed_here);
+    assert_eq!(shown.changed_there, state.changed_there);
+    assert_eq!(shown.removed_here.len(), 6, "a finished one is not removed");
+    // It ran before, so a further change need not be shown first.
+    w.tick("u6");
+    w.answer(Answer::DeleteThem).await;
+    assert_eq!((w.phase().await, w.open().await), (Phase::Running, 0));
+
+    let w = world().await;
+    let day = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:u1\r\nSUMMARY:Pay rent\r\n\
+               DUE;VALUE=DATE:20260901\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+    w.nc.put("tasks", "u1", day);
+    let note = remind(&w.core, "Pay rent").await;
+    let moved = w
+        .core
+        .edit_reminder(&note, AT + 3_600, "Europe/Berlin", None);
+    moved.await.unwrap();
+    w.once().await;
+    let state = w.state().await;
+    assert_eq!(state.phase, Phase::Preview);
+    assert_eq!(state.changed_there, ["Pay rent"], "it gains an hour");
+}
+
+#[tokio::test]
+async fn an_answer_after_a_restore_changes_only_what_was_shown() {
+    for in_engram in [false, true] {
+        for a in [Answer::Start, Answer::DeleteThem, Answer::KeepAndRestore] {
+            let case = format!("{a:?}, in engram: {in_engram}");
+            let w = running(4).await;
+            let mut run = w.core.store.todo_run().await.unwrap();
+            run.phase = "review".into();
+            w.core.store.save_todo_run(&run).await.unwrap();
+            w.nc.delete("tasks", "u0");
+            w.tick("u1");
+            w.once().await;
+            let older = w.state().await;
+            assert_eq!(older.changed_here, ["Errand 1"], "{case}");
+            if in_engram {
+                w.move_in_engram("u2").await;
+            } else {
+                w.tick("u2");
+            }
+            let writes = w.writes();
+            w.answer_to(a, &older.digest).await;
+            assert_eq!((w.phase().await, w.open().await), (Phase::Review, 4));
+            assert_eq!(w.writes(), writes, "{case}");
+            let now = w.state().await;
+            assert_ne!(now.digest, older.digest, "{case}");
+            assert_eq!(now.changed_here.len() + now.changed_there.len(), 2);
+            w.answer(a).await;
+            let left = 2 - usize::from(!in_engram) + usize::from(a == Answer::KeepAndRestore);
+            assert_eq!(
+                (w.phase().await, w.open().await),
+                (Phase::Running, left),
+                "{case}"
+            );
+            w.is_quiet(&case).await;
+        }
+    }
 }
 
 /// A deletion that was not to be seen when the list was shown is not covered by the answer.
@@ -1183,6 +1453,16 @@ async fn an_answer_does_not_cover_a_pair_that_could_not_be_placed() {
     w.answer(Answer::DeleteThem).await;
     assert_eq!((w.phase().await, w.open().await), (Phase::Held, 8));
     assert_eq!(w.shown().await.removed_here.len(), 6);
+
+    // To keep them is meant either way.
+    let w = running(8).await;
+    w.hide(true);
+    w.delete(6, false).await;
+    w.once().await;
+    w.unhide(true);
+    w.answer(Answer::KeepAndRestore).await;
+    assert_eq!((w.phase().await, w.open().await), (Phase::Running, 8));
+    assert_eq!(w.nc.uids("tasks").len(), 8);
 }
 
 /// Reminders put aside while their note is read again hide a deletion too.
@@ -1203,7 +1483,9 @@ async fn reminders_that_are_put_aside_count_for_the_brake() {
     assert_eq!(w.core.store.forget_derived_rows(&corpus).await.unwrap(), 8);
     w.once().await;
     assert_eq!((w.phase().await, w.open().await), (Phase::Held, 0));
-    assert!(!w.state().await.held_back, "no list is to blame");
+    let state = w.state().await;
+    assert!(!state.held_back, "no list is to blame");
+    assert_eq!(state.unclear.len(), 8);
 }
 
 #[tokio::test]

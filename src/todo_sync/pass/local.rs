@@ -260,5 +260,6 @@ pub(super) fn unstored(account: &str, uid: String, moment_id: &str, artifact_id:
         edited: 0,
         dropped: None,
         refused: None,
+        keep: false,
     }
 }

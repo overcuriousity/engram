@@ -9,6 +9,7 @@ mod tests;
 
 use chrono_tz::Tz;
 
+use super::ical::Change;
 use super::merge::{Here, Verdict};
 use super::{Account, Side};
 use crate::core::Core;
@@ -28,7 +29,8 @@ pub struct Settings<'a> {
 /// What a pass is going to do. Nothing of it has happened yet.
 pub struct Plan {
     pub steps: Vec<Step>,
-    /// The open pairs, which a caller measures the removals against.
+    /// The open pairs, which a caller measures the removals against. Without the kept ones, none of
+    /// which can become a removal.
     pub linked_open: usize,
     /// Ticked lists Nextcloud no longer has. What was in them is planned as deleted, and `apply`
     /// ends no pair while one is named here: the caller empties it on a person's word.
@@ -42,12 +44,15 @@ pub struct Plan {
 
 pub struct Unplaced {
     pub uid: String,
+    pub title: String,
     /// Where the to-do was.
     pub list: String,
     /// The reminder was removed in engram, so it is the to-do that may go.
     pub there: bool,
     /// A list could not be searched for it.
     pub unsearched: bool,
+    /// A person has said that the reminder stays, whatever became of the to-do.
+    pub kept: bool,
 }
 
 pub enum Step {
@@ -72,9 +77,16 @@ pub struct Export {
     link: Link,
     /// The UID it had, where it goes out again under another one.
     renews: Option<String>,
-    /// It may have been written before, in a pass that did not hear of it.
-    retry: bool,
+    twin: Twin,
     local: Local,
+}
+
+/// Where a to-do under the UID it had has to be ruled out before a reminder goes out.
+#[derive(Clone, Copy, PartialEq)]
+enum Twin {
+    Nowhere,
+    Ticked,
+    Everywhere,
 }
 
 pub struct Pair {
@@ -111,6 +123,17 @@ impl Pair {
     /// Removed in engram, and there again because Nextcloud changed it.
     fn comes_back(&self) -> bool {
         self.here == Here::Removed && matches!(self.verdict, Verdict::Write { .. })
+    }
+
+    /// Whether something is written on this side that both keep.
+    fn changes(&self, in_engram: bool) -> bool {
+        match &self.verdict {
+            Verdict::Write { here, .. } if in_engram => {
+                *here != Change::default() && !self.comes_back()
+            }
+            Verdict::Write { there, .. } => *there != Change::default(),
+            _ => false,
+        }
     }
 
     /// What it is called in engram.
@@ -161,6 +184,26 @@ impl Plan {
             _ => None,
         });
         new.chain(back).collect()
+    }
+
+    /// The pairs that stay and are written to on one side, a done mark included.
+    fn changed(&self, in_engram: bool) -> impl Iterator<Item = &Pair> {
+        self.pairs().filter(move |p| p.changes(in_engram))
+    }
+
+    pub fn changed_here(&self) -> Vec<&str> {
+        self.changed(true).map(Pair::title).collect()
+    }
+
+    pub fn changed_there(&self) -> Vec<&str> {
+        self.changed(false).map(Pair::title).collect()
+    }
+
+    /// What names each change in the next plan too, on both sides.
+    pub fn changes(&self) -> Vec<String> {
+        let here = self.changed(true).map(|p| format!("here {}", p.link.uid));
+        let there = self.changed(false).map(|p| format!("there {}", p.link.uid));
+        here.chain(there).collect()
     }
 
     pub fn added_there(&self) -> Vec<&str> {

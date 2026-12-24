@@ -61,6 +61,9 @@ pub struct Link {
     pub dropped: Option<String>,
     /// What Nextcloud would not take, so that it is not asked again for the same.
     pub refused: Option<Side>,
+    /// A person's word that the reminder stays, should its to-do turn out to be gone. Set by
+    /// `keep_todo_link`, and over once the to-do is found or written again.
+    pub keep: bool,
 }
 
 impl Link {
@@ -86,6 +89,7 @@ struct LinkRow {
     edited: i64,
     dropped: Option<String>,
     refused: Option<String>,
+    keep: i64,
 }
 
 macro_rules! link_rows {
@@ -93,7 +97,7 @@ macro_rules! link_rows {
         sqlx::query_as!(
             LinkRow,
             "SELECT uid, account, moment_id, artifact_id, list, href, etag, state, made_there,
-                    base, note_text, edited, dropped, refused
+                    base, note_text, edited, dropped, refused, keep
                FROM todo_links "
                 + $($rest)+
         )
@@ -125,6 +129,7 @@ fn link_of(r: LinkRow) -> Result<Link> {
         edited: r.edited,
         dropped: r.dropped,
         refused: r.refused.as_deref().map(side_of).transpose()?,
+        keep: r.keep != 0,
     })
 }
 
@@ -400,8 +405,8 @@ pub(super) async fn save_on(
     let refused = l.refused.as_ref().map(json_of).transpose()?;
     sqlx::query!(
         "INSERT INTO todo_links (uid, account, moment_id, artifact_id, list, href, etag, state,
-                                 made_there, base, note_text, edited, dropped, refused)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                 made_there, base, note_text, edited, dropped, refused, keep)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (account, uid) DO UPDATE SET
            dropped = CASE WHEN moment_id = excluded.moment_id
                           THEN COALESCE(dropped, excluded.dropped)
@@ -410,7 +415,7 @@ pub(super) async fn save_on(
            list = excluded.list, href = excluded.href, etag = excluded.etag,
            state = excluded.state, made_there = excluded.made_there, base = excluded.base,
            note_text = excluded.note_text, edited = MAX(edited - ?, 0),
-           refused = excluded.refused",
+           refused = excluded.refused, keep = excluded.keep",
         &l.uid,
         &l.account,
         &l.moment_id,
@@ -425,6 +430,7 @@ pub(super) async fn save_on(
         l.edited,
         &l.dropped,
         refused,
+        l.keep,
         settled
     )
     .execute(&mut *conn)
@@ -461,6 +467,17 @@ impl Store {
     pub async fn settle_todo_link(&self, l: &Link) -> Result<()> {
         let mut conn = self.pool.acquire().await?;
         save_on(&mut conn, l, l.edited).await
+    }
+
+    pub async fn keep_todo_link(&self, account: &str, uid: &str) -> Result<()> {
+        sqlx::query!(
+            "UPDATE todo_links SET keep = 1 WHERE account = ? AND uid = ?",
+            account,
+            uid
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// `settle_todo_link` under a UID of its own, in place of the link that had `old`.
@@ -907,6 +924,7 @@ pub(crate) mod tests {
             edited: 0,
             dropped: None,
             refused: None,
+            keep: false,
         }
     }
 

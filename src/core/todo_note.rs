@@ -229,6 +229,7 @@ mod tests {
             edited: 0,
             dropped: None,
             refused: None,
+            keep: false,
         }
     }
 
