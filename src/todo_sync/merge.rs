@@ -5,8 +5,8 @@ use super::Side;
 use super::ical::Change;
 
 /// The reminder as engram has it now; `all_day` is not read, a moved due is a timed one. For a note
-/// written in engram the caller passes `base.description`, and the note's current opening only when
-/// a person edited it since the pair was last compared.
+/// written in engram the caller passes `base.description`, and the note's current opening only where
+/// a person edited it since the last comparison and Nextcloud still has the one engram sent.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Here {
     Open(Side),

@@ -1471,6 +1471,83 @@ async fn equal_ones_are_linked_and_not_doubled() {
 }
 
 #[tokio::test]
+async fn a_description_only_nextcloud_has_outlives_every_edit_here() {
+    for (linked, retitled) in [(true, true), (true, false), (false, true), (false, false)] {
+        let case = format!("linked: {linked}, retitled: {retitled}");
+        let w = world().await;
+        let (m, uid) = if linked {
+            let m = w.written("Dentist", None).await;
+            let lines = [
+                "SUMMARY:Dentist",
+                "DUE:20260901T070000Z",
+                "DESCRIPTION:door code 1234",
+            ];
+            w.put("u1", &lines);
+            (m, "u1".to_owned())
+        } else {
+            let (m, uid) = w.sent("Dentist", None).await;
+            let more = format!("{}\nbring passport", w.there(&uid).description);
+            w.change(&uid, description(&more));
+            (m, uid)
+        };
+        w.pass().await;
+        let theirs = w.there(&uid).description;
+        w.is_quiet(&case).await;
+        for n in 1..=2 {
+            let name = format!("Dentist {n}");
+            if retitled {
+                w.retitle(&m.artifact_id, &name).await;
+            } else {
+                w.write_text(&m.artifact_id, &format!("{name}\n\nmore"))
+                    .await;
+            }
+            w.pass().await;
+            let there = w.there(&uid);
+            assert_eq!(there.description, theirs, "{case}");
+            assert_eq!(there.title == name, retitled, "{case}");
+            assert_eq!(w.link().await.edited, 0, "{case}");
+            w.is_quiet(&case).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_opening_nobody_touched_there_follows_the_note() {
+    let w = world().await;
+    let (m, uid) = w.sent("Pay rent", None).await;
+    let follows = async |opening: &str| {
+        let sent = w.there(&uid).description;
+        assert_eq!(sent.lines().next(), Some(opening));
+        w.is_quiet(opening).await;
+    };
+    w.write_text(&m.artifact_id, "by card\n\nmore").await;
+    w.pass().await;
+    follows("by card").await;
+    w.change(&uid, title("Rent!"));
+    w.pass().await;
+    w.write_text(&m.artifact_id, "by cheque\n\nmore").await;
+    // Written, and nobody told engram.
+    w.nc.drop_answer_after_write();
+    assert!(w.try_pass().await.is_err());
+    w.pass().await;
+    follows("by cheque").await;
+    w.write_text(&m.artifact_id, "in cash\n\nmore").await;
+    w.pass().await;
+    follows("in cash").await;
+    // Removed and restored, it goes out as a new entry with an opening of its own.
+    w.core.trash_artifact(&m.artifact_id).await.unwrap();
+    w.pass().await;
+    w.core.restore_artifact(&m.artifact_id).await.unwrap();
+    w.pass().await;
+    w.write_text(&m.artifact_id, "by card again\n\nmore").await;
+    w.pass().await;
+    let uids = w.nc.uids("tasks");
+    assert_eq!(uids.len(), 1);
+    let sent = w.there(&uids[0]).description;
+    assert_eq!(sent.lines().next(), Some("by card again"));
+}
+
+#[tokio::test]
 async fn a_lost_link_is_found_by_its_uid() {
     let w = world().await;
     let (m, uid) = w.sent("Pay rent", None).await;

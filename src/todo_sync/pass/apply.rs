@@ -352,6 +352,16 @@ impl Applier<'_> {
             }
         }
 
+        // The opening engram sent last, by this pass or by one that was stopped before it said so.
+        if let Here::Open(h) | Here::Done(h) = &p.here
+            && !p.local.is_own()
+            && !refused
+            && link.note_text.as_ref() == Some(&old.description)
+            && base.description == h.description
+        {
+            link.note_text = Some(base.description.clone());
+        }
+
         // Of a hidden note only the done mark was compared; an edit of it is still owed.
         let hidden = p.here == Here::Hidden;
         // A name given in engram goes into the first line of the to-do's note too.

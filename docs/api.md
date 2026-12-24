@@ -238,7 +238,8 @@ the same title and time on both sides is linked, not doubled.
   it. engram's upkeep does not rewrite or merge it, and may hide it only once it is done.
 - A reminder on a note written in engram goes out with the note's title, its opening as the
   description and, where `server.public_url` is set, a link to it. A title changed in Nextcloud
-  becomes the reminder's title; a description changed there is not taken over.
+  becomes the reminder's title; a description changed there is not taken over. An edit in engram
+  sends a new description only while the one in Nextcloud is still exactly what engram sent last.
 - A to-do with a day and no time is due at 09:00 in engram. A snooze moves the due time in
   Nextcloud.
 - The same thing changed on both sides between two passes: Nextcloud wins, except that done

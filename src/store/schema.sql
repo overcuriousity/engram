@@ -1004,7 +1004,7 @@ CREATE TABLE IF NOT EXISTS todo_links (
   made_there  INTEGER NOT NULL,
   -- `todo_sync::Side` as JSON, as last synced.
   base        TEXT NOT NULL,
-  -- With `made_there`: the note as the sync last wrote it.
+  -- With `made_there`: the note as the sync last wrote it; else the description engram last sent.
   note_text   TEXT,
   -- How often a person changed the note's title or text since.
   edited      INTEGER NOT NULL DEFAULT 0,

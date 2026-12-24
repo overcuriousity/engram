@@ -131,7 +131,11 @@ impl Local {
         let (title, description) = if note.own {
             self.own_words(note)
         } else if self.link.edited > 0 {
-            self.shown(m, note, public_url)
+            let (title, opening) = self.shown(m, note, public_url);
+            // Only over its own words: whatever else is there, engram never showed to anybody.
+            let theirs = &self.link.base.description;
+            let is_ours = self.link.note_text.as_ref() == Some(theirs);
+            (title, if is_ours { opening } else { theirs.clone() })
         } else {
             // Whatever a model called it since, or Nextcloud put in place of the opening.
             let base = &self.link.base;

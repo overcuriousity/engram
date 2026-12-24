@@ -706,6 +706,9 @@ impl Planner<'_> {
         link.href = String::new();
         link.etag = None;
         link.made_there = local.is_own();
+        if !local.is_own() {
+            link.note_text = Some(side.description.clone());
+        }
         link.base = side;
         link.refused = None;
         link.keep = false;
