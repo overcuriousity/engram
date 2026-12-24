@@ -922,6 +922,11 @@ mod tests {
                     .unwrap();
 
                 let n = note(&core, &l).await;
+                if todo_is_newer && !same {
+                    // The older of two never replaces the newer.
+                    both_visible(&core, &l, &ordinary).await;
+                    continue;
+                }
                 assert_eq!(
                     n.superseded_by.as_deref(),
                     Some(ordinary.as_str()),
@@ -960,6 +965,34 @@ mod tests {
                 core.store.get_pair(pair).await.unwrap().state,
                 PairState::NoConflict
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_finished_todo_that_says_more_stays() {
+        for sweep in [true, false] {
+            let mut core = test_core().await;
+            let (l, ordinary, pair) = beside_an_equal_note(&core).await;
+            core.rewrite_todo_note(&l, "Water the 12 plants", "")
+                .await
+                .unwrap();
+            drain(&core).await;
+            assert!(core.complete_moment(&l.moment_id).await.unwrap());
+            crate::jobs::dedupe::tests::deciding(&mut core, "duplicate", 0.99);
+            if sweep {
+                near_identical(&core, pair).await;
+                crate::jobs::consolidate::run(&core).await.unwrap();
+            } else {
+                core.pair_synthesizer =
+                    Some(Arc::new(crate::infer::fake::ScriptedCompleter::new(vec![])));
+                crate::jobs::dedupe::run(&core, &pair.to_string())
+                    .await
+                    .unwrap();
+            }
+            both_visible(&core, &l, &ordinary).await;
+            let p = core.store.get_pair(pair).await.unwrap();
+            assert_eq!(p.state, PairState::NoConflict);
+            assert!(!p.synthesis_asked, "its text goes into no merge");
         }
     }
 

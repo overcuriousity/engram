@@ -65,8 +65,26 @@ pub(crate) const TAKEN_BACK_OLD: &str =
 /// The reason on a pair left because the base's pick would have hidden a note a person marked.
 pub(crate) const PROTECTED: &str = "protected";
 
-/// The reason on a pair left because the base's pick would have kept a to-do's note for another.
-pub(crate) const TODO: &str = "a to-do's note stands for no other note; both stay as they are";
+/// The reason on a pair left because a to-do's note would have been kept for another, merged, or
+/// hidden with something only it says.
+pub(crate) const TODO: &str = "one of these is a to-do's note; both stay as they are";
+
+/// Whether hiding `hidden` behind `kept` loses no command, name or number: the checks a rewrite is
+/// held to. Prose is the judge's.
+pub(crate) fn covers(kept: &Chunk, hidden: &Chunk) -> bool {
+    use crate::infer::verify::{missing_machine_literals, missing_numbers};
+    let says = |c: &Chunk| {
+        let mut s = c.title.clone().unwrap_or_default();
+        for part in std::iter::once(&c.text).chain(&c.caveats) {
+            s.push('\n');
+            s.push_str(part);
+        }
+        s
+    };
+    let (kept, all) = (says(kept), says(hidden));
+    missing_machine_literals(&all, &[], &kept).is_empty()
+        && missing_numbers(&all, &[], &kept).is_empty()
+}
 
 /// What finished reminders say about which of two notes gives way, before any judging.
 pub(crate) enum Side {
@@ -82,6 +100,29 @@ pub(crate) enum Side {
         kept: String,
         todo: bool,
     },
+}
+
+impl Side {
+    /// The notes to hide and to keep where the two were found to say the same.
+    pub(crate) async fn of_a_duplicate(&self, core: &Core) -> Result<Option<(&str, &str)>> {
+        let Side::GivesWay { hidden, kept, .. } = self else {
+            return Ok(None);
+        };
+        let covered = covers(
+            &core.store.get_artifact(kept).await?,
+            &core.store.get_artifact(hidden).await?,
+        );
+        Ok(covered.then_some((hidden, kept)))
+    }
+
+    /// Whether the pair is no model's to merge.
+    pub(crate) async fn bars_a_merge(&self, core: &Core) -> Result<bool> {
+        Ok(match self {
+            Side::AsJudged => false,
+            Side::Waits | Side::GivesWay { todo: true, .. } => true,
+            Side::GivesWay { .. } => self.of_a_duplicate(core).await?.is_some(),
+        })
+    }
 }
 
 pub(crate) async fn side_of(core: &Core, a: &str, b: &str) -> Result<Side> {
@@ -356,7 +397,7 @@ pub async fn run(core: &Core, pair_id: &str) -> Result<()> {
     } else if d.band == Band::Act
         && d.pick == "duplicate"
         && core.pair_synthesizer.is_none()
-        && matches!(side, Side::AsJudged)
+        && !side.bars_a_merge(core).await?
     {
         judging::demote_to_leave(core, d, "no_writer").await?
     } else {
@@ -374,34 +415,36 @@ pub(crate) async fn carry_out(
     decision_id: &str,
 ) -> Result<Vec<String>> {
     let by = DecidedBy::Model;
-    match side_of(core, &pair.a_id, &pair.b_id).await? {
-        Side::AsJudged => {}
+    let side = side_of(core, &pair.a_id, &pair.b_id).await?;
+    if matches!(side, Side::Waits) {
         // Opened again since it was asked: put back, to be asked once it is finished.
-        Side::Waits => {
-            core.store
-                .set_decision_reason(decision_id, "changed")
-                .await?;
+        core.store
+            .set_decision_reason(decision_id, "changed")
+            .await?;
+        return Ok(vec![]);
+    }
+    if pick == "duplicate"
+        && let Some((hidden, kept)) = side.of_a_duplicate(core).await?
+    {
+        if core.store.get_artifact(hidden).await?.protected {
+            leave_both(core, pair, PROTECTED, by).await?;
             return Ok(vec![]);
         }
-        Side::GivesWay { hidden, kept, todo } => {
-            // The judged direction and the finished reminder agree, or there is no direction.
-            let goes = match pick {
-                "duplicate" => true,
-                "a_replaces_b" | "keep_a" => hidden == pair.b_id,
-                "b_replaces_a" | "keep_b" => hidden == pair.a_id,
-                _ => false,
-            };
-            if goes {
-                if core.store.get_artifact(&hidden).await?.protected {
-                    leave_both(core, pair, PROTECTED, by).await?;
-                    return Ok(vec![]);
-                }
-                return replace(core, pair, &hidden, &kept, decision_id).await;
-            }
-            if todo && !matches!(pick, "distinct" | "conflict") {
-                leave_both(core, pair, TODO, by).await?;
-                return Ok(vec![]);
-            }
+        return replace(core, pair, hidden, kept, decision_id).await;
+    }
+    if let Side::GivesWay {
+        hidden, todo: true, ..
+    } = &side
+    {
+        let stays = match pick {
+            "a_replaces_b" | "keep_a" => *hidden == pair.a_id,
+            "b_replaces_a" | "keep_b" => *hidden == pair.b_id,
+            "distinct" | "conflict" => false,
+            _ => true,
+        };
+        if stays {
+            leave_both(core, pair, TODO, by).await?;
+            return Ok(vec![]);
         }
     }
     if hides_a_protected(core, pair, pick).await? {
@@ -2919,15 +2962,42 @@ pub(crate) mod tests {
         );
     }
 
-    /// Two notes of one captured text each, their pair queued; `finished` had their last reminder
+    /// One reminder on the note, ticked off: the last one retires its source.
+    pub(crate) async fn finish(core: &Core, artifact: &str) -> String {
+        use crate::store::moments::{Kind as Moment, NewMoment, Source};
+        let id = core
+            .store
+            .insert_moment(&NewMoment {
+                artifact_id: artifact.to_string(),
+                kind: Moment::Due,
+                at: None,
+                tz: "UTC".into(),
+                rule: None,
+                source: Source::Classified,
+                span: None,
+                series_id: None,
+            })
+            .await
+            .unwrap();
+        assert!(core.complete_moment(&id).await.unwrap());
+        id
+    }
+
+    const SAME: [&str; 2] = [
+        "engram needs Rust 1.30.0 to build.",
+        "To build engram, Rust 1.30.0 is needed.",
+    ];
+
+    /// Two notes of one captured text each, their pair queued; `finished` had their reminder
     /// ticked off. The second is the newer one.
-    async fn two_captures(core: &Core, finished: [bool; 2]) -> ([String; 2], i64) {
-        let rows = [
-            ("engram needs Rust 1.21.4 to build.", [1.0, 0.0]),
-            ("engram needs Rust 1.30.0 to build.", [0.93, 0.37]),
-        ];
+    async fn two_captures(
+        core: &Core,
+        texts: [&str; 2],
+        finished: [bool; 2],
+    ) -> ([String; 2], i64) {
         let mut ids = Vec::new();
-        for (i, (text, v)) in rows.into_iter().enumerate() {
+        for (i, text) in texts.into_iter().enumerate() {
+            let v = [[1.0, 0.0], [0.93, 0.37]][i];
             let id = crate::jobs::consolidate::tests::seed_rows(core, text, &[(None, text, v)])
                 .await
                 .remove(0);
@@ -2937,8 +3007,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             if finished[i] {
-                let cid = core.store.get_artifact(&id).await.unwrap().corpus_id;
-                core.store.retire_corpus(&cid.unwrap(), 1).await.unwrap();
+                finish(core, &id).await;
             }
             ids.push(id);
         }
@@ -2959,7 +3028,7 @@ pub(crate) mod tests {
         for done in [0, 1] {
             let mut core = test_core().await;
             deciding(&mut core, "duplicate", 0.95);
-            let (ids, pair) = two_captures(&core, [done == 0, done == 1]).await;
+            let (ids, pair) = two_captures(&core, SAME, [done == 0, done == 1]).await;
             // The mark is on the note that stays, which nothing touches.
             core.store
                 .set_protected(&ids[1 - done], true)
@@ -2991,7 +3060,7 @@ pub(crate) mod tests {
             let mut core = test_core().await;
             core.pair_synthesizer = Some(Arc::new(ScriptedCompleter::new(vec![])));
             deciding(&mut core, "duplicate", 0.95);
-            let (_, pair) = two_captures(&core, [finished; 2]).await;
+            let (_, pair) = two_captures(&core, SAME, [finished; 2]).await;
             run(&core, &pair.to_string()).await.unwrap();
             assert!(core.store.get_pair(pair).await.unwrap().synthesis_asked);
         }
@@ -3000,7 +3069,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_finished_note_that_is_the_newer_statement_still_replaces_the_older() {
         let mut core = test_core().await;
-        let (ids, pair) = two_captures(&core, [false, true]).await;
+        let (ids, pair) = two_captures(&core, SAME, [false, true]).await;
         let pick = hides(&core, pair, &ids[0]).await;
         deciding(&mut core, pick, 0.95);
         run(&core, &pair.to_string()).await.unwrap();
@@ -3011,15 +3080,156 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_finished_note_judged_outdated_is_hidden_though_it_is_the_newer() {
+    async fn a_finished_note_that_is_the_newer_is_not_replaced_by_the_older() {
         let mut core = test_core().await;
-        let (ids, pair) = two_captures(&core, [false, true]).await;
+        let (ids, pair) = two_captures(&core, SAME, [false, true]).await;
         let pick = hides(&core, pair, &ids[1]).await;
         deciding(&mut core, pick, 0.95);
         run(&core, &pair.to_string()).await.unwrap();
+        for id in &ids {
+            assert!(core.store.get_artifact(id).await.unwrap().in_results());
+        }
         assert_eq!(
-            superseded_by(&core, &ids[1]).await.as_deref(),
-            Some(ids[0].as_str())
+            core.store.get_pair(pair).await.unwrap().state,
+            PairState::Contradiction
+        );
+    }
+
+    #[tokio::test]
+    async fn a_finished_note_that_says_more_goes_the_way_of_any_duplicate() {
+        // A number, a command.
+        for more in [
+            "engram needs Rust 1.30.0 to build, and 16 GB.",
+            "engram needs Rust 1.30.0 to build: `cargo build --release`.",
+        ] {
+            for done in [0, 1] {
+                let mut texts = [SAME[0]; 2];
+                texts[done] = more;
+                let mut core = test_core().await;
+                core.pair_synthesizer = Some(Arc::new(ScriptedCompleter::new(vec![])));
+                deciding(&mut core, "duplicate", 0.95);
+                let (ids, pair) = two_captures(&core, texts, [done == 0, done == 1]).await;
+                run(&core, &pair.to_string()).await.unwrap();
+                for id in &ids {
+                    assert!(core.store.get_artifact(id).await.unwrap().in_results());
+                }
+                assert!(core.store.get_pair(pair).await.unwrap().synthesis_asked);
+                // The writer is reached, not sent round again.
+                let _ = crate::jobs::merge_unit::run(&core, &pair.to_string()).await;
+                assert!(core.store.get_pair(pair).await.unwrap().synthesis_asked);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn another_note_of_the_same_capture_is_not_finished() {
+        let mut core = test_core().await;
+        core.pair_synthesizer = Some(Arc::new(ScriptedCompleter::new(vec![])));
+        deciding(&mut core, "duplicate", 0.95);
+        let two = crate::jobs::consolidate::tests::seed_rows(
+            &core,
+            "one capture",
+            &[
+                (None, "Order the part.", [0.0, 1.0]),
+                (None, SAME[0], [1.0, 0.0]),
+            ],
+        )
+        .await;
+        finish(&core, &two[0]).await;
+        let other = crate::jobs::consolidate::tests::seed_rows(
+            &core,
+            "another",
+            &[(None, SAME[1], [0.93, 0.37])],
+        )
+        .await
+        .remove(0);
+        let pair = queue_pair(&core, &two[1], &other).await;
+        run(&core, &pair.to_string()).await.unwrap();
+        assert!(core.store.get_artifact(&two[1]).await.unwrap().in_results());
+        assert!(core.store.get_pair(pair).await.unwrap().synthesis_asked);
+    }
+
+    #[tokio::test]
+    async fn opening_one_again_shows_every_note_of_its_source_hidden_since() {
+        let mut core = test_core().await;
+        let texts = ["Order the part.", "Call the workshop.", "Pay the bill."];
+        let rows: Vec<_> = texts.iter().map(|t| (None, *t, [1.0, 0.0])).collect();
+        let mine = crate::jobs::consolidate::tests::seed_rows(&core, "a capture", &rows).await;
+        let theirs = crate::jobs::consolidate::tests::seed_rows(&core, "others", &rows).await;
+        // The third goes while a reminder is still open.
+        let replaced = queue_pair(&core, &mine[2], &theirs[2]).await;
+        let pick = hides(&core, replaced, &mine[2]).await;
+        deciding(&mut core, pick, 0.95);
+        run(&core, &replaced.to_string()).await.unwrap();
+        sqlx::query!("UPDATE corpus_actions SET at = at - 60")
+            .execute(&core.store.pool)
+            .await
+            .unwrap();
+
+        let first = finish(&core, &mine[0]).await;
+        finish(&core, &mine[1]).await;
+        deciding(&mut core, "duplicate", 0.95);
+        for i in [0, 1] {
+            let pair = queue_pair(&core, &mine[i], &theirs[i]).await;
+            run(&core, &pair.to_string()).await.unwrap();
+        }
+        for id in &mine {
+            assert!(!core.store.get_artifact(id).await.unwrap().in_results());
+        }
+
+        core.uncomplete_moment(&first).await.unwrap();
+        for id in &mine[..2] {
+            assert!(core.store.get_artifact(id).await.unwrap().in_results());
+            assert!(
+                core.store
+                    .open_action_on(id, Kind::Supersede)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(
+            !core
+                .store
+                .get_artifact(&mine[2])
+                .await
+                .unwrap()
+                .in_results(),
+            "hidden before, so not for being finished"
+        );
+    }
+
+    #[tokio::test]
+    async fn opening_one_again_leaves_what_a_person_hid_of_its_source() {
+        let core = test_core().await;
+        let rows = [
+            (None, "Order the part.", [1.0, 0.0]),
+            (None, "Call the workshop.", [1.0, 0.0]),
+        ];
+        let mine = crate::jobs::consolidate::tests::seed_rows(&core, "a capture", &rows).await;
+        let theirs = crate::jobs::consolidate::tests::seed_rows(&core, "others", &rows).await;
+        let first = finish(&core, &mine[0]).await;
+        let id = queue_pair(&core, &mine[1], &theirs[1]).await;
+        let pair = core.store.get_pair(id).await.unwrap();
+        core.supersede_with(
+            &mine[1],
+            &theirs[1],
+            Some(decided(
+                action(Kind::Supersede, &pair, &mine[1], Some(&theirs[1]), None),
+                DecidedBy::Operator,
+                None,
+            )),
+        )
+        .await
+        .unwrap();
+        core.uncomplete_moment(&first).await.unwrap();
+        assert!(
+            !core
+                .store
+                .get_artifact(&mine[1])
+                .await
+                .unwrap()
+                .in_results()
         );
     }
 
@@ -3028,7 +3238,7 @@ pub(crate) mod tests {
         for marked in [true, false] {
             let mut core = test_core().await;
             deciding(&mut core, "duplicate", 0.95);
-            let (ids, pair) = two_captures(&core, [true, false]).await;
+            let (ids, pair) = two_captures(&core, SAME, [true, false]).await;
             if marked {
                 core.store.set_protected(&ids[0], true).await.unwrap();
             } else {
@@ -3050,7 +3260,7 @@ pub(crate) mod tests {
         let mut core = test_core().await;
         core.pair_synthesizer = Some(Arc::new(ScriptedCompleter::new(vec![])));
         deciding(&mut core, "duplicate", 0.95);
-        let (ids, pair) = two_captures(&core, [true, false]).await;
+        let (ids, pair) = two_captures(&core, SAME, [true, false]).await;
         core.store
             .insert_moment(&NewMoment {
                 artifact_id: ids[0].clone(),
@@ -3074,12 +3284,11 @@ pub(crate) mod tests {
         let mut core = test_core().await;
         core.pair_synthesizer = Some(Arc::new(ScriptedCompleter::new(vec![])));
         deciding(&mut core, "duplicate", 0.95);
-        let (ids, pair) = two_captures(&core, [false, false]).await;
+        let (ids, pair) = two_captures(&core, SAME, [false, false]).await;
         run(&core, &pair.to_string()).await.unwrap();
         assert!(core.store.get_pair(pair).await.unwrap().synthesis_asked);
 
-        let cid = core.store.get_artifact(&ids[0]).await.unwrap().corpus_id;
-        core.store.retire_corpus(&cid.unwrap(), 1).await.unwrap();
+        finish(&core, &ids[0]).await;
         crate::jobs::merge_unit::run(&core, &pair.to_string())
             .await
             .unwrap();
@@ -3098,7 +3307,7 @@ pub(crate) mod tests {
         for pick in ["duplicate", "vacuous"] {
             let mut core = test_core().await;
             deciding(&mut core, pick, 0.95);
-            let (ids, pair) = two_captures(&core, [false, false]).await;
+            let (ids, pair) = two_captures(&core, SAME, [false, false]).await;
             let moment = core
                 .store
                 .insert_moment(&NewMoment {

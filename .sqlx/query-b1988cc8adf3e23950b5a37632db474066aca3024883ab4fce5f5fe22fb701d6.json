@@ -1,0 +1,28 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT c.origin = ?1 AS \"todo!: bool\",\n                      c.retired_at IS NOT NULL\n                      AND EXISTS (SELECT 1 FROM moments d\n                                   WHERE d.artifact_id = a.id AND d.kind = 'due'\n                                     AND d.done_at IS NOT NULL)\n                      AND NOT EXISTS (\n                          SELECT 1 FROM moments m JOIN artifacts h ON h.id = m.artifact_id\n                           WHERE m.kind = 'due' AND m.done_at IS NULL\n                             AND (m.artifact_id = a.id\n                                  OR COALESCE(m.origin_corpus_id, h.corpus_id) = c.id)\n                      ) AS \"finished!: bool\"\n                 FROM artifacts a JOIN corpora c ON c.id = a.corpus_id\n                WHERE a.id = ?2",
+  "describe": {
+    "columns": [
+      {
+        "name": "todo!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "finished!: bool",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "b1988cc8adf3e23950b5a37632db474066aca3024883ab4fce5f5fe22fb701d6"
+}

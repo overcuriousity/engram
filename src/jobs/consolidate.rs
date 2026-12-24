@@ -3,7 +3,7 @@
 
 use crate::core::Core;
 use crate::error::{Error, Result};
-use crate::jobs::dedupe::{Side, side_of};
+use crate::jobs::dedupe::{Side, covers, side_of};
 use crate::store::artifacts::Chunk;
 use crate::store::jobs::Stage;
 use std::collections::{HashMap, HashSet};
@@ -48,11 +48,18 @@ impl Clusters {
 }
 
 /// Newest by capture time, id as tie-break: the most re-captured thing is a document since updated.
-/// One whose reminder is finished only where all are.
+/// Not one whose reminder is finished, where another says all it does.
 fn keeper<'a>(members: &'a [Chunk], finished: &HashSet<String>) -> Option<&'a Chunk> {
+    let newest = |c: &&Chunk| (c.created_at, c.id.clone());
+    let keep = members.iter().max_by_key(newest)?;
+    if !finished.contains(&keep.id) {
+        return Some(keep);
+    }
     members
         .iter()
-        .max_by_key(|c| (!finished.contains(&c.id), c.created_at, c.id.as_str()))
+        .filter(|c| !finished.contains(&c.id) && covers(c, keep))
+        .max_by_key(newest)
+        .or(Some(keep))
 }
 
 /// How a pair this pass closed on similarity alone begins its detail; no judge ruled on it.
@@ -277,6 +284,10 @@ pub async fn run(core: &Core) -> Result<Outcome> {
         };
         // A note a person marked stays in results beside its twin.
         for c in group.iter().filter(|c| c.id != keep.id && !c.protected) {
+            // Only where a finished one gave way is the keeper not the newest.
+            if c.created_at > keep.created_at && !covers(keep, c) {
+                continue;
+            }
             if crate::jobs::try_supersede(core, &c.id, &keep.id, "a near-identical artifact").await
             {
                 hidden.insert(c.id.clone());
@@ -294,6 +305,16 @@ pub async fn run(core: &Core) -> Result<Outcome> {
             .superseded_by
             .unwrap_or(kept);
         let note = core.store.get_artifact(&todo).await?;
+        if !covers(&core.store.get_artifact(&kept).await?, &note) {
+            crate::jobs::dedupe::leave_both(
+                core,
+                &p,
+                crate::jobs::dedupe::TODO,
+                crate::store::pairs::DecidedBy::Model,
+            )
+            .await?;
+            continue;
+        }
         if note.in_results()
             && !note.protected
             && crate::jobs::try_supersede(core, &todo, &kept, "a finished to-do's note").await
@@ -2332,30 +2353,42 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn of_near_identical_notes_the_finished_one_is_hidden() {
-        for done in [0, 1] {
+    async fn of_near_identical_notes_the_finished_one_is_hidden_unless_it_says_more() {
+        for (done, more) in [(0, false), (1, false), (1, true)] {
             let core = test_core().await;
             let mut ids = Vec::new();
-            for corpus in ["one list", "another list"] {
-                ids.extend(
-                    seed_rows(&core, corpus, &[(None, "Water the plants", [1.0, 0.0])]).await,
-                );
+            for (i, corpus) in ["one list", "another list"].into_iter().enumerate() {
+                let text = match more && i == done {
+                    true => "Water the 12 plants",
+                    false => "Water the plants",
+                };
+                ids.extend(seed_rows(&core, corpus, &[(None, text, [1.0, 0.0])]).await);
+                let at = 100 + i as i64;
+                sqlx::query!(
+                    "UPDATE artifacts SET created_at = ? WHERE id = ?",
+                    at,
+                    ids[i]
+                )
+                .execute(&core.store.pool)
+                .await
+                .unwrap();
             }
-            let cid = core.store.get_artifact(&ids[done]).await.unwrap().corpus_id;
-            core.store.retire_corpus(&cid.unwrap(), 1).await.unwrap();
+            crate::jobs::dedupe::tests::finish(&core, &ids[done]).await;
             core.store
                 .record_settled_pair(&ids[0], &ids[1], 0.999, PairState::NearIdentical)
                 .await
                 .unwrap();
             run(&core).await.unwrap();
+            // Where it says more, the newest is kept, as ever.
+            let gone = if more { 1 - done } else { done };
             assert_eq!(
                 core.store
-                    .get_artifact(&ids[done])
+                    .get_artifact(&ids[gone])
                     .await
                     .unwrap()
                     .superseded_by
                     .as_deref(),
-                Some(ids[1 - done].as_str())
+                Some(ids[1 - gone].as_str())
             );
         }
     }

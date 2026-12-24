@@ -926,12 +926,17 @@ impl Store {
         Ok(n > 0)
     }
 
-    /// Whether the note was made from a to-do, and whether it is finished: its last reminder was
-    /// ticked off, which retired its source, and none has been put on it since.
+    /// Whether the note was made from a to-do, and whether it is finished: it carries a reminder
+    /// that was ticked off, which retired its source, and none is open. Another note of that source
+    /// is not finished: what it says may still hold.
     pub async fn standing_of(&self, artifact_id: &str) -> Result<Standing> {
         let row = sqlx::query!(
             r#"SELECT c.origin = ?1 AS "todo!: bool",
-                      c.retired_at IS NOT NULL AND NOT EXISTS (
+                      c.retired_at IS NOT NULL
+                      AND EXISTS (SELECT 1 FROM moments d
+                                   WHERE d.artifact_id = a.id AND d.kind = 'due'
+                                     AND d.done_at IS NOT NULL)
+                      AND NOT EXISTS (
                           SELECT 1 FROM moments m JOIN artifacts h ON h.id = m.artifact_id
                            WHERE m.kind = 'due' AND m.done_at IS NULL
                              AND (m.artifact_id = a.id

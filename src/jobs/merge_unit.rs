@@ -3,8 +3,8 @@
 //! faithfully leaves both notes, and a model's ask is then recorded `refused` on its decision.
 
 use super::dedupe::{
-    Members, Side, action, asked_for_merge, decided, leave_both, members_of, pair_era,
-    restricted_now, side_of,
+    Members, action, asked_for_merge, decided, leave_both, members_of, pair_era, restricted_now,
+    side_of,
 };
 use crate::core::Core;
 use crate::error::{Error, Result};
@@ -91,7 +91,10 @@ pub async fn run(core: &Core, pair_id: &str) -> Result<()> {
     // One was finished since, or is a to-do's: no merge is written, one side gives way instead. Put
     // back to be asked again, where that is carried out. A merge already written is only recorded.
     if by == DecidedBy::Model
-        && !matches!(side_of(core, &p.a_id, &p.b_id).await?, Side::AsJudged)
+        && side_of(core, &p.a_id, &p.b_id)
+            .await?
+            .bars_a_merge(core)
+            .await?
         && core
             .store
             .merge_written_from(&p.a_id, &p.b_id)

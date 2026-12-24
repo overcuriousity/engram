@@ -1183,7 +1183,11 @@ impl Store {
                   AND NOT EXISTS (
                       SELECT 1 FROM artifacts x JOIN corpora c ON c.id = x.corpus_id
                        WHERE x.id IN (p.a_id, p.b_id) AND c.origin = ?
-                         AND (c.retired_at IS NULL OR EXISTS (
+                         AND (c.retired_at IS NULL OR NOT EXISTS (
+                              SELECT 1 FROM moments n
+                               WHERE n.artifact_id = x.id AND n.kind = 'due'
+                                 AND n.done_at IS NOT NULL)
+                           OR EXISTS (
                               SELECT 1 FROM moments m JOIN artifacts h ON h.id = m.artifact_id
                                WHERE m.kind = 'due' AND m.done_at IS NULL
                                  AND (m.artifact_id = x.id

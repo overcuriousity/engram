@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE corpus_actions SET at = at - 60",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "8bce57ec4a0d6ff0d90b55cb005e72be73c4a9cb41fbb2c53863bb5eb1576e5a"
+}
