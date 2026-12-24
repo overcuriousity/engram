@@ -20,6 +20,7 @@ pub mod judge;
 pub mod lineage_view;
 pub mod live;
 pub mod markdown;
+pub mod nextcloud;
 pub mod notice;
 pub mod ops;
 pub mod page;
@@ -156,6 +157,7 @@ pub fn router(state: AppState) -> Router {
         .merge(decide::routes())
         .merge(ui::ui_router())
         .merge(settings::routes())
+        .merge(nextcloud::routes())
         .merge(corpus::routes())
         .merge(artifact::routes())
         .merge(trash::routes())

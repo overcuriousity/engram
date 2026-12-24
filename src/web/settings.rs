@@ -51,6 +51,8 @@ struct SettingsTemplate {
     recommends: bool,
     /// What a calendar app is given: `<public_url>/dav/`, or this browser's host where none is set.
     caldav: String,
+    /// The rendered section, which says itself how things stand.
+    nextcloud: String,
 }
 
 impl SettingsTemplate {
@@ -170,6 +172,7 @@ async fn settings(
         synthesizes: tenant.core.synthesizes(),
         recommends: tenant.core.recommends(),
         caldav: caldav_address(&state, &headers),
+        nextcloud: crate::web::nextcloud::section_html(&tenant).await?,
     })
     .into_response())
 }
@@ -275,7 +278,7 @@ pub(crate) fn push_url(field: &str, raw: &str) -> Result<()> {
 
 /// Loopback, unspecified and link-local: the test button would otherwise port-scan the server.
 /// Private ranges stay allowed (a LAN Gotify is ordinary); a hostname resolving to loopback is not caught.
-fn points_inward(host: &url::Host<&str>) -> bool {
+pub(crate) fn points_inward(host: &url::Host<&str>) -> bool {
     use std::net::Ipv4Addr;
     let v4 = |a: Ipv4Addr| a.is_loopback() || a.is_link_local() || a.is_unspecified();
     match host {
@@ -615,6 +618,7 @@ mod tests {
             synthesizes: true,
             recommends: true,
             caldav: "https://engram.test/dav/".into(),
+            nextcloud: String::new(),
         })
         .unwrap()
     }

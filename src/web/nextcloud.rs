@@ -1,0 +1,1627 @@
+//! The "Nextcloud reminders" section of the settings page. Showing how the sync stands contacts
+//! nobody; the lists are asked for once the section is on screen. The password goes in and never
+//! comes out: nothing here hands an `Account` to a template.
+
+use crate::error::Result;
+use crate::tenants::Tenant;
+use crate::todo_sync::client::{Client, List};
+use crate::todo_sync::run::{Answer, Phase, State as Sync, account_stored, answer, state};
+use crate::todo_sync::{Account, TodoError};
+use crate::web::auth_routes::HtmlTemplate;
+use crate::web::settings::points_inward;
+use crate::web::state::AppState;
+use crate::web::tenant::InBrowser;
+use crate::web::ui_error::UiResult;
+use askama::Template;
+use axum::Router;
+use axum::extract::{Form, Query, RawForm, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+
+/// More titles than this are folded away.
+const OPEN_TITLES: usize = 10;
+const REFUSED: &str = "Nextcloud refused the user name or password. Change it to go on.";
+
+#[derive(Default)]
+struct Section {
+    account: Option<Connected>,
+    form: Option<AccountForm>,
+    error: Option<String>,
+    /// What a test found.
+    said: Option<String>,
+    /// The answer to an undo, whose button swaps nothing itself.
+    oob: bool,
+}
+
+#[derive(Default)]
+struct AccountForm {
+    url: String,
+    user: String,
+    /// Change, not Connect: a blank password can keep the stored one.
+    stored: bool,
+}
+
+impl AccountForm {
+    fn plain_http(&self) -> bool {
+        is_plain(&self.url)
+    }
+}
+
+struct Connected {
+    /// Without the scheme, which is said only where it is not https.
+    server: String,
+    user: String,
+    plain_http: bool,
+    paused: bool,
+    lists: Lists,
+    /// `None` until lists are chosen: before that there is nothing to sync.
+    standing: Option<Standing>,
+}
+
+enum Lists {
+    /// The page asks for them once it is shown.
+    Unread,
+    /// Not asked for with a password that was refused: Nextcloud locks out who keeps trying.
+    Withheld,
+    Failed(String),
+    Read(Vec<ListRow>),
+}
+
+struct ListRow {
+    href: String,
+    name: String,
+    writable: bool,
+    ticked: bool,
+    target: bool,
+}
+
+struct Titles {
+    text: String,
+    titles: Vec<String>,
+}
+
+impl Titles {
+    fn open(&self) -> bool {
+        self.titles.len() <= OPEN_TITLES
+    }
+}
+
+/// The buttons a waiting sync offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    Nothing,
+    Start,
+    DeleteOrKeep,
+}
+
+struct Standing {
+    kind: &'static str,
+    headline: String,
+    groups: Vec<Titles>,
+    problem: Option<String>,
+    changed: bool,
+    held_back: bool,
+    ask: Ask,
+    digest: String,
+    unsynced: Vec<String>,
+    /// Where this is read again when the sync has moved.
+    reread: String,
+    /// The answer may have been carried out before this was on the page to hear of it.
+    once_more: bool,
+}
+
+#[derive(Template)]
+#[template(path = "_nextcloud.html")]
+struct SectionTemplate {
+    nc: Section,
+}
+
+#[derive(Template)]
+#[template(path = "_nextcloud_lists.html")]
+struct ListsTemplate {
+    lists: Lists,
+}
+
+fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+fn ago(secs: i64) -> String {
+    let n = |n: i64, unit: &str| format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" });
+    match secs {
+        s if s < 60 => "less than a minute ago".into(),
+        s if s < 3_600 => n(s / 60, "minute"),
+        s if s < 86_400 => n(s / 3_600, "hour"),
+        s => n(s / 86_400, "day"),
+    }
+}
+
+fn is_auth(problem: Option<&str>) -> bool {
+    problem == Some(TodoError::Auth.to_string().as_str())
+}
+
+fn is_refused(s: &Sync) -> bool {
+    s.phase == Phase::Stopped || is_auth(s.problem.as_deref())
+}
+
+fn named(title: String) -> String {
+    match title.trim() {
+        "" => "(no title)".into(),
+        _ => title,
+    }
+}
+
+fn problem_of(s: &Sync, now: i64) -> Option<String> {
+    if is_refused(s) {
+        return Some(REFUSED.into());
+    }
+    let problem = s.problem.as_deref()?;
+    Some(match s.next_try {
+        Some(at) => {
+            let minutes = usize::try_from((at - now + 59) / 60).unwrap_or(0).max(1);
+            let wait = count(minutes, "minute", "minutes");
+            format!("{problem} Trying again in {wait}.")
+        }
+        None => problem.into(),
+    })
+}
+
+fn unsynced_of(s: &Sync) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !s.repeating.is_empty() {
+        let titles: Vec<String> = s
+            .repeating
+            .iter()
+            .map(|t| format!("\"{}\"", named(t.clone())))
+            .collect();
+        let n = count(titles.len(), "repeating to-do", "repeating to-dos");
+        lines.push(format!("{n}: {}", titles.join(", ")));
+    }
+    for (n, why) in [
+        (s.refused, "Nextcloud refused"),
+        (s.unreadable, "engram could not read"),
+    ] {
+        if n > 0 {
+            lines.push(format!("{} {why}", count(n, "entry", "entries")));
+        }
+    }
+    lines
+}
+
+/// How the page says it. `busy` while a look or an answer is under way.
+fn standing(s: Sync, now: i64, paused: bool, busy: bool) -> Standing {
+    let synced = s
+        .last_ok
+        .map(|t| format!("Synced {}", ago(now.saturating_sub(t))));
+    let mut out = Standing {
+        kind: "none",
+        headline: String::new(),
+        groups: Vec::new(),
+        problem: problem_of(&s, now),
+        changed: false,
+        held_back: s.held_back,
+        ask: Ask::Nothing,
+        unsynced: unsynced_of(&s),
+        digest: s.digest,
+        reread: "/ui/settings/nextcloud".into(),
+        once_more: false,
+    };
+    if paused {
+        out.headline = match synced {
+            Some(synced) => format!("Paused. {synced}"),
+            None => "Paused.".into(),
+        };
+        out.problem = None;
+        out.held_back = false;
+        return out;
+    }
+    match s.phase {
+        Phase::Running => {
+            if synced.is_some() && out.problem.is_none() {
+                out.kind = "success";
+            }
+            out.headline = synced.unwrap_or_else(|| "The first sync is under way.".into());
+            return out;
+        }
+        Phase::Stopped => {
+            out.headline = synced.unwrap_or_default();
+            return out;
+        }
+        Phase::Preview | Phase::Held | Phase::Review => {}
+    }
+    let Some(shown) = s.shown else {
+        out.headline = match out.problem {
+            Some(_) => "Nothing is written yet.".into(),
+            None => "Reading both sides…".into(),
+        };
+        return out;
+    };
+    if busy {
+        out.headline = "Working on it. This can take a few minutes.".into();
+        return out;
+    }
+
+    let mut group = |text: String, titles: Vec<String>| {
+        if !titles.is_empty() {
+            let titles = titles.into_iter().map(named).collect();
+            out.groups.push(Titles { text, titles });
+        }
+    };
+    let entries = |titles: &[String]| match titles.len() {
+        1 => "1 entry is".to_string(),
+        n => format!("{n} entries are"),
+    };
+    let todos = count(shown.added_here.len(), "to-do", "to-dos");
+    let reminders = count(shown.added_there.len(), "reminder", "reminders");
+    let gone = !shown.removed_here.is_empty() || !shown.removed_there.is_empty();
+    if s.phase != Phase::Held {
+        group(format!("{todos} for engram"), shown.added_here);
+        group(format!("{reminders} for Nextcloud"), shown.added_there);
+    }
+    // In Preview they go with Start, so it is said what that does.
+    let (from_nextcloud, from_engram) = match s.phase {
+        Phase::Preview => (
+            "gone from Nextcloud and would be deleted in engram.",
+            "gone from engram and would be deleted in Nextcloud.",
+        ),
+        _ => (
+            "gone from Nextcloud. Nothing was deleted.",
+            "gone from engram. Nothing was deleted.",
+        ),
+    };
+    let text = format!("{} {from_nextcloud}", entries(&shown.removed_here));
+    group(text, shown.removed_here);
+    let text = format!("{} {from_engram}", entries(&shown.removed_there));
+    group(text, shown.removed_there);
+
+    (out.headline, out.ask) = match s.phase {
+        Phase::Review => (
+            "engram was restored from a backup. Check what differs, then start again.".into(),
+            if gone { Ask::DeleteOrKeep } else { Ask::Start },
+        ),
+        Phase::Held => (String::new(), Ask::DeleteOrKeep),
+        _ => (
+            format!(
+                "Nothing is written yet. {todos} would be added to engram, {reminders} to Nextcloud."
+            ),
+            Ask::Start,
+        ),
+    };
+    out
+}
+
+/// The address as it is stored: without user info, which would be shown again, and in one
+/// spelling, since the links belong to it.
+fn address(raw: &str) -> std::result::Result<String, &'static str> {
+    const UNREADABLE: &str = "Enter the server address, such as cloud.example.org.";
+    let raw = raw.trim();
+    let whole = match raw.contains("://") {
+        true => raw.to_string(),
+        false => format!("https://{raw}"),
+    };
+    let mut url = url::Url::parse(&whole).map_err(|_| UNREADABLE)?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(UNREADABLE);
+    }
+    let host = url.host().ok_or(UNREADABLE)?;
+    if points_inward(&host) {
+        return Err(
+            "That address is engram's own machine. Enter the address Nextcloud has on the network.",
+        );
+    }
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
+fn is_plain(url: &str) -> bool {
+    let scheme = url.trim_start().get(..5);
+    scheme.is_some_and(|s| s.eq_ignore_ascii_case("http:"))
+}
+
+fn rows(lists: Vec<List>, ticked: &[String], target: &str) -> Lists {
+    // Nothing chosen yet: one list is proposed, and it takes a press to take part.
+    let first = lists
+        .iter()
+        .find(|l| l.writable && ticked.is_empty())
+        .map(|l| l.href.clone());
+    let is = |href: &str, chosen: bool| chosen || first.as_deref() == Some(href);
+    Lists::Read(
+        lists
+            .into_iter()
+            .map(|l| ListRow {
+                ticked: is(&l.href, ticked.contains(&l.href)),
+                target: is(&l.href, l.href == target),
+                href: l.href,
+                name: l.name,
+                writable: l.writable,
+            })
+            .collect(),
+    )
+}
+
+async fn stored(tenant: &Tenant) -> Result<Option<Account>> {
+    let store = &tenant.core.store;
+    store.control.nextcloud(&store.subject).await
+}
+
+async fn store(app: &AppState, tenant: &Tenant, account: &Account) -> Result<()> {
+    let store = &tenant.core.store;
+    store
+        .control
+        .set_nextcloud(&store.subject, Some(account))
+        .await?;
+    renewed(app, tenant).await
+}
+
+async fn renewed(app: &AppState, tenant: &Tenant) -> Result<()> {
+    account_stored(&tenant.core).await?;
+    app.tenants.wake_todo_sync();
+    Ok(())
+}
+
+async fn ask_lists(account: &Account) -> std::result::Result<Vec<List>, TodoError> {
+    Client::new(account)?.lists().await
+}
+
+impl Section {
+    fn unconnected() -> Section {
+        Section {
+            form: Some(AccountForm::default()),
+            ..Section::default()
+        }
+    }
+
+    async fn of(tenant: &Tenant, account: &Account, lists: Option<Lists>) -> Result<Section> {
+        let core = &tenant.core;
+        let sync = state(core, account).await?;
+        let lists = lists.unwrap_or(match is_refused(&sync) {
+            true => Lists::Withheld,
+            false => Lists::Unread,
+        });
+        let busy = core.todo_lock.try_lock().is_err();
+        let standing = (!account.lists.is_empty())
+            .then(|| standing(sync, core.clock.now(), account.paused, busy));
+        let plain_http = is_plain(&account.url);
+        Ok(Section {
+            account: Some(Connected {
+                server: match account.url.split_once("://") {
+                    Some((_, rest)) if !plain_http => rest.to_string(),
+                    _ => account.url.clone(),
+                },
+                user: account.user.clone(),
+                plain_http,
+                paused: account.paused,
+                lists,
+                standing,
+            }),
+            ..Section::default()
+        })
+    }
+
+    fn html(self) -> Result<String> {
+        SectionTemplate { nc: self }
+            .render()
+            .map_err(|e| crate::error::Error::Internal(e.to_string()))
+    }
+
+    fn page(self) -> Response {
+        HtmlTemplate(SectionTemplate { nc: self }).into_response()
+    }
+
+    /// Swapped in place as well, with what is wrong in it.
+    fn refused(mut self, why: impl Into<String>) -> Response {
+        self.error = Some(why.into());
+        (StatusCode::UNPROCESSABLE_ENTITY, self.page()).into_response()
+    }
+}
+
+/// For the settings page, which must not wait for another server.
+pub(crate) async fn section_html(tenant: &Tenant) -> Result<String> {
+    section(tenant).await?.html()
+}
+
+async fn section(tenant: &Tenant) -> Result<Section> {
+    match stored(tenant).await? {
+        Some(account) => Section::of(tenant, &account, None).await,
+        None => Ok(Section::unconnected()),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct Shown {
+    /// The form in place of the account.
+    #[serde(default)]
+    change: bool,
+    /// The digest an answer was given to.
+    seen: Option<String>,
+}
+
+fn reread(seen: &str) -> String {
+    let seen: String = url::form_urlencoded::byte_serialize(seen.as_bytes()).collect();
+    format!("/ui/settings/nextcloud?seen={seen}")
+}
+
+async fn show(_here: InBrowser, tenant: Tenant, Query(q): Query<Shown>) -> UiResult<Response> {
+    if q.change
+        && let Some(a) = stored(&tenant).await?
+    {
+        let form = AccountForm {
+            url: a.url,
+            user: a.user,
+            stored: true,
+        };
+        return Ok(Section {
+            form: Some(form),
+            ..Section::default()
+        }
+        .page());
+    }
+    let mut nc = section(&tenant).await?;
+    let standing = nc.account.as_mut().and_then(|a| a.standing.as_mut());
+    if let (Some(s), Some(seen)) = (standing, q.seen) {
+        // Still asking, and about something else than was answered.
+        s.changed = s.ask != Ask::Nothing && s.digest != seen;
+        if s.ask == Ask::Nothing {
+            s.reread = reread(&seen);
+        }
+    }
+    Ok(nc.page())
+}
+
+async fn show_lists(_here: InBrowser, tenant: Tenant) -> UiResult<Response> {
+    let Some(account) = stored(&tenant).await? else {
+        return Ok(().into_response());
+    };
+    let lists = match is_refused(&state(&tenant.core, &account).await?) {
+        true => Lists::Withheld,
+        false => match ask_lists(&account).await {
+            Ok(lists) => rows(lists, &account.lists, &account.target),
+            Err(e) => Lists::Failed(e.to_string()),
+        },
+    };
+    Ok(HtmlTemplate(ListsTemplate { lists }).into_response())
+}
+
+#[derive(serde::Deserialize)]
+struct ConnectForm {
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    user: String,
+    #[serde(default)]
+    password: String,
+}
+
+async fn connect(
+    State(app): State<AppState>,
+    _here: InBrowser,
+    tenant: Tenant,
+    Form(f): Form<ConnectForm>,
+) -> UiResult<Response> {
+    let before = stored(&tenant).await?;
+    let user = f.user.trim();
+    let again = |url: &str| Section {
+        form: Some(AccountForm {
+            url: url.to_string(),
+            user: user.to_string(),
+            stored: before.is_some(),
+        }),
+        ..Section::default()
+    };
+    let url = match address(&f.url) {
+        Ok(url) => url,
+        // Not given back: what cannot be read may hold a password.
+        Err(why) => return Ok(again("").refused(why)),
+    };
+    if user.is_empty() {
+        return Ok(again(&url).refused("Enter your Nextcloud user name."));
+    }
+    let same = before
+        .as_ref()
+        .filter(|a| a.url == url && a.user == user)
+        .cloned();
+    let typed = f.password.trim();
+    let password = match (&same, typed) {
+        // The stored one goes to the server and user it was entered for, and to no other.
+        (Some(a), "") => a.password.clone(),
+        (None, "") => {
+            return Ok(again(&url).refused("Enter the app password for this server and user name."));
+        }
+        _ => typed.to_string(),
+    };
+    let account = Account {
+        password,
+        ..same.unwrap_or(Account {
+            url: url.clone(),
+            user: user.to_string(),
+            password: String::new(),
+            lists: Vec::new(),
+            target: String::new(),
+            paused: false,
+        })
+    };
+    connect_to(&app, &tenant, account, again(&url)).await
+}
+
+/// Stores an account that answered. Its address has been checked.
+async fn connect_to(
+    app: &AppState,
+    tenant: &Tenant,
+    account: Account,
+    again: Section,
+) -> UiResult<Response> {
+    let lists = match ask_lists(&account).await {
+        Ok(lists) => rows(lists, &account.lists, &account.target),
+        Err(e) => return Ok(again.refused(e.to_string())),
+    };
+    store(app, tenant, &account).await?;
+    Ok(Section::of(tenant, &account, Some(lists)).await?.page())
+}
+
+/// Not `Form`: a ticked box is a field of its own, and serde_urlencoded does not collect them.
+async fn choose_lists(
+    State(app): State<AppState>,
+    _here: InBrowser,
+    tenant: Tenant,
+    RawForm(body): RawForm,
+) -> UiResult<Response> {
+    let Some(asked) = stored(&tenant).await? else {
+        return Ok(Section::unconnected().page());
+    };
+    let (mut ticked, mut target) = (Vec::new(), String::new());
+    for (name, value) in url::form_urlencoded::parse(&body) {
+        match name.as_ref() {
+            "lists" => ticked.push(value.into_owned()),
+            "target" => target = value.into_owned(),
+            _ => {}
+        }
+    }
+    let lists = match ask_lists(&asked).await {
+        Ok(lists) => lists,
+        Err(e) => {
+            let failed = Lists::Failed(e.to_string());
+            return Ok(Section::of(&tenant, &asked, Some(failed)).await?.page());
+        }
+    };
+    ticked.retain(|t| lists.iter().any(|l| l.writable && l.href == *t));
+    let wrong = if ticked.is_empty() {
+        Some("Tick at least one list.")
+    } else if !ticked.contains(&target) {
+        Some("New reminders can only go to a ticked list.")
+    } else {
+        None
+    };
+    if let Some(why) = wrong {
+        let rows = rows(lists, &ticked, &target);
+        return Ok(Section::of(&tenant, &asked, Some(rows)).await?.refused(why));
+    }
+    // Nextcloud took its time: the account may be another one, or paused, by now.
+    let Some(mut account) = stored(&tenant).await?.filter(|a| a.key() == asked.key()) else {
+        return Ok(section(&tenant).await?.page());
+    };
+    account.lists = ticked;
+    account.target = target;
+    store(&app, &tenant, &account).await?;
+    let rows = rows(lists, &account.lists, &account.target);
+    Ok(Section::of(&tenant, &account, Some(rows)).await?.page())
+}
+
+#[derive(serde::Deserialize)]
+struct AnswerForm {
+    /// Blank for Start, which has a route of its own.
+    #[serde(default)]
+    answer: String,
+    #[serde(default)]
+    digest: String,
+}
+
+async fn start(
+    app: State<AppState>,
+    here: InBrowser,
+    tenant: Tenant,
+    Form(f): Form<AnswerForm>,
+) -> UiResult<Response> {
+    answered(app, here, tenant, Answer::Start, f.digest).await
+}
+
+async fn delete_or_keep(
+    app: State<AppState>,
+    here: InBrowser,
+    tenant: Tenant,
+    Form(f): Form<AnswerForm>,
+) -> UiResult<Response> {
+    let word = match f.answer.as_str() {
+        "delete" => Answer::DeleteThem,
+        "keep" => Answer::KeepAndRestore,
+        _ => return Err(crate::error::Error::Validation("answer: delete or keep".into()).into()),
+    };
+    answered(app, here, tenant, word, f.digest).await
+}
+
+/// Carried out behind the page's back, which hears of it over `/ui/live`: a first sync can take
+/// minutes. Not counted as a background write, since shutdown need not wait for a pass.
+async fn answered(
+    State(app): State<AppState>,
+    _here: InBrowser,
+    tenant: Tenant,
+    word: Answer,
+    seen: String,
+) -> UiResult<Response> {
+    let Some(account) = stored(&tenant).await? else {
+        return Ok(Section::unconnected().page());
+    };
+    let mut nc = Section::of(&tenant, &account, None).await?;
+    let standing = nc.account.as_mut().and_then(|a| a.standing.as_mut());
+    let Some(s) = standing.filter(|s| s.ask != Ask::Nothing) else {
+        return Ok(nc.page());
+    };
+    if s.digest != seen {
+        s.changed = true;
+        return Ok(nc.page());
+    }
+    s.headline = "Working on it. This can take a few minutes.".into();
+    s.ask = Ask::Nothing;
+    s.groups.clear();
+    s.problem = None;
+    s.reread = reread(&seen);
+    s.once_more = true;
+    let core = tenant.core.clone();
+    tokio::spawn(async move {
+        let public_url = app.config.server.public_url.as_deref();
+        if let Err(e) = answer(&core, &account, public_url, word, &seen).await {
+            tracing::warn!(error = %e, "an answer to the to-do sync was not carried out");
+        }
+        // Also where it changed nothing: the page waits to hear.
+        core.live.send(crate::web::live::LiveEvent::Todos);
+    });
+    Ok(nc.page())
+}
+
+async fn set_paused(app: &AppState, tenant: &Tenant, paused: bool) -> UiResult<Response> {
+    if let Some(mut account) = stored(tenant).await? {
+        account.paused = paused;
+        store(app, tenant, &account).await?;
+    }
+    Ok(section(tenant).await?.page())
+}
+
+async fn pause(
+    State(app): State<AppState>,
+    _here: InBrowser,
+    tenant: Tenant,
+) -> UiResult<Response> {
+    set_paused(&app, &tenant, true).await
+}
+
+async fn resume(
+    State(app): State<AppState>,
+    _here: InBrowser,
+    tenant: Tenant,
+) -> UiResult<Response> {
+    set_paused(&app, &tenant, false).await
+}
+
+async fn test(State(app): State<AppState>, _here: InBrowser, tenant: Tenant) -> UiResult<Response> {
+    let Some(account) = stored(&tenant).await? else {
+        return Ok(Section::unconnected().page());
+    };
+    let lists = match ask_lists(&account).await {
+        Ok(lists) => lists,
+        Err(e) => {
+            let mut nc = Section::of(&tenant, &account, Some(Lists::Withheld)).await?;
+            nc.error = Some(e.to_string());
+            return Ok(nc.page());
+        }
+    };
+    // It works, so what waits for a pause or another password goes on now.
+    if state(&tenant.core, &account).await?.problem.is_some() {
+        renewed(&app, &tenant).await?;
+    }
+    let said = count(lists.len(), "to-do list", "to-do lists");
+    let rows = rows(lists, &account.lists, &account.target);
+    let mut nc = Section::of(&tenant, &account, Some(rows)).await?;
+    nc.said = Some(format!("Nextcloud answered: {said}."));
+    Ok(nc.page())
+}
+
+async fn remove(_here: InBrowser, tenant: Tenant) -> UiResult<Response> {
+    let Some(account) = stored(&tenant).await? else {
+        return Ok(Section::unconnected().page());
+    };
+    let store = &tenant.core.store;
+    store.control.set_nextcloud(&store.subject, None).await?;
+    let html = Section::unconnected().html()?;
+    let server = account.url.split_once("://").map_or("", |(_, rest)| rest);
+    let undo = crate::web::notice::undo(
+        &format!("Removed '{server}'"),
+        "/ui/settings/nextcloud/undo-remove",
+    );
+    Ok(axum::response::Html(format!("{html}{undo}")).into_response())
+}
+
+async fn undo_remove(
+    State(app): State<AppState>,
+    _here: InBrowser,
+    tenant: Tenant,
+) -> UiResult<Response> {
+    let store = &tenant.core.store;
+    let back = store.control.undo_nextcloud_removal(&store.subject).await?;
+    if back {
+        renewed(&app, &tenant).await?;
+    }
+    let mut nc = section(&tenant).await?;
+    if !back && nc.account.is_none() {
+        nc.error = Some("It is too late to undo that. Connect again.".into());
+    }
+    nc.oob = true;
+    Ok(nc.page())
+}
+
+pub(crate) fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/ui/settings/nextcloud", get(show).post(connect))
+        .route(
+            "/ui/settings/nextcloud/lists",
+            get(show_lists).post(choose_lists),
+        )
+        .route("/ui/settings/nextcloud/start", post(start))
+        .route("/ui/settings/nextcloud/answer", post(delete_or_keep))
+        .route("/ui/settings/nextcloud/pause", post(pause))
+        .route("/ui/settings/nextcloud/resume", post(resume))
+        .route("/ui/settings/nextcloud/test", post(test))
+        .route("/ui/settings/nextcloud/remove", post(remove))
+        .route("/ui/settings/nextcloud/undo-remove", post(undo_remove))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::Core;
+    use crate::core::test_support::test_core;
+    use crate::todo_sync::fake::{FakeCalDav, PASSWORD, USER};
+    use crate::todo_sync::run::{Shown as Found, once};
+    use crate::web::test_support::{body_of, form, get_body, session_cookie, state_over};
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    const URI: &str = "/ui/settings/nextcloud";
+
+    struct World {
+        state: AppState,
+        app: Router,
+        cookie: String,
+        core: Core,
+        nc: FakeCalDav,
+    }
+
+    /// Nobody connected, and a Nextcloud with the lists Tasks and Shopping.
+    async fn world() -> World {
+        let core = test_core().await;
+        let state = state_over(core.clone(), crate::config::AuthMode::Local).await;
+        let subject = core.store.subject.clone();
+        let cookie = session_cookie(&core.store.control, &state.auth.deployment, &subject).await;
+        let nc = FakeCalDav::start().await;
+        nc.add_list("tasks", "Tasks");
+        nc.add_list("shopping", "Shopping");
+        World {
+            app: crate::web::router(state.clone()),
+            state,
+            cookie,
+            core,
+            nc,
+        }
+    }
+
+    fn put(nc: &FakeCalDav, uid: &str, title: &str, more: &str) {
+        nc.put(
+            "tasks",
+            uid,
+            &format!(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:{uid}\r\nSUMMARY:{title}\r\n\
+                 DUE:20260901T070000Z\r\n{more}END:VTODO\r\nEND:VCALENDAR\r\n"
+            ),
+        );
+    }
+
+    fn encoded(pairs: &[(&str, &str)]) -> String {
+        url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(pairs)
+            .finish()
+    }
+
+    impl World {
+        async fn post(&self, path: &str, pairs: &[(&str, &str)]) -> (StatusCode, String) {
+            let req = form(&format!("{URI}{path}"), &self.cookie, &encoded(pairs));
+            let res = self.app.clone().oneshot(req).await.unwrap();
+            (res.status(), body_of(res).await)
+        }
+
+        async fn get(&self, path: &str) -> String {
+            get_body(&self.app, &self.cookie, &format!("{URI}{path}")).await
+        }
+
+        async fn stored(&self) -> Option<Account> {
+            let store = &self.core.store;
+            store.control.nextcloud(&store.subject).await.unwrap()
+        }
+
+        async fn tenant(&self) -> Tenant {
+            self.state
+                .tenants
+                .get(&self.core.store.subject)
+                .await
+                .unwrap()
+        }
+
+        /// Past the check of the address: the scripted server is on loopback.
+        async fn connect(&self) -> String {
+            let res = connect_to(
+                &self.state,
+                &self.tenant().await,
+                self.nc.account(),
+                Section::unconnected(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            body_of(res).await
+        }
+
+        async fn choose(&self, lists: &[&str], target: &str) -> (StatusCode, String) {
+            let hrefs: Vec<String> = lists.iter().map(|l| self.nc.list_href(l)).collect();
+            let target = self.nc.list_href(target);
+            let mut pairs: Vec<_> = hrefs.iter().map(|h| ("lists", h.as_str())).collect();
+            pairs.push(("target", &target));
+            self.post("/lists", &pairs).await
+        }
+
+        /// The look the ticker would take.
+        async fn look(&self) {
+            once(&self.core, &self.stored().await.unwrap(), None)
+                .await
+                .unwrap();
+        }
+
+        async fn sync(&self) -> Sync {
+            state(&self.core, &self.stored().await.unwrap())
+                .await
+                .unwrap()
+        }
+
+        async fn until(&self, phase: Phase) {
+            let there = async {
+                while self.sync().await.phase != phase {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            };
+            let limit = std::time::Duration::from_secs(20);
+            tokio::time::timeout(limit, there).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn without_an_account_only_the_form_shows() {
+        let w = world().await;
+        let page = get_body(&w.app, &w.cookie, "/ui/settings").await;
+        for here in [
+            "Nextcloud reminders",
+            "Server address",
+            "User name",
+            "App password",
+            "Connect",
+        ] {
+            assert!(page.contains(here), "{here}: {page}");
+        }
+        for not in [
+            "nc-state",
+            "Lists",
+            "read only",
+            "New reminders go to",
+            "Pause",
+            "unencrypted",
+        ] {
+            assert!(!page.contains(not), "{not}: {page}");
+        }
+        assert!(!page.to_lowercase().contains("libreboox"));
+        assert_eq!(w.nc.requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn connecting_lists_the_lists_and_writes_nothing() {
+        let w = world().await;
+        w.nc.add_list("team", "Team");
+        w.nc.read_only("team");
+        put(&w.nc, "u1", "Buy ink", "");
+        let html = w.connect().await;
+        for here in ["Tasks", "Shopping", "Team", "read only"] {
+            assert!(html.contains(here), "{here}: {html}");
+        }
+        assert!(html.contains("Their text becomes notes and reaches the models engram uses."));
+        assert!(html.contains("can be revoked in Nextcloud"), "{html}");
+        assert_eq!(html.matches("disabled").count(), 1, "{html}");
+        let a = w.stored().await.unwrap();
+        assert!(
+            a.lists.is_empty() && a.target.is_empty(),
+            "nothing is ticked unasked"
+        );
+        assert!(
+            !html.contains("Start"),
+            "nor is there anything to start: {html}"
+        );
+
+        let (status, html) = w.choose(&["tasks"], "tasks").await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert!(html.contains("Reading both sides"), "{html}");
+        w.look().await;
+        let html = w.get("").await;
+        assert!(html.contains("Nothing is written yet. 1 to-do would be added to engram, 0 reminders to Nextcloud."), "{html}");
+        assert!(
+            html.contains("Buy ink") && html.contains(">Start<"),
+            "{html}"
+        );
+        assert_eq!((w.nc.count("PUT"), w.nc.count("DELETE")), (0, 0));
+        assert!(
+            w.core
+                .store
+                .calendar_rows(i64::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_list_that_cannot_be_written_is_not_taken_and_the_target_must_be_ticked() {
+        let w = world().await;
+        w.nc.add_list("team", "Team");
+        w.nc.read_only("team");
+        w.connect().await;
+        for (lists, target, why) in [
+            (vec!["team"], "team", "Tick at least one list."),
+            (vec![], "tasks", "Tick at least one list."),
+            (vec!["tasks"], "shopping", "only go to a ticked list"),
+        ] {
+            let (status, html) = w.choose(&lists, target).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(html.contains(why), "{html}");
+            assert!(w.stored().await.unwrap().lists.is_empty());
+        }
+        w.choose(&["tasks", "shopping", "team"], "shopping").await;
+        let a = w.stored().await.unwrap();
+        assert_eq!(
+            a.lists,
+            [w.nc.list_href("tasks"), w.nc.list_href("shopping")]
+        );
+        assert_eq!(a.target, w.nc.list_href("shopping"));
+    }
+
+    #[tokio::test]
+    async fn the_password_is_never_rendered() {
+        let w = world().await;
+        let mut seen = vec![w.connect().await];
+        seen.push(w.choose(&["tasks"], "tasks").await.1);
+        w.look().await;
+        for path in ["", "?change=true", "/lists"] {
+            seen.push(w.get(path).await);
+        }
+        for path in [
+            "/test",
+            "/start",
+            "/pause",
+            "/resume",
+            "/remove",
+            "/undo-remove",
+        ] {
+            seen.push(w.post(path, &[]).await.1);
+        }
+        let typed = [
+            ("url", "http://192.0.2.1:bad"),
+            ("user", USER),
+            ("password", PASSWORD),
+        ];
+        seen.push(w.post("", &typed).await.1);
+        let in_url = format!("https://{USER}:{PASSWORD}@cloud.example.org/?t={PASSWORD}");
+        let in_url = in_url.replacen('@', "%40", 1);
+        seen.push(w.post("", &[("url", &in_url), ("user", USER)]).await.1);
+        seen.push(get_body(&w.app, &w.cookie, "/ui/settings").await);
+        for html in seen {
+            assert!(
+                html.contains("ex"),
+                "an empty answer proves nothing: {html}"
+            );
+            assert!(!html.contains(PASSWORD), "{html}");
+        }
+        assert_eq!(w.stored().await.unwrap().password, PASSWORD);
+    }
+
+    #[tokio::test]
+    async fn a_blank_password_is_not_sent_to_a_new_server() {
+        let w = world().await;
+        let mut a = w.nc.account();
+        a.url = "http://192.0.2.1".into();
+        let store = &w.core.store;
+        store
+            .control
+            .set_nextcloud(&store.subject, Some(&a))
+            .await
+            .unwrap();
+        for (url, user) in [
+            ("http://192.0.2.2", USER),
+            ("https://192.0.2.1", USER),
+            ("http://192.0.2.1:8080", USER),
+            ("http://192.0.2.1", "somebody"),
+        ] {
+            let (status, html) = w.post("", &[("url", url), ("user", user)]).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(
+                html.contains("Enter the app password for this server"),
+                "{html}"
+            );
+        }
+        assert_eq!(w.stored().await.unwrap(), a);
+    }
+
+    #[tokio::test]
+    async fn a_changed_password_keeps_the_lists() {
+        let w = world().await;
+        w.connect().await;
+        w.choose(&["tasks"], "tasks").await;
+        let before = w.stored().await.unwrap();
+        let mut wrong = before.clone();
+        wrong.password = "wrong".into();
+        let tenant = w.tenant().await;
+        let again = Section::unconnected();
+        let res = connect_to(&w.state, &tenant, wrong, again).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            body_of(res)
+                .await
+                .contains("refused the user name or password")
+        );
+        assert_eq!(
+            w.stored().await.unwrap(),
+            before,
+            "one that is refused is not stored"
+        );
+        w.connect().await;
+        w.choose(&["tasks"], "tasks").await;
+        assert_eq!(w.stored().await.unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn a_loopback_address_is_refused() {
+        let w = world().await;
+        for url in [
+            w.nc.url(),
+            "http://localhost/",
+            "https://[::1]/",
+            "http://169.254.169.254/",
+            "http://0.0.0.0",
+            "ftp://cloud.example.org",
+            "localhost:8080",
+            "",
+        ] {
+            let typed = [("url", url), ("user", USER), ("password", PASSWORD)];
+            let (status, html) = w.post("", &typed).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{url}");
+            assert!(html.contains("role=\"alert\""), "{html}");
+            assert!(w.stored().await.is_none(), "{url}");
+        }
+        assert_eq!(w.nc.requests(), 0);
+    }
+
+    #[test]
+    fn an_address_is_stored_in_one_spelling_and_without_a_password() {
+        for raw in [
+            "https://cloud.example.org",
+            "cloud.example.org/",
+            " https://Cloud.Example.org/ ",
+            "https://anna:secret@cloud.example.org/?a=b#c",
+        ] {
+            assert_eq!(address(raw).unwrap(), "https://cloud.example.org");
+        }
+        assert_eq!(
+            address("http://10.0.0.9:81/nc/").unwrap(),
+            "http://10.0.0.9:81/nc"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unencrypted_address_is_said_to_be_one() {
+        let w = world().await;
+        let warning = "so the password travels unencrypted";
+        assert!(w.connect().await.contains(warning));
+        assert!(w.get("?change=true").await.contains(warning));
+        w.post("/remove", &[]).await;
+        let (_, html) = w
+            .post("", &[("url", "HTTP://10.0.0.9"), ("user", USER)])
+            .await;
+        assert!(html.contains(warning), "{html}");
+        let (_, html) = w
+            .post("", &[("url", "https://10.0.0.9"), ("user", USER)])
+            .await;
+        assert!(!html.contains(warning), "{html}");
+    }
+
+    #[tokio::test]
+    async fn titles_are_escaped() {
+        let w = world().await;
+        w.nc.add_list("odd", "<b>odd</b>");
+        put(&w.nc, "u1", "<script>alert(1)</script>", "");
+        put(&w.nc, "u2", "<img src=x>", "RRULE:FREQ=DAILY\r\n");
+        let mut html = w.connect().await;
+        w.choose(&["tasks"], "tasks").await;
+        w.look().await;
+        html += &w.get("").await;
+        assert!(html.contains("&#60;script&#62;alert(1)"), "{html}");
+        assert!(html.contains("&#60;img src=x&#62;"), "{html}");
+        assert!(html.contains("&#60;b&#62;odd"), "{html}");
+        for raw in ["<script", "<img", "<b>"] {
+            assert!(!html.contains(raw), "{raw}: {html}");
+        }
+    }
+
+    fn sync_in(phase: Phase) -> Sync {
+        Sync {
+            phase,
+            last_ok: None,
+            next_try: None,
+            problem: None,
+            shown: None,
+            repeating: Vec::new(),
+            refused: 0,
+            unreadable: 0,
+            digest: "d1".into(),
+            held_back: false,
+        }
+    }
+
+    /// As the page says it, on one line.
+    fn said(s: Sync, paused: bool, busy: bool) -> String {
+        let nc = Section {
+            account: Some(Connected {
+                server: "cloud.example.org".into(),
+                user: "anna".into(),
+                plain_http: false,
+                paused,
+                lists: Lists::Withheld,
+                standing: Some(standing(s, 10_000, paused, busy)),
+            }),
+            ..Section::default()
+        };
+        crate::web::test_support::flat(&nc.html().unwrap())
+    }
+
+    fn titles(n: usize, name: &str) -> Vec<String> {
+        (1..=n).map(|i| format!("{name} {i}")).collect()
+    }
+
+    #[test]
+    fn each_state_says_its_text() {
+        let has = |html: &str, all: &[&str], none: &[&str]| {
+            for t in all {
+                assert!(html.contains(t), "missing {t}: {html}");
+            }
+            for t in none {
+                assert!(!html.contains(t), "has {t}: {html}");
+            }
+        };
+        let (start, delete, keep) = (">Start<", ">Delete them<", ">Keep and restore<");
+        let mut added = Found::default();
+        added.added_here = titles(3, "Errand");
+        added.added_there = titles(1, "Call");
+        let mut gone = Found::default();
+        gone.removed_here = titles(7, "Bill");
+        gone.removed_there = titles(1, "Visit");
+
+        let preview =
+            "Nothing is written yet. 3 to-dos would be added to engram, 1 reminder to Nextcloud.";
+        let mut s = sync_in(Phase::Preview);
+        s.shown = Some(added.clone());
+        has(
+            &said(s, false, false),
+            &[
+                preview,
+                "Errand 3",
+                "Call 1",
+                start,
+                r#"name="digest" value="d1""#,
+            ],
+            &[delete, keep, "changed"],
+        );
+        has(
+            &said(sync_in(Phase::Preview), false, false),
+            &["Reading both sides"],
+            &[start],
+        );
+        let mut s = sync_in(Phase::Preview);
+        s.shown = Some(gone.clone());
+        has(
+            &said(s, false, false),
+            &[
+                "7 entries are gone from Nextcloud and would be deleted in engram.",
+                start,
+            ],
+            &["Nothing was deleted"],
+        );
+        let mut s = sync_in(Phase::Preview);
+        s.shown = Some(added.clone());
+        has(
+            &said(s, false, true),
+            &["Working on it"],
+            &[start, "Errand"],
+        );
+
+        let mut s = sync_in(Phase::Running);
+        s.last_ok = Some(10_000 - 125);
+        has(
+            &said(s, false, false),
+            &["Synced 2 minutes ago", ">Pause<"],
+            &[start, "Trying"],
+        );
+        let mut s = sync_in(Phase::Running);
+        s.last_ok = Some(10_000 - 7_200);
+        s.problem = Some(TodoError::Unreachable.to_string());
+        s.next_try = Some(10_000 + 230);
+        has(
+            &said(s, false, false),
+            &[
+                "Synced 2 hours ago",
+                "Nextcloud could not be reached. Trying again in 4 minutes.",
+            ],
+            &["circle-check"],
+        );
+
+        let mut s = sync_in(Phase::Held);
+        s.shown = Some(gone.clone());
+        has(
+            &said(s, false, false),
+            &[
+                "7 entries are gone from Nextcloud. Nothing was deleted.",
+                "1 entry is gone from engram. Nothing was deleted.",
+                "Bill 7",
+                "Visit 1",
+                delete,
+                keep,
+            ],
+            &[start],
+        );
+
+        let restored = "engram was restored from a backup. Check what differs, then start again.";
+        let mut s = sync_in(Phase::Review);
+        s.shown = Some(added);
+        has(
+            &said(s, false, false),
+            &[restored, "Errand 1", start],
+            &[delete, keep],
+        );
+        let mut s = sync_in(Phase::Review);
+        s.shown = Some(gone);
+        has(
+            &said(s, false, false),
+            &[restored, "Bill 1", delete, keep],
+            &[start],
+        );
+
+        let mut s = sync_in(Phase::Stopped);
+        s.problem = Some(TodoError::Auth.to_string());
+        let html = said(s, false, false);
+        has(&html, &[REFUSED], &[start]);
+        assert_eq!(html.matches("refused the user name").count(), 1, "{html}");
+
+        let mut s = sync_in(Phase::Running);
+        s.last_ok = Some(10_000);
+        s.repeating = vec!["Pay rent".into(), " ".into()];
+        s.refused = 1;
+        s.unreadable = 2;
+        s.held_back = true;
+        has(
+            &said(s, false, false),
+            &[
+                "2 repeating to-dos: &#34;Pay rent&#34;, &#34;(no title)&#34;",
+                "1 entry Nextcloud refused",
+                "2 entries engram could not read",
+                "A list in Nextcloud could not be searched.",
+            ],
+            &[],
+        );
+        has(
+            &said(sync_in(Phase::Running), true, false),
+            &["Paused.", ">Resume<"],
+            &[">Pause<"],
+        );
+    }
+
+    #[test]
+    fn many_titles_are_folded_away() {
+        for (n, open) in [(OPEN_TITLES, true), (OPEN_TITLES + 1, false)] {
+            let mut found = Found::default();
+            found.added_here = titles(n, "Errand");
+            let mut s = sync_in(Phase::Preview);
+            s.shown = Some(found);
+            assert_eq!(said(s, false, false).contains("<details open>"), open);
+        }
+    }
+
+    #[tokio::test]
+    async fn start_syncs_behind_the_page_which_hears_of_it() {
+        let w = world().await;
+        put(&w.nc, "u1", "Buy ink", "");
+        w.connect().await;
+        w.choose(&["tasks"], "tasks").await;
+        let mut live = w.core.live.subscribe();
+        w.look().await;
+        assert_eq!(
+            live.recv().await.unwrap(),
+            crate::web::live::LiveEvent::Todos
+        );
+        let digest = w.sync().await.digest;
+        let (_, html) = w.post("/start", &[("digest", &digest)]).await;
+        assert!(html.contains("Working on it"), "{html}");
+        assert!(!html.contains(">Start<"), "{html}");
+        assert!(html.contains("sse:todos"), "{html}");
+        w.until(Phase::Running).await;
+        while w.sync().await.last_ok.is_none() {
+            live.recv().await.unwrap();
+        }
+        let html = w.get(&format!("?seen={digest}")).await;
+        assert!(html.contains("Synced less than a minute ago"), "{html}");
+        assert!(!html.contains("The list has changed"), "{html}");
+        assert_eq!(w.core.store.calendar_rows(i64::MAX).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_answer_to_another_list_is_not_given_and_said_so() {
+        let w = world().await;
+        put(&w.nc, "u1", "Buy ink", "");
+        w.connect().await;
+        w.choose(&["tasks"], "tasks").await;
+        w.look().await;
+        let asked = w.nc.requests();
+        let (_, html) = w.post("/start", &[("digest", "an older one")]).await;
+        assert!(
+            html.contains("The list has changed. Please look again."),
+            "{html}"
+        );
+        assert!(
+            html.contains("Buy ink") && html.contains(">Start<"),
+            "{html}"
+        );
+        // The same, where only the pass itself found it out.
+        let html = w.get("?seen=an+older+one").await;
+        assert!(
+            html.contains("The list has changed. Please look again."),
+            "{html}"
+        );
+        assert_eq!(w.nc.requests(), asked);
+        assert_eq!(w.sync().await.phase, Phase::Preview);
+    }
+
+    #[tokio::test]
+    async fn a_paused_sync_says_so_and_goes_on_when_resumed() {
+        let w = world().await;
+        w.connect().await;
+        w.choose(&["tasks"], "tasks").await;
+        let (_, html) = w.post("/pause", &[]).await;
+        assert!(
+            html.contains("Paused.") && html.contains("Resume"),
+            "{html}"
+        );
+        assert!(w.stored().await.unwrap().paused);
+        let (_, html) = w.post("/resume", &[]).await;
+        assert!(!html.contains("Paused."), "{html}");
+        assert!(!w.stored().await.unwrap().paused);
+    }
+
+    #[tokio::test]
+    async fn a_test_says_what_nextcloud_answered_and_lets_a_stopped_sync_go_on() {
+        let w = world().await;
+        w.connect().await;
+        w.choose(&["tasks"], "tasks").await;
+        w.look().await;
+        let digest = w.sync().await.digest;
+        w.post("/start", &[("digest", &digest)]).await;
+        w.until(Phase::Running).await;
+        w.look().await;
+        w.nc.fail_next(401);
+        w.look().await;
+        assert_eq!(w.sync().await.phase, Phase::Stopped);
+        let asked = w.nc.requests();
+        let html = w.get("").await + &w.get("/lists").await;
+        assert!(html.contains(REFUSED), "{html}");
+        assert_eq!(
+            w.nc.requests(),
+            asked,
+            "a refused password is not tried by looking"
+        );
+
+        let (_, html) = w.post("/test", &[]).await;
+        assert!(
+            html.contains("Nextcloud answered: 2 to-do lists."),
+            "{html}"
+        );
+        assert_eq!(w.sync().await.phase, Phase::Running);
+        w.nc.fail_next(401);
+        let (_, html) = w.post("/test", &[]).await;
+        assert!(html.contains("refused the user name or password"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn remove_offers_undo_and_undo_brings_it_back() {
+        let w = world().await;
+        w.connect().await;
+        w.choose(&["tasks"], "tasks").await;
+        let before = w.stored().await.unwrap();
+        let (_, html) = w.post("/remove", &[]).await;
+        assert!(html.contains("Connect"), "{html}");
+        assert!(
+            html.contains("/ui/settings/nextcloud/undo-remove"),
+            "{html}"
+        );
+        assert!(w.stored().await.is_none());
+        let (_, html) = w.post("/undo-remove", &[]).await;
+        assert!(
+            html.contains("hx-swap-oob=\"true\""),
+            "its button swaps nothing: {html}"
+        );
+        assert!(html.contains("Reading both sides"), "{html}");
+        assert_eq!(w.stored().await.unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn one_user_never_sees_anothers_account() {
+        let (tenants, a, b, _dir) = crate::tenants::test_support::two_tenants().await;
+        let nc = FakeCalDav::start().await;
+        let list = nc.add_list("tasks", "Tasks of A");
+        let mut account = nc.account();
+        account.lists = vec![list.clone()];
+        account.target = list;
+        let control = a.core.store.control.clone();
+        control
+            .set_nextcloud(&a.user.subject, Some(&account))
+            .await
+            .unwrap();
+        let mut state = state_over(test_core().await, crate::config::AuthMode::Local).await;
+        state.tenants = tenants;
+        let app = crate::web::router(state.clone());
+        let dep = &state.auth.deployment;
+        let theirs = session_cookie(&control, dep, &a.user.subject).await;
+        let html = get_body(&app, &theirs, URI).await;
+        assert!(html.contains(USER), "{html}");
+
+        let cookie = session_cookie(&control, dep, &b.user.subject).await;
+        for path in ["", "?change=true", "/lists"] {
+            let html = get_body(&app, &cookie, &format!("{URI}{path}")).await;
+            assert!(
+                !html.contains(USER) && !html.contains("Tasks of A"),
+                "{html}"
+            );
+        }
+        for path in [
+            "/start",
+            "/pause",
+            "/resume",
+            "/test",
+            "/remove",
+            "/undo-remove",
+        ] {
+            let req = form(&format!("{URI}{path}"), &cookie, "");
+            let html = body_of(app.clone().oneshot(req).await.unwrap()).await;
+            assert!(!html.contains(USER), "{path}: {html}");
+        }
+        let left = control.nextcloud(&a.user.subject).await.unwrap();
+        assert_eq!(left.unwrap(), account);
+        assert_eq!(nc.requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_routes_need_a_session_and_an_origin() {
+        let w = world().await;
+        let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 4000));
+        let app = crate::web::app(w.state.clone(), &w.state.auth.deployment)
+            .layer(axum::extract::connect_info::MockConnectInfo(peer));
+        let control = &w.core.store.control;
+        let subject = &w.core.store.subject;
+        let (_, token) = crate::auth::tokens::mint(control, "t", subject, None)
+            .await
+            .unwrap();
+        let bearer = format!("Bearer {token}");
+        let ask = |method: &str, path: &str, more: &[(&str, &str)]| {
+            let mut r = Request::builder()
+                .method(method)
+                .uri(format!("{URI}{path}"))
+                .header("host", "localhost:8080")
+                .header("hx-request", "true")
+                .header("content-type", "application/x-www-form-urlencoded");
+            for (k, v) in more {
+                r = r.header(*k, *v);
+            }
+            let sent = app.clone().oneshot(r.body(Body::empty()).unwrap());
+            async { sent.await.unwrap().status() }
+        };
+        let cookie = ("cookie", w.cookie.as_str());
+        let ours = ("origin", "http://localhost:8080");
+        for path in [
+            "",
+            "/lists",
+            "/start",
+            "/answer",
+            "/pause",
+            "/resume",
+            "/test",
+            "/remove",
+            "/undo-remove",
+        ] {
+            let nobody = ask("POST", path, &[ours]).await;
+            assert_eq!(nobody, StatusCode::UNAUTHORIZED, "{path}");
+            let foreign = ask("POST", path, &[cookie, ("origin", "https://evil.example")]).await;
+            assert_eq!(foreign, StatusCode::FORBIDDEN, "{path}");
+            let unsaid = ask("POST", path, &[cookie]).await;
+            assert_eq!(unsaid, StatusCode::FORBIDDEN, "{path}");
+            let token = ask("POST", path, &[("authorization", &bearer)]).await;
+            assert_eq!(
+                token,
+                StatusCode::FORBIDDEN,
+                "a token is no session: {path}"
+            );
+        }
+        for path in ["", "/lists"] {
+            assert_eq!(ask("GET", path, &[]).await, StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(ask("POST", "/pause", &[cookie, ours]).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs node and a headless Chrome; see web::test_support"]
+    async fn the_section_fits_at_every_width() {
+        let w = world().await;
+        w.nc.add_list(
+            "team",
+            "A list with a rather long name that somebody else shares",
+        );
+        w.nc.read_only("team");
+        let page = async || {
+            let html = get_body(&w.app, &w.cookie, "/ui/settings").await;
+            let Some(at) = html.find(r#"<div hx-get="/ui/settings/nextcloud/lists""#) else {
+                return html;
+            };
+            // What the browser would have fetched.
+            let end = at + html[at..].find("</div>").unwrap() + "</div>".len();
+            format!("{}{}{}", &html[..at], w.get("/lists").await, &html[end..])
+        };
+        let mut pages = vec![("form", page().await)];
+        put(&w.nc, "u1", "Buy ink", "");
+        put(&w.nc, "u2", &"unbroken".repeat(30), "");
+        put(
+            &w.nc,
+            "u3",
+            &"Pay the rent ".repeat(12),
+            "RRULE:FREQ=MONTHLY\r\n",
+        );
+        w.connect().await;
+        w.choose(&["tasks"], "tasks").await;
+        w.look().await;
+        pages.push(("preview", page().await));
+        let digest = w.sync().await.digest;
+        w.post("/start", &[("digest", &digest)]).await;
+        w.until(Phase::Running).await;
+        w.look().await;
+        pages.push(("running", page().await));
+        w.nc.delete("tasks", "u2");
+        w.nc.remove_list("tasks");
+        w.look().await;
+        assert_eq!(w.sync().await.phase, Phase::Held);
+        pages.push(("held", page().await));
+        let pages: Vec<(String, String)> = pages.into_iter().map(|(n, h)| (n.into(), h)).collect();
+        assert!(pages[1].1.contains("nc-target"), "the lists are in it");
+        for width in ["390", "700", "1280", "1500", "2560"] {
+            let run = crate::web::test_support::measure(&pages, width);
+            crate::web::test_support::nothing_is_broken(&run, width);
+        }
+    }
+}

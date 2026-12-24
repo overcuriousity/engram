@@ -1,0 +1,30 @@
+{% match lists %}
+{% when crate::web::nextcloud::Lists::Unread %}
+<div hx-get="/ui/settings/nextcloud/lists" hx-trigger="load" hx-target="this" hx-swap="outerHTML"><p class="muted">Reading the lists…</p></div>
+{% when crate::web::nextcloud::Lists::Withheld %}
+{% when crate::web::nextcloud::Lists::Failed with (why) %}
+<div class="oc-notice oc-notice--warning" role="status">{{ crate::web::icons::icon("triangle-alert", 16) }}<span class="oc-notice__text">The lists cannot be shown. {{ why }}</span></div>
+{% when crate::web::nextcloud::Lists::Read with (rows) %}
+<form class="oc-form" hx-post="/ui/settings/nextcloud/lists">
+  <div class="oc-field" role="group" aria-labelledby="nc-lists">
+    <span class="oc-field__label" id="nc-lists">Lists</span>
+    {% for l in rows %}
+    <div class="oc-row tick-row">
+      <input type="checkbox" id="nc-list-{{ loop.index }}" name="lists" value="{{ l.href }}"{% if l.ticked %} checked{% endif %}{% if !l.writable %} disabled{% endif %}>
+      <label for="nc-list-{{ loop.index }}"><span class="break-long">{{ l.name }}{% if !l.writable %} <span class="muted">· read only</span>{% endif %}</span></label>
+    </div>
+    {% endfor %}
+    <p class="muted">Their text becomes notes and reaches the models engram uses.</p>
+  </div>
+  <div class="oc-field">
+    <label for="nc-target">New reminders go to</label>
+    <select class="oc-input" id="nc-target" name="target" data-oc-menu>
+      {% for l in rows %}{% if l.writable %}
+      <option value="{{ l.href }}"{% if l.target %} selected{% endif %}>{{ l.name }}</option>
+      {% endif %}{% endfor %}
+    </select>
+  </div>
+  <p class="muted">A separate app password for engram can be revoked in Nextcloud.</p>
+  <div class="oc-form__actions"><button class="oc-btn" type="submit">Save lists</button></div>
+</form>
+{% endmatch %}

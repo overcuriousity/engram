@@ -17,6 +17,7 @@ use crate::core::moments::default_zone_name;
 use crate::error::{Error, Result};
 use crate::store::artifacts::ArtifactStatus;
 use crate::store::todo_links::{Link, Run, State as LinkState, Why};
+use crate::web::live::LiveEvent;
 
 pub use ticker::spawn_ticker;
 
@@ -450,6 +451,7 @@ impl<'a> Sync<'a> {
         if now.is_some_and(|now| now != self.account) {
             store.renew_todo_run().await?;
         }
+        self.core.live.send(LiveEvent::Todos);
         Ok(())
     }
 

@@ -135,5 +135,9 @@ function scan(root) {
 if (typeof document !== "undefined" && window.matchMedia("(pointer: fine)").matches) {
   scan(document);
   document.addEventListener("htmx:afterSwap", (e) => scan(e.target));
+  // Settling gives an element whose id was there before the class it was sent with.
+  document.addEventListener("htmx:afterSettle", (e) => {
+    for (const s of e.target.querySelectorAll?.("select[data-oc-upgraded]") ?? []) s.classList.add("oc-select-native");
+  });
   document.addEventListener("click", (e) => closeOthers(e.target, document.querySelectorAll(".oc-menu-wrap")));
 }
