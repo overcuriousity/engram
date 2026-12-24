@@ -681,13 +681,6 @@ impl crate::core::Core {
         // Before the row is open again: a failure here leaves it done, to be pressed once more.
         if m.done_at.is_some() {
             self.show_the_note_again(&m.artifact_id).await?;
-            if let Some(cid) = self.store.corpus_of_moment(id).await? {
-                for a in self.store.superseded_since_retired(&cid).await? {
-                    if !crate::jobs::retract::asked_by_a_person(&a) {
-                        self.bring_back(&a.subject_id, a.kind).await?;
-                    }
-                }
-            }
         }
         self.store.undo_done(id).await?;
         // Unconditional: a corpus that was never retired is already NULL here.
@@ -702,7 +695,7 @@ impl crate::core::Core {
     /// hid it: on a hidden note the reminder would never fire. Trash is left alone, and so is a note
     /// a person retired.
     async fn show_the_note_again(&self, artifact_id: &str) -> crate::error::Result<()> {
-        use crate::store::actions::Kind;
+        use crate::store::actions::{Kind, UndoneBy};
         use crate::store::artifacts::ArtifactStatus;
         let note = self.store.get_artifact(artifact_id).await?;
         let kind = match note.status {
@@ -719,21 +712,12 @@ impl crate::core::Core {
             }
             _ => return Ok(()),
         };
-        self.bring_back(artifact_id, kind).await
-    }
-
-    /// Back in results, and the journal row that hid it closed.
-    async fn bring_back(
-        &self,
-        artifact_id: &str,
-        kind: crate::store::actions::Kind,
-    ) -> crate::error::Result<()> {
         self.reactivate(artifact_id).await?;
         self.store
             .undo_action_on(
                 artifact_id,
                 kind,
-                crate::store::actions::UndoneBy::Evidence,
+                UndoneBy::Evidence,
                 "its reminder was opened again",
             )
             .await?;
