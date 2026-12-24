@@ -5,6 +5,15 @@ Versions are CalVer (`YYYY.MMDD.N`); the release workflow turns `[Unreleased]` i
 
 ## [Unreleased]
 
+### Added
+- Reminders sync with Nextcloud's to-dos, both ways. Each person connects in Settings → Nextcloud reminders with an app password, ticks the lists, sees what would be added and presses Start. A to-do becomes a note; engram's open reminders go to one list you choose, with an alarm at the due time. When a pass would delete much at once, and after a restored backup, the sync waits for your answer. Appointments and repeating to-dos made in Nextcloud are not synced. [docs/api.md](docs/api.md#nextcloud-reminders)
+
+### Changed
+- When upkeep finds that two notes say the same, it hides the one whose reminder is already done, if the other holds every number and command in it. Opening that reminder again brings the note back.
+
+### Fixed
+- A base first made by an older version and updated since read some columns from the wrong place. A source's recorded details came back empty: its time zone, its language, the note given with it, "not a reminder". The next step that recorded something about the source then stored it without them. Affected are bases first made by a version before 2026.1010.0, from the update to 2026.1113.0 on. On bases from before 2026.904.0 updated straight to 2026.1113.0 or later, the marks for a retired and a trashed artifact were mixed up as well. Every column is now read by its name. Details already overwritten do not come back; those not yet overwritten are read again.
+
 ## [2026.1223.0] - 2026-12-23
 
 ### Changed

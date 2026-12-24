@@ -1,0 +1,134 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT phase, last_ok, failures, next_try, problem, account, lists, shown,\n                    held_back, skipped\n               FROM todo_sync WHERE id = 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "phase",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_sync",
+            "name": "phase"
+          }
+        }
+      },
+      {
+        "name": "last_ok",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "todo_sync",
+            "name": "last_ok"
+          }
+        }
+      },
+      {
+        "name": "failures",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "todo_sync",
+            "name": "failures"
+          }
+        }
+      },
+      {
+        "name": "next_try",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "todo_sync",
+            "name": "next_try"
+          }
+        }
+      },
+      {
+        "name": "problem",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_sync",
+            "name": "problem"
+          }
+        }
+      },
+      {
+        "name": "account",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_sync",
+            "name": "account"
+          }
+        }
+      },
+      {
+        "name": "lists",
+        "ordinal": 6,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_sync",
+            "name": "lists"
+          }
+        }
+      },
+      {
+        "name": "shown",
+        "ordinal": 7,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_sync",
+            "name": "shown"
+          }
+        }
+      },
+      {
+        "name": "held_back",
+        "ordinal": 8,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "todo_sync",
+            "name": "held_back"
+          }
+        }
+      },
+      {
+        "name": "skipped",
+        "ordinal": 9,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "todo_sync",
+            "name": "skipped"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "e9035998cef7171f577483c881874e7fc894db8978941fbd737c6ef59438e7bc"
+}

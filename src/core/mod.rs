@@ -16,6 +16,7 @@ pub mod ranking;
 pub mod recommend;
 pub mod search;
 pub mod sitting;
+pub mod todo_note;
 pub mod trails;
 
 use crate::config::Config;
@@ -59,6 +60,10 @@ pub struct Working {
     /// Held here so a repair pass on a transient `Core` excludes the request it races.
     pub corpus_locks: CorpusLocks,
     pub lifecycle_lock: Arc<tokio::sync::Mutex<()>>,
+    /// One pass of the to-do sync at a time, a person's answer to it included.
+    pub todo_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Whether a person's answer to that sync is still to be carried out: it waits for the lock.
+    pub todo_answer: Arc<std::sync::atomic::AtomicBool>,
     /// The process's, not the subject's: one set of endpoints and one machine serve every tenant.
     pub shared: Shared,
 }
@@ -94,6 +99,8 @@ impl Working {
             used: Arc::new(Default::default()),
             corpus_locks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             lifecycle_lock: Arc::new(tokio::sync::Mutex::new(())),
+            todo_lock: Arc::new(tokio::sync::Mutex::new(())),
+            todo_answer: Arc::default(),
             shared,
         }
     }
@@ -224,6 +231,9 @@ pub struct Core {
     /// Serializes lifecycle transitions (two stores plus a marker, not atomic) against the marker
     /// repair.
     pub lifecycle_lock: Arc<tokio::sync::Mutex<()>>,
+    /// One pass of the to-do sync at a time, a person's answer to it included.
+    pub todo_lock: Arc<tokio::sync::Mutex<()>>,
+    pub todo_answer: Arc<std::sync::atomic::AtomicBool>,
     /// See `image::MAX_CONCURRENT_DECODES`; shared, because a per-clone permit would bound nothing.
     pub decodes: Arc<tokio::sync::Semaphore>,
     /// Shared, so an adoption changes the next request's search.
@@ -580,6 +590,8 @@ impl Core {
             gate: working.shared.gate,
             corpus_locks: working.corpus_locks,
             lifecycle_lock: working.lifecycle_lock,
+            todo_lock: working.todo_lock,
+            todo_answer: working.todo_answer,
             appliers: builtin_appliers(),
             decodes: working.shared.decodes,
         }
@@ -892,6 +904,8 @@ pub mod test_support {
             )),
             corpus_locks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             lifecycle_lock: Arc::new(tokio::sync::Mutex::new(())),
+            todo_lock: Arc::new(tokio::sync::Mutex::new(())),
+            todo_answer: Arc::default(),
             appliers: builtin_appliers(),
             decodes: Arc::new(tokio::sync::Semaphore::new(
                 crate::core::image::MAX_CONCURRENT_DECODES,

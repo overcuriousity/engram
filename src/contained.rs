@@ -232,6 +232,10 @@ pub async fn start_with(data_dir: &Path, setup: Setup) -> Result<(Started, Runni
         tenants.clone(),
         shutdown_rx.clone(),
     ));
+    workers.push(crate::todo_sync::run::spawn_ticker(
+        tenants.clone(),
+        shutdown_rx.clone(),
+    ));
 
     let mut stop = shutdown_rx;
     let server = tokio::spawn(async move {

@@ -134,6 +134,10 @@ mark {
 .login { margin-block: var(--space-6); }
 .qr { max-width: 256px; }
 .break-all { word-break: break-all; }
+.break-long { overflow-wrap: anywhere; }
+@media (pointer: coarse) {
+  .tick-row > label { display: flex; align-items: center; flex: 1; min-height: var(--target-touch); }
+}
 .inline-form { display: inline; }
 .select-all { user-select: all; }
 .capture-photo { max-width: 100%; height: auto; border-radius: var(--radius-md); }

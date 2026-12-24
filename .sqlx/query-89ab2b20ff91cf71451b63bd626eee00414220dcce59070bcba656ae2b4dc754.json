@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO todo_seen (account, href, list, etag, why, title)\n                 VALUES (?, ?, ?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": []
+  },
+  "hash": "89ab2b20ff91cf71451b63bd626eee00414220dcce59070bcba656ae2b4dc754"
+}

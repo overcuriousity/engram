@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE corpora SET coverage = 1.0 WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "640a1f96e834f9d374dfa6f16d6f1d09b68d8b46d99839c2ea0ebda1b1a91f5b"
+}

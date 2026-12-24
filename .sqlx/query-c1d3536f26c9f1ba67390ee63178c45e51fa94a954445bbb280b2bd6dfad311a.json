@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE moments SET rule = ?, series_id = COALESCE(series_id, id)\n              WHERE artifact_id = ? AND kind = 'due' AND done_at IS NULL AND at IS ?\n                AND (rule IS NULL OR rule <> ?)\n                AND moved_at IS NULL AND source <> 'set'\n                AND NOT EXISTS (SELECT 1 FROM todo_links l WHERE l.moment_id = moments.id)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "c1d3536f26c9f1ba67390ee63178c45e51fa94a954445bbb280b2bd6dfad311a"
+}

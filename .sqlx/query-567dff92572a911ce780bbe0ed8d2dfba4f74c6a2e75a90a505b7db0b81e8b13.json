@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO segments (corpus_id, idx, start_line, end_line, text, state, no_promote)\n             VALUES (?, 0, ?, ?, ?, 'done', 1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "567dff92572a911ce780bbe0ed8d2dfba4f74c6a2e75a90a505b7db0b81e8b13"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE moments SET artifact_id = ?\n          WHERE artifact_id = ?\n            AND EXISTS (SELECT 1 FROM todo_links l WHERE l.moment_id = moments.id)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "68ae41bd78c2c4aa1e2999f985d9b178afe6fae431183e56a4858f9bfb99e128"
+}

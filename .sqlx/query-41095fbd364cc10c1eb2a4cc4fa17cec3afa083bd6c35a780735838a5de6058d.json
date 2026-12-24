@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT phase FROM todo_sync",
+  "describe": {
+    "columns": [
+      {
+        "name": "phase",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_sync",
+            "name": "phase"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "41095fbd364cc10c1eb2a4cc4fa17cec3afa083bd6c35a780735838a5de6058d"
+}

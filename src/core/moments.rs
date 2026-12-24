@@ -598,7 +598,8 @@ impl crate::core::Core {
         // Read before the claim and written with it: `complete_and_arm` is the gate, so a second
         // press arms nothing. A bounded recurrence is bounded by its rows, this one included.
         let mut next = None;
-        if let (Some(rule), Some(at)) = (m.rule.as_deref(), m.at)
+        // From `slot` where only this occurrence was moved, so the series keeps its rhythm.
+        if let (Some(rule), Some(at)) = (m.rule.as_deref(), m.slot.or(m.at))
             && !self
                 .store
                 .rule_is_exhausted(&m.artifact_id, rule, m.series_id.as_deref())
@@ -664,7 +665,7 @@ impl crate::core::Core {
             return Ok(());
         };
         // While the row is still done, its `done_at` is the instant the successor was placed after.
-        if let (Some(rule), Some(at)) = (m.rule.as_deref(), m.at)
+        if let (Some(rule), Some(at)) = (m.rule.as_deref(), m.slot.or(m.at))
             && let Some(next) = next_after_both(
                 rule,
                 at,
@@ -674,8 +675,12 @@ impl crate::core::Core {
             )
         {
             self.store
-                .delete_armed_occurrence(&m.artifact_id, rule, next)
+                .delete_armed_occurrence(&m.artifact_id, rule, next, m.label.as_deref())
                 .await?;
+        }
+        // Before the row is open again: a failure here leaves it done, to be pressed once more.
+        if m.done_at.is_some() {
+            self.show_the_note_again(&m.artifact_id).await?;
         }
         self.store.undo_done(id).await?;
         // Unconditional: a corpus that was never retired is already NULL here.
@@ -683,6 +688,39 @@ impl crate::core::Core {
             self.store.unretire_corpus(&cid).await?;
         }
         self.store.rearm_remind().await?;
+        Ok(())
+    }
+
+    /// A finished note may have been hidden for another. With a reminder open it is wanted, whoever
+    /// hid it: on a hidden note the reminder would never fire. Trash is left alone, and so is a note
+    /// a person retired.
+    async fn show_the_note_again(&self, artifact_id: &str) -> crate::error::Result<()> {
+        use crate::store::actions::{Kind, UndoneBy};
+        use crate::store::artifacts::ArtifactStatus;
+        let note = self.store.get_artifact(artifact_id).await?;
+        match note.status {
+            ArtifactStatus::Trashed => return Ok(()),
+            _ if note.superseded_by.is_some() => {}
+            ArtifactStatus::Deprecated
+                if self
+                    .store
+                    .open_action_on(artifact_id, Kind::Discard)
+                    .await?
+                    .is_some() => {}
+            _ => return Ok(()),
+        }
+        self.reactivate(artifact_id).await?;
+        // It may have been buried since, too.
+        for kind in [Kind::Discard, Kind::Reap, Kind::Supersede] {
+            self.store
+                .undo_action_on(
+                    artifact_id,
+                    kind,
+                    UndoneBy::Evidence,
+                    "its reminder was opened again",
+                )
+                .await?;
+        }
         Ok(())
     }
 
@@ -745,10 +783,7 @@ impl crate::core::Core {
 
     /// Every open row goes and the refusal is recorded, so a re-read does not file it again.
     pub async fn clear_reminder(&self, artifact_id: &str) -> crate::error::Result<bool> {
-        let refused = self.set_reminder(artifact_id, false).await?;
-        let rest = self.store.delete_open_due(artifact_id).await?;
-        self.store.rearm_remind().await?;
-        Ok(refused || rest > 0)
+        self.refuse_reminder(artifact_id, true, None).await
     }
 }
 
@@ -1233,6 +1268,187 @@ mod tests {
             "the undo takes that successor back: {open:?}"
         );
         assert_eq!(open[0].moment.id, id);
+    }
+
+    fn berlin_at(d: u32, h: u32, m: u32) -> i64 {
+        berlin()
+            .with_ymd_and_hms(2026, 9, d, h, m, 0)
+            .unwrap()
+            .timestamp()
+    }
+
+    async fn complete_at(core: &mut crate::core::Core, id: &str, now: i64) -> Vec<i64> {
+        core.clock = crate::core::context::Clock::Fixed(now);
+        assert!(core.complete_moment(id).await.unwrap());
+        let open = core.store.open_due(0, i64::MAX).await.unwrap();
+        open.iter().filter_map(|r| r.moment.at).collect()
+    }
+
+    #[tokio::test]
+    async fn moving_one_occurrence_leaves_the_series() {
+        let mut core = crate::core::test_support::test_core().await;
+        let id = daily_from(&core, "Take the tablets", berlin_at(1, 9, 0)).await;
+        // A calendar may write the instant in UTC; the series stays on the reader's clock.
+        core.store
+            .move_one(&id, berlin_at(1, 15, 0), "UTC")
+            .await
+            .unwrap();
+        // Twice: the series still counts from where it stood before the first.
+        core.store
+            .move_one(&id, berlin_at(1, 15, 1), "UTC")
+            .await
+            .unwrap();
+        let m = core.store.moment(&id).await.unwrap().unwrap();
+        assert_eq!(
+            (m.at, m.slot, m.tz.as_str()),
+            (
+                Some(berlin_at(1, 15, 1)),
+                Some(berlin_at(1, 9, 0)),
+                "Europe/Berlin"
+            )
+        );
+        assert_eq!(
+            complete_at(&mut core, &id, berlin_at(1, 15, 5)).await,
+            [berlin_at(2, 9, 0)]
+        );
+
+        let mut core = crate::core::test_support::test_core().await;
+        // 1 September 2026 is a Tuesday.
+        let id = daily_from(&core, "Put the bins out", berlin_at(1, 9, 0)).await;
+        core.store
+            .restate_rule(&id, Some("FREQ=WEEKLY"))
+            .await
+            .unwrap();
+        core.store
+            .move_one(&id, berlin_at(2, 9, 0), "Europe/Berlin")
+            .await
+            .unwrap();
+        assert_eq!(
+            complete_at(&mut core, &id, berlin_at(2, 9, 5)).await,
+            [berlin_at(8, 9, 0)],
+            "Tuesday again"
+        );
+    }
+
+    #[tokio::test]
+    async fn moving_one_occurrence_onto_the_next_does_not_end_the_series() {
+        let mut core = crate::core::test_support::test_core().await;
+        let id = daily_from(&core, "Take the tablets", berlin_at(1, 9, 0)).await;
+        core.store
+            .move_one(&id, berlin_at(2, 9, 0), "Europe/Berlin")
+            .await
+            .unwrap();
+        assert_eq!(
+            complete_at(&mut core, &id, berlin_at(1, 12, 0)).await,
+            [berlin_at(2, 9, 0)],
+            "the finished row does not stand in for the next one"
+        );
+    }
+
+    #[tokio::test]
+    async fn moving_in_engram_still_moves_the_series() {
+        let mut core = crate::core::test_support::test_core().await;
+        let first = daily_from(&core, "Take the tablets", berlin_at(1, 9, 0)).await;
+        complete_at(&mut core, &first, berlin_at(1, 9, 5)).await;
+        let id = core.store.open_due(0, i64::MAX).await.unwrap()[0]
+            .moment
+            .id
+            .clone();
+        core.store
+            .move_one(&id, berlin_at(2, 11, 0), "Europe/Berlin")
+            .await
+            .unwrap();
+        core.store
+            .move_moment(&id, berlin_at(2, 15, 0), "Europe/Berlin")
+            .await
+            .unwrap();
+        assert_eq!(core.store.moment(&id).await.unwrap().unwrap().slot, None);
+        // One occurrence moved after the series was: the series keeps its new time.
+        core.store
+            .move_one(&id, berlin_at(2, 18, 0), "Europe/Berlin")
+            .await
+            .unwrap();
+        assert_eq!(
+            complete_at(&mut core, &id, berlin_at(2, 18, 5)).await,
+            [berlin_at(3, 15, 0)]
+        );
+    }
+
+    #[tokio::test]
+    async fn reopening_a_moved_occurrence_takes_its_successor_back() {
+        let mut core = crate::core::test_support::test_core().await;
+        let id = daily_from(&core, "Take the tablets", berlin_at(1, 9, 0)).await;
+        core.store
+            .move_one(&id, berlin_at(1, 15, 0), "Europe/Berlin")
+            .await
+            .unwrap();
+        complete_at(&mut core, &id, berlin_at(1, 15, 5)).await;
+        core.uncomplete_moment(&id).await.unwrap();
+        let open = core.store.open_due(0, i64::MAX).await.unwrap();
+        assert_eq!(open.len(), 1, "{open:?}");
+        assert_eq!(open[0].moment.id, id);
+        assert_eq!(open[0].moment.at, Some(berlin_at(1, 15, 0)));
+    }
+
+    #[tokio::test]
+    async fn completing_again_does_not_arm_beside_a_successor_moved_alone() {
+        let mut core = crate::core::test_support::test_core().await;
+        let id = daily_from(&core, "Take the tablets", berlin_at(1, 9, 0)).await;
+        complete_at(&mut core, &id, berlin_at(1, 9, 5)).await;
+        let next = core.store.open_due(0, i64::MAX).await.unwrap().remove(0);
+        core.store
+            .move_one(&next.moment.id, berlin_at(2, 15, 0), "Europe/Berlin")
+            .await
+            .unwrap();
+        core.uncomplete_moment(&id).await.unwrap();
+        assert_eq!(
+            complete_at(&mut core, &id, berlin_at(1, 9, 10)).await,
+            [berlin_at(2, 15, 0)],
+            "its slot is taken, wherever it was moved to"
+        );
+    }
+
+    #[tokio::test]
+    async fn reopening_spares_a_successor_named_since() {
+        let mut core = crate::core::test_support::test_core().await;
+        let id = daily_from(&core, "Take the tablets", berlin_at(1, 9, 0)).await;
+        core.store
+            .set_moment_label(&id, Some("Morning dose"))
+            .await
+            .unwrap();
+        complete_at(&mut core, &id, berlin_at(1, 9, 5)).await;
+        let next = core.store.open_due(0, i64::MAX).await.unwrap().remove(0);
+        core.store
+            .set_moment_label(&next.moment.id, Some("Half a dose"))
+            .await
+            .unwrap();
+        core.uncomplete_moment(&id).await.unwrap();
+        let left = core.store.moment(&next.moment.id).await.unwrap();
+        assert_eq!(left.unwrap().label.as_deref(), Some("Half a dose"));
+
+        core.store
+            .set_moment_label(&next.moment.id, Some("Morning dose"))
+            .await
+            .unwrap();
+        complete_at(&mut core, &id, berlin_at(1, 9, 5)).await;
+        core.uncomplete_moment(&id).await.unwrap();
+        let left = core.store.moment(&next.moment.id).await.unwrap();
+        assert!(left.is_none(), "an inherited name is no mark of its own");
+    }
+
+    #[tokio::test]
+    async fn the_next_occurrence_keeps_the_label() {
+        let mut core = crate::core::test_support::test_core().await;
+        let id = daily_from(&core, "Take the tablets", berlin_at(1, 9, 0)).await;
+        core.store
+            .set_moment_label(&id, Some("Morning dose"))
+            .await
+            .unwrap();
+        complete_at(&mut core, &id, berlin_at(1, 9, 5)).await;
+        let open = core.store.open_due(0, i64::MAX).await.unwrap();
+        assert_eq!(open.len(), 1);
+        assert_ne!(open[0].moment.id, id);
+        assert_eq!(open[0].title, "Morning dose");
     }
 
     #[tokio::test]

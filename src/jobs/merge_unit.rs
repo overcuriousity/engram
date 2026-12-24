@@ -4,6 +4,7 @@
 
 use super::dedupe::{
     Members, action, asked_for_merge, decided, leave_both, members_of, pair_era, restricted_now,
+    side_of,
 };
 use crate::core::Core;
 use crate::error::{Error, Result};
@@ -81,6 +82,25 @@ pub async fn run(core: &Core, pair_id: &str) -> Result<()> {
     // now. The ask is dropped and the pair asked again, where it is left as restricted.
     if by == DecidedBy::Model && restricted_now(core, &p) {
         tracing::warn!(pair = id, "refused a model's merge on a restricted pair");
+        core.store.clear_pair_synthesis(p.id).await?;
+        if let Some(d) = &decision {
+            core.store.set_decision_reason(d, "changed").await?;
+        }
+        return Ok(());
+    }
+    // One was finished since, or is a to-do's: no merge is written, one side gives way instead. Put
+    // back to be asked again, where that is carried out. A merge already written is only recorded.
+    if by == DecidedBy::Model
+        && side_of(core, &p.a_id, &p.b_id)
+            .await?
+            .bars_a_merge(core)
+            .await?
+        && core
+            .store
+            .merge_written_from(&p.a_id, &p.b_id)
+            .await?
+            .is_none()
+    {
         core.store.clear_pair_synthesis(p.id).await?;
         if let Some(d) = &decision {
             core.store.set_decision_reason(d, "changed").await?;

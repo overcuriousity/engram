@@ -649,6 +649,8 @@ mod tests {
                 moved_at: None,
                 series_id: None,
                 origin_corpus_id: None,
+                label: None,
+                slot: None,
                 until: None,
                 created_at: 0,
             },

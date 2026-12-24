@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE todo_sync\n                SET phase = CASE phase WHEN 'stopped' THEN 'running' ELSE phase END,\n                    failures = 0, next_try = 0, problem = NULL, shown = NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "b16351c3d717d13b121894abaed18df443b370479d17283ac7ae2ee098f824f8"
+}

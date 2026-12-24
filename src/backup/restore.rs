@@ -415,7 +415,7 @@ pub async fn restore_with(
 pub async fn apply(cfg: &Config, plan: &Plan, gens: &dyn Generations) -> Result<Outcome> {
     let control_path = Path::new(&cfg.store.control_path);
     let _lock = lock::acquire(control_path)?;
-    stage_all(cfg, plan)?;
+    stage_all(cfg, plan).await?;
     let moved = move_vectors(cfg, plan, gens).await;
 
     // A tenant whose vectors did not move keeps its old database: the old pair agrees with itself.
@@ -455,15 +455,13 @@ fn tenant_db(cfg: &Config, slug: &str) -> PathBuf {
     Path::new(&cfg.store.dir).join(format!("{slug}.db"))
 }
 
-fn stage_all(cfg: &Config, plan: &Plan) -> Result<()> {
+async fn stage_all(cfg: &Config, plan: &Plan) -> Result<()> {
     std::fs::create_dir_all(&cfg.store.dir)
         .map_err(|e| Error::Store(format!("{}: {e}", cfg.store.dir)))?;
     for t in &plan.tenants {
-        sqlite::stage(
-            &plan.dir.join(tenant_file(&t.slug)),
-            &sqlite::restoring(&tenant_db(cfg, &t.slug)),
-            &t.db.sha256,
-        )?;
+        let staged = sqlite::restoring(&tenant_db(cfg, &t.slug));
+        sqlite::stage(&plan.dir.join(tenant_file(&t.slug)), &staged, &t.db.sha256)?;
+        hold_todo_sync(&staged).await?;
     }
     if plan.control {
         let control_path = Path::new(&cfg.store.control_path);
@@ -478,6 +476,33 @@ fn stage_all(cfg: &Config, plan: &Plan) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// An old base would undo in Nextcloud what was done since the backup, so its sync waits until
+/// the owner has seen what differs. Before the swap: no restored base ever runs unheld.
+async fn hold_todo_sync(staged: &Path) -> Result<()> {
+    let fail = |e: sqlx::Error| Error::Store(format!("{}: {e}", staged.display()));
+    let mut db = SqliteConnectOptions::new()
+        .filename(staged)
+        .connect()
+        .await
+        .map_err(fail)?;
+    // A base from before the sync has no such table.
+    let tables = sqlx::query_scalar!(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'todo_sync'"
+    )
+    .fetch_one(&mut db)
+    .await
+    .map_err(fail)?;
+    if tables > 0 {
+        sqlx::query!(
+            "UPDATE todo_sync SET phase = 'review' WHERE phase IN ('running', 'held', 'stopped')"
+        )
+        .execute(&mut db)
+        .await
+        .map_err(fail)?;
+    }
+    db.close().await.map_err(fail)
 }
 
 async fn move_vectors(cfg: &Config, plan: &Plan, gens: &dyn Generations) -> Vec<Moved> {
@@ -1061,7 +1086,7 @@ pub(crate) mod tests {
         .unwrap();
         {
             let _lock = lock::acquire(&base.control()).unwrap();
-            stage_all(&base.cfg, &plan).unwrap();
+            stage_all(&base.cfg, &plan).await.unwrap();
             let moved = move_vectors(&base.cfg, &plan, &base.gens).await;
             assert!(moved.iter().all(|m| m.current.is_ok()));
         }
@@ -1115,6 +1140,84 @@ pub(crate) mod tests {
         assert_eq!(base.gens.served(&base.alias(1)), None);
         assert_eq!(sha(&base.control()), ctl, "control.db is byte-identical");
         assert!(!sqlite::restoring(&base.control()).exists(), "never staged");
+    }
+
+    /// Runs `sql` on both live tenants, then backs them up again.
+    async fn backed_up_after(sql: &'static str) -> Base {
+        let mut base = backed_up().await;
+        for i in 0..2 {
+            let mut db = SqliteConnectOptions::new()
+                .filename(base.db(i))
+                .connect()
+                .await
+                .unwrap();
+            // runtime: each test brings its own statement.
+            sqlx::raw_sql(sql).execute(&mut db).await.unwrap();
+            db.close().await.unwrap();
+        }
+        base.archive = base.archive.with_file_name("second");
+        take_with(&base.cfg, &base.archive, false, Backend::Qdrant, &base.gens)
+            .await
+            .unwrap();
+        base
+    }
+
+    async fn phase(db: &Path) -> String {
+        let mut db = SqliteConnectOptions::new()
+            .filename(db)
+            .connect()
+            .await
+            .unwrap();
+        let phase = sqlx::query_scalar!("SELECT phase FROM todo_sync")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        db.close().await.unwrap();
+        phase
+    }
+
+    #[tokio::test]
+    async fn a_restored_to_do_sync_waits_for_its_owner() {
+        for (before, after) in [
+            ("running", "review"),
+            ("held", "review"),
+            ("preview", "preview"),
+            ("stopped", "review"),
+        ] {
+            let base = backed_up_after(match before {
+                "running" => "INSERT INTO todo_sync (id, phase) VALUES (1, 'running')",
+                "held" => "INSERT INTO todo_sync (id, phase) VALUES (1, 'held')",
+                "preview" => "INSERT INTO todo_sync (id, phase) VALUES (1, 'preview')",
+                _ => "INSERT INTO todo_sync (id, phase) VALUES (1, 'stopped')",
+            })
+            .await;
+            let out = run(&base, &RestoreOpts::default()).await;
+            assert_eq!(out.exit_code(), 0, "{out}");
+            for i in 0..2 {
+                assert_eq!(phase(&base.db(i)).await, after, "from {before}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_per_tenant_restore_leaves_the_other_tenants_sync_running() {
+        let base = backed_up_after("INSERT INTO todo_sync (id, phase) VALUES (1, 'running')").await;
+        let opts = RestoreOpts {
+            user: Some(base.subjects[0].clone()),
+            ..Default::default()
+        };
+        run(&base, &opts).await;
+        assert_eq!(phase(&base.db(0)).await, "review");
+        assert_eq!(phase(&base.db(1)).await, "running");
+    }
+
+    #[tokio::test]
+    async fn an_old_archive_without_the_table_restores() {
+        let base = backed_up_after("DROP TABLE todo_sync").await;
+        wipe(&base);
+        let out = run(&base, &RestoreOpts::default()).await;
+        assert_eq!(out.exit_code(), 0, "{out}");
+        assert_eq!(out.swapped, base.slugs);
     }
 
     #[tokio::test]

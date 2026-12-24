@@ -1,0 +1,54 @@
+{# Stays in place while its content changes, or a screen reader would not say it. #}
+<div id="nc-live" aria-live="polite" class="oc-stack">
+  {% if s.changed %}<p>The list has changed. Please look again.</p>{% endif %}
+  {% if !s.headline.is_empty() %}
+  {% if s.kind == "success" %}<p>{{ crate::web::ui::status(s.kind, s.headline) }}</p>{% else %}<p>{{ s.headline }}</p>{% endif %}
+  {% endif %}
+  {% if let Some(p) = s.problem %}
+  <div class="oc-notice oc-notice--warning">{{ crate::web::icons::icon("triangle-alert", 16) }}<span class="oc-notice__text">{{ p }}</span></div>
+  {% endif %}
+</div>
+<div class="oc-stack" id="nc-state" tabindex="-1"{% if s.once_more %} autofocus{% endif %} hx-get="/ui/settings/nextcloud?{% if let Some(seen) = s.seen %}seen={{ seen }}&#38;{% endif %}state={{ s.mark }}" hx-trigger="{% if s.once_more %}load delay:2s, {% endif %}sse:todos, sse:resync" hx-target="this" hx-select="#nc-state" hx-select-oob="#nc-live:innerHTML">
+  {% if s.held_back %}
+  <p>A list could not be searched; deletions from Nextcloud wait.</p>
+  {% endif %}
+  {% for g in s.groups %}
+  {% if g.loss %}
+  <div class="oc-field">
+    <p>{{ g.text }}</p>
+    {% if g.is_long() %}<div class="raw" tabindex="0" role="group" aria-label="{{ g.text }}">{% endif %}
+    <ul>{% for t in g.titles %}<li class="break-long">{{ t }}</li>{% endfor %}</ul>
+    {% if g.is_long() %}</div>{% endif %}
+  </div>
+  {% else %}
+  <details{% if !g.is_long() %} open{% endif %}>
+    <summary>{{ g.text }}</summary>
+    <ul>{% for t in g.titles %}<li class="break-long">{{ t }}</li>{% endfor %}</ul>
+  </details>
+  {% endif %}
+  {% endfor %}
+  {% if s.ask == crate::web::nextcloud::Ask::Start %}
+  <form hx-post="/ui/settings/nextcloud/start">
+    <input type="hidden" name="digest" value="{{ s.digest }}">
+    <button class="oc-btn" id="nc-start" type="submit">Start</button>
+  </form>
+  {% else if s.ask == crate::web::nextcloud::Ask::DeleteOrKeep || s.ask == crate::web::nextcloud::Ask::Keep %}
+  <div class="oc-row">
+    <form hx-post="/ui/settings/nextcloud/answer">
+      <input type="hidden" name="digest" value="{{ s.digest }}"><input type="hidden" name="answer" value="keep">
+      <button class="oc-btn" id="nc-keep" type="submit">Keep and restore</button>
+    </form>
+    {% if s.ask == crate::web::nextcloud::Ask::DeleteOrKeep %}
+    <form hx-post="/ui/settings/nextcloud/answer">
+      <input type="hidden" name="digest" value="{{ s.digest }}"><input type="hidden" name="answer" value="delete">
+      <button class="oc-btn oc-btn--danger" id="nc-delete" type="submit">Delete them</button>
+    </form>
+    {% endif %}
+  </div>
+  {% endif %}
+  {% if !s.unsynced.is_empty() %}
+  <div class="oc-field"><span class="oc-field__label">Not synced</span>
+    {% for u in s.unsynced %}<p class="break-long">{{ u }}</p>{% endfor %}
+  </div>
+  {% endif %}
+</div>

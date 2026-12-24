@@ -382,40 +382,25 @@ async fn set_date(
     render(&tenant, &f.tz, None, f.since, f.all == "1", f.head == "1").await
 }
 
-/// Says the reading was wrong; the undo hands the note back to the stage rather than re-inserting a row.
+/// Says the reading was wrong; the undo hands the note back to the stage rather than re-inserting a row,
+/// except one linked to a to-do.
 async fn not_a_reminder(
     tenant: Tenant,
     Path(id): Path<String>,
     Form(f): Form<TzForm>,
 ) -> UiResult<Response> {
-    let Some(m) = tenant.core.store.moment(&id).await? else {
-        return render(&tenant, &f.tz, None, f.since, f.all == "1", f.head == "1").await;
-    };
-    // The banner follows what happened: a `set` row is never removed.
-    // The undo only where `Core::can_be_a_reminder` says it can be honoured.
-    let takes_it_back = tenant
-        .core
-        .can_be_a_reminder(&m.artifact_id)
-        .await
-        .unwrap_or(false);
+    // The banner follows what happened: a `set` row with no to-do is never removed.
     let just = tenant
         .core
-        .set_reminder(&m.artifact_id, false)
+        .not_a_reminder(&id)
         .await?
-        .then(|| Just {
+        .filter(|n| n.removed)
+        .map(|n| Just {
             verb: "Not a reminder",
-            undo: takes_it_back.then(|| format!("/ui/artifacts/{}/is-a-reminder", m.artifact_id)),
+            undo: n
+                .undo
+                .map(|aid| format!("/ui/artifacts/{aid}/is-a-reminder")),
         });
-    tenant
-        .core
-        .store
-        .undo_action_on(
-            &id,
-            crate::store::actions::Kind::Moment,
-            crate::store::actions::UndoneBy::Operator,
-            "not a reminder",
-        )
-        .await?;
     render(&tenant, &f.tz, just, f.since, f.all == "1", f.head == "1").await
 }
 

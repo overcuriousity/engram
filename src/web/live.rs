@@ -36,6 +36,8 @@ impl<T: Clone + Send + 'static> Broadcaster<T> {
 pub enum LiveEvent {
     Queue,
     Idle,
+    /// The sync with Nextcloud stands differently.
+    Todos,
 }
 
 impl LiveEvent {
@@ -43,6 +45,7 @@ impl LiveEvent {
         match self {
             LiveEvent::Queue => "queue",
             LiveEvent::Idle => "idle",
+            LiveEvent::Todos => "todos",
         }
     }
 }

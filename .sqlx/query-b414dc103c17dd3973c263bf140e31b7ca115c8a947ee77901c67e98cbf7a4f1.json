@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO held_moments (id, corpus_id, kind, at, until, tz, rule, source, span,\n                                       done_at, snoozed_until, notified_at, moved_from, moved_at,\n                                       series_id, origin_corpus_id, label, slot, created_at)\n             SELECT m.id, ?1, m.kind, m.at, m.until, m.tz, m.rule, m.source, m.span,\n                    m.done_at, m.snoozed_until, m.notified_at, m.moved_from, m.moved_at,\n                    m.series_id, ?1, m.label, m.slot, m.created_at\n               FROM moments m JOIN artifacts a ON a.id = m.artifact_id\n              WHERE a.corpus_id = ?2\n                AND EXISTS (SELECT 1 FROM todo_links l WHERE l.moment_id = m.id)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "b414dc103c17dd3973c263bf140e31b7ca115c8a947ee77901c67e98cbf7a4f1"
+}

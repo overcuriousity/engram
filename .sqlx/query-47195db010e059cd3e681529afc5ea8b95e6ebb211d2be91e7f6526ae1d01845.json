@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) FROM moments\n                  WHERE artifact_id = ? AND kind = ? AND COALESCE(slot, at) IS ? AND id <> ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "COUNT(*)",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "47195db010e059cd3e681529afc5ea8b95e6ebb211d2be91e7f6526ae1d01845"
+}

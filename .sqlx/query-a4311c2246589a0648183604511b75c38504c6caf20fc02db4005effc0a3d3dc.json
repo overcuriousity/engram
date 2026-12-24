@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE todo_links SET edited = edited + 1\n              WHERE moment_id IN (SELECT id FROM moments WHERE artifact_id = ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "a4311c2246589a0648183604511b75c38504c6caf20fc02db4005effc0a3d3dc"
+}

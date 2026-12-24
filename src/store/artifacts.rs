@@ -350,6 +350,33 @@ pub(crate) struct ArtifactRow {
     pub audited_era: Option<String>,
 }
 
+/// `query_as!` over `artifacts`, given what follows its `FROM`. Names the columns: the macro reads by
+/// position, and a base that gained a column by `ALTER TABLE` has it at the end.
+macro_rules! artifact_rows {
+    (DISTINCT, $($rest:tt)+) => { artifact_rows!(@ "SELECT DISTINCT ", $($rest)+) };
+    (@ $select:literal, $($rest:tt)+) => {
+        sqlx::query_as!(
+            $crate::store::artifacts::ArtifactRow,
+            $select
+                + "artifacts.id, artifacts.corpus_id, artifacts.provenance,
+                    artifacts.source_count, artifacts.lifecycle_dirty, artifacts.ordinal,
+                    artifacts.text, artifacts.corpus_span, artifacts.title, artifacts.category,
+                    artifacts.tags, artifacts.embed_state, artifacts.embed_model,
+                    artifacts.created_at, artifacts.embed_rev, artifacts.updated_at,
+                    artifacts.segment_idx, artifacts.flags, artifacts.flag_detail,
+                    artifacts.superseded_by, artifacts.caveats, artifacts.status,
+                    artifacts.last_verified_at, artifacts.activation, artifacts.activated_at,
+                    artifacts.cues, artifacts.retired_at, artifacts.reaped_at,
+                    artifacts.trashed_at, artifacts.trashed_from, artifacts.category_by,
+                    artifacts.protected, artifacts.audited_era
+               FROM artifacts "
+                + $($rest)+
+        )
+    };
+    ($($rest:tt)+) => { artifact_rows!(@ "SELECT ", $($rest)+) };
+}
+pub(crate) use artifact_rows;
+
 impl From<ArtifactRow> for Chunk {
     fn from(r: ArtifactRow) -> Chunk {
         let json = |s: &str| serde_json::from_str(s).unwrap_or_default();
@@ -536,10 +563,8 @@ impl Store {
     }
 
     pub async fn synthesized_artifacts(&self, limit: i64) -> Result<Vec<Chunk>> {
-        let rows = sqlx::query_as!(
-            crate::store::artifacts::ArtifactRow,
-            "SELECT * FROM artifacts
-              WHERE provenance = 'synthesized' AND status = 'active' AND superseded_by IS NULL
+        let rows = artifact_rows!(
+            "WHERE provenance = 'synthesized' AND status = 'active' AND superseded_by IS NULL
               ORDER BY created_at DESC LIMIT ?",
             limit.max(0)
         )
@@ -600,6 +625,9 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         let inserted = insert_into(&mut tx, corpus_id, parts, Provenance::Captured).await?;
+        if let Some(first) = inserted.first() {
+            super::todo_links::move_linked_on(&mut tx, parent, &first.id).await?;
+        }
         let gone = sqlx::query!("DELETE FROM artifacts WHERE id = ?", parent)
             .execute(&mut *tx)
             .await?;
@@ -611,7 +639,7 @@ impl Store {
     }
 }
 
-async fn insert_into(
+pub(super) async fn insert_into(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     corpus_id: &str,
     chunks: &[NewArtifact],
@@ -678,22 +706,17 @@ async fn insert_into(
 
 impl Store {
     pub async fn get_artifact(&self, id: &str) -> Result<Chunk> {
-        let row = sqlx::query_as!(
-            crate::store::artifacts::ArtifactRow,
-            "SELECT * FROM artifacts WHERE id = ?",
-            id
-        )
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(Error::NotFound)?;
+        let row = artifact_rows!("WHERE id = ?", id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(Error::NotFound)?;
         Ok(row_to_artifact(row))
     }
 
     /// The promotion path reads this to see what it supersedes and, on retry, what it wrote.
     pub async fn artifacts_for_segment(&self, corpus_id: &str, idx: i64) -> Result<Vec<Chunk>> {
-        let rows = sqlx::query_as!(
-            crate::store::artifacts::ArtifactRow,
-            "SELECT * FROM artifacts WHERE corpus_id = ? AND segment_idx = ? ORDER BY ordinal",
+        let rows = artifact_rows!(
+            "WHERE corpus_id = ? AND segment_idx = ? ORDER BY ordinal",
             corpus_id,
             idx
         )
@@ -788,20 +811,16 @@ impl Store {
 
     /// Skips superseded rows that a promotion interleaved into the ordinals.
     pub async fn adjacent_artifacts(&self, corpus_id: &str, ordinal: i64) -> Result<Vec<Chunk>> {
-        let before = sqlx::query_as!(
-            ArtifactRow,
-            "SELECT * FROM artifacts
-             WHERE corpus_id = ? AND ordinal < ? AND status = 'active'
+        let before = artifact_rows!(
+            "WHERE corpus_id = ? AND ordinal < ? AND status = 'active'
              ORDER BY ordinal DESC LIMIT 1",
             corpus_id,
             ordinal
         )
         .fetch_optional(&self.pool)
         .await?;
-        let after = sqlx::query_as!(
-            crate::store::artifacts::ArtifactRow,
-            "SELECT * FROM artifacts
-             WHERE corpus_id = ? AND ordinal > ? AND status = 'active'
+        let after = artifact_rows!(
+            "WHERE corpus_id = ? AND ordinal > ? AND status = 'active'
              ORDER BY ordinal ASC LIMIT 1",
             corpus_id,
             ordinal
@@ -849,13 +868,9 @@ impl Store {
     }
 
     pub async fn artifacts_for_corpus(&self, corpus_id: &str) -> Result<Vec<Chunk>> {
-        let rows = sqlx::query_as!(
-            crate::store::artifacts::ArtifactRow,
-            "SELECT * FROM artifacts WHERE corpus_id = ? ORDER BY ordinal",
-            corpus_id
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = artifact_rows!("WHERE corpus_id = ? ORDER BY ordinal", corpus_id)
+            .fetch_all(&self.pool)
+            .await?;
         Ok(rows.into_iter().map(row_to_artifact).collect())
     }
 
@@ -925,11 +940,11 @@ impl Store {
 
     /// The embed job batches these into one call, so it needs rows, not a count.
     pub async fn pending_artifacts_for_corpus(&self, corpus_id: &str) -> Result<Vec<Chunk>> {
-        let rows = sqlx::query_as!(
-            crate::store::artifacts::ArtifactRow,
-            "SELECT * FROM artifacts WHERE corpus_id = ? AND embed_state = 'pending' ORDER BY ordinal",
+        let rows = artifact_rows!(
+            "WHERE corpus_id = ? AND embed_state = 'pending' ORDER BY ordinal",
             corpus_id
-        ).fetch_all(&self.pool)
+        )
+        .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().map(row_to_artifact).collect())
     }
@@ -1121,6 +1136,20 @@ impl Store {
         Ok(())
     }
 
+    /// `delete_artifact` as a person's removal: the to-dos of its reminders go too.
+    pub async fn purge_artifact(&self, id: &str) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        super::todo_links::mark_artifact_gone(&mut tx, id).await?;
+        let res = sqlx::query!("DELETE FROM artifacts WHERE id = ?", id)
+            .execute(&mut *tx)
+            .await?;
+        if res.rows_affected() == 0 {
+            return Err(Error::NotFound);
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Window-less chunks are included so a re-split replaces rather than appends, except a
     /// `note`, which belongs to no window.
     pub async fn artifact_ids_for_segment(
@@ -1284,12 +1313,9 @@ impl Store {
     }
 
     pub async fn trash(&self) -> Result<Vec<(Chunk, i64)>> {
-        let rows = sqlx::query_as!(
-            crate::store::artifacts::ArtifactRow,
-            "SELECT * FROM artifacts WHERE status = 'trashed' ORDER BY trashed_at DESC"
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = artifact_rows!("WHERE status = 'trashed' ORDER BY trashed_at DESC")
+            .fetch_all(&self.pool)
+            .await?;
         Ok(rows
             .into_iter()
             .map(|r| {
@@ -1312,9 +1338,8 @@ impl Store {
     /// Only writes that did not finish: hidden artifacts only ever grow, so scanning them all
     /// would be truncated forever.
     pub async fn dirty_lifecycle_artifacts(&self, limit: usize) -> Result<Vec<Chunk>> {
-        let rows = sqlx::query_as!(
-            crate::store::artifacts::ArtifactRow,
-            "SELECT * FROM artifacts WHERE lifecycle_dirty = 1 ORDER BY id LIMIT ?",
+        let rows = artifact_rows!(
+            "WHERE lifecycle_dirty = 1 ORDER BY id LIMIT ?",
             limit as i64
         )
         .fetch_all(&self.pool)
@@ -1452,9 +1477,8 @@ impl Store {
 
     pub async fn superseded_artifacts(&self, limit: i64) -> Result<Vec<Chunk>> {
         // Not a buried row: the graveyard lists those.
-        let rows = sqlx::query_as!(
-            crate::store::artifacts::ArtifactRow,
-            "SELECT * FROM artifacts WHERE superseded_by IS NOT NULL AND reaped_at IS NULL
+        let rows = artifact_rows!(
+            "WHERE superseded_by IS NOT NULL AND reaped_at IS NULL
               ORDER BY created_at DESC LIMIT ?",
             limit
         )
@@ -1469,10 +1493,8 @@ impl Store {
         limit: i64,
     ) -> Result<Vec<Chunk>> {
         // Neither buried nor superseded rows: each is listed elsewhere, and twice confused clients.
-        let rows = sqlx::query_as!(
-            crate::store::artifacts::ArtifactRow,
-            "SELECT * FROM artifacts
-              WHERE status = ? AND reaped_at IS NULL AND superseded_by IS NULL
+        let rows = artifact_rows!(
+            "WHERE status = ? AND reaped_at IS NULL AND superseded_by IS NULL
               ORDER BY created_at DESC LIMIT ?",
             status.as_str(),
             limit
@@ -1537,22 +1559,20 @@ impl Store {
         after: &super::Cursor,
         limit: i64,
     ) -> Result<Vec<Chunk>> {
-        let rows = sqlx::query_as!(
-            ArtifactRow,
-            r#"SELECT a.* FROM artifacts a
-              WHERE a.status = 'active' AND a.superseded_by IS NULL AND a.reaped_at IS NULL
-                AND a.provenance NOT IN ('passage', 'note')
-                AND a.audited_era IS NOT ?
-                AND (a.created_at > ? OR (a.created_at = ? AND a.id > ?))
-                AND (a.provenance = 'merged'
-                     OR a.flags LIKE '%"unchecked"%'
-                     OR a.cues LIKE '%"reap rescue%'
+        let rows = artifact_rows!(
+            r#"WHERE artifacts.status = 'active' AND artifacts.superseded_by IS NULL AND artifacts.reaped_at IS NULL
+                AND artifacts.provenance NOT IN ('passage', 'note')
+                AND artifacts.audited_era IS NOT ?
+                AND (artifacts.created_at > ? OR (artifacts.created_at = ? AND artifacts.id > ?))
+                AND (artifacts.provenance = 'merged'
+                     OR artifacts.flags LIKE '%"unchecked"%'
+                     OR artifacts.cues LIKE '%"reap rescue%'
                      OR EXISTS (SELECT 1 FROM corpus_actions c
                                  WHERE c.undone_at IS NULL
-                                   AND ((c.kind = 'condense' AND c.subject_id = a.id)
+                                   AND ((c.kind = 'condense' AND c.subject_id = artifacts.id)
                                      OR (c.kind = 'promote'
-                                         AND c.subject_id = a.corpus_id || '#' || a.segment_idx))))
-              ORDER BY a.created_at, a.id LIMIT ?"#,
+                                         AND c.subject_id = artifacts.corpus_id || '#' || artifacts.segment_idx))))
+              ORDER BY artifacts.created_at, artifacts.id LIMIT ?"#,
             era,
             after.at,
             after.at,
@@ -1599,12 +1619,14 @@ impl Store {
         Ok(())
     }
 
-    /// Shared verbatim by `reap_candidates` and `bury`'s re-check, so they cannot drift; binds
-    /// three copies of `now - min_age_secs`. Aliased `art` because the reminder clause joins
-    /// `artifacts` again, and a merged candidate's corpora come from `artifact_sources`.
+    /// Shared by `reap_candidates` and `bury`'s re-check, so they cannot drift; binds three copies
+    /// of `now - min_age_secs`. A merged candidate's corpora come from `artifact_sources`. A to-do's
+    /// note (`ORIGIN_TODO`) is never a candidate: Nextcloud may open it again.
     const REAPABLE: &str = "(art.status != 'active' OR art.superseded_by IS NOT NULL)
                 AND art.status != 'trashed'
                 AND art.protected = 0
+                AND NOT EXISTS (SELECT 1 FROM corpora todo
+                                 WHERE todo.id = art.corpus_id AND todo.origin = 'nextcloud')
                 AND art.reaped_at IS NULL
                 AND art.retired_at IS NOT NULL AND art.retired_at < ?
                 AND NOT EXISTS (SELECT 1 FROM moments m

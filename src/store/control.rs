@@ -1,7 +1,8 @@
 //! The control plane: identity and scheduling, one database per instance. Knowledge lives in
 //! per-tenant databases, so no tenant filter exists to forget.
 
-use crate::error::Result;
+use crate::error::{Error, Result};
+use crate::todo_sync::Account;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::str::FromStr;
 
@@ -46,6 +47,9 @@ pub struct VapidKeys {
     pub private: String,
     pub public: String,
 }
+
+/// How long a removed Nextcloud account can be brought back, in seconds.
+const NEXTCLOUD_UNDO: i64 = 10 * 60;
 
 #[derive(Clone)]
 pub struct Control {
@@ -134,7 +138,7 @@ impl Control {
     /// EXISTS` keeps old columns silently. `ADDITIVE` columns with harmless defaults are added.
     pub async fn migrate(&self) -> Result<()> {
         const SCHEMA: &str = include_str!("control_schema.sql");
-        const ADDITIVE: [(&str, &str, &str); 8] = [
+        const ADDITIVE: [(&str, &str, &str); 9] = [
             (
                 "users",
                 "theme",
@@ -164,6 +168,11 @@ impl Control {
                 "users",
                 "notify",
                 "ALTER TABLE users ADD COLUMN notify TEXT NOT NULL DEFAULT '{}'",
+            ),
+            (
+                "users",
+                "nextcloud",
+                "ALTER TABLE users ADD COLUMN nextcloud TEXT NOT NULL DEFAULT '{}'",
             ),
             (
                 "jobs",
@@ -401,6 +410,130 @@ impl Control {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// The connected account; one that was removed does not count.
+    pub async fn nextcloud(&self, subject: &str) -> Result<Option<Account>> {
+        let raw = sqlx::query_scalar!(
+            r#"SELECT json_extract(nextcloud, '$.account') AS "account?: String"
+                 FROM users WHERE subject = ?"#,
+            subject
+        )
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten();
+        // serde's own words can quote the value, and the value holds the password.
+        raw.map(|r| {
+            serde_json::from_str(&r)
+                .map_err(|_| Error::Store("the stored Nextcloud account cannot be read".into()))
+        })
+        .transpose()
+    }
+
+    /// `None` removes the account and keeps it for `undo_nextcloud_removal`. Storing one drops
+    /// whatever was kept.
+    pub async fn set_nextcloud(&self, subject: &str, a: Option<&Account>) -> Result<()> {
+        match a {
+            Some(a) => {
+                let stored = serde_json::json!({ "account": a }).to_string();
+                sqlx::query!(
+                    "UPDATE users SET nextcloud = ? WHERE subject = ?",
+                    stored,
+                    subject
+                )
+                .execute(&self.pool)
+                .await?;
+                Ok(())
+            }
+            None => self.remove_nextcloud(subject, super::now()).await,
+        }
+    }
+
+    /// `new` in place of `old`, only while `old` is still the connected one.
+    pub async fn replace_nextcloud(
+        &self,
+        subject: &str,
+        old: &Account,
+        new: &Account,
+    ) -> Result<bool> {
+        let old = serde_json::json!({ "account": old }).to_string();
+        let new = serde_json::json!({ "account": new }).to_string();
+        Ok(sqlx::query!(
+            "UPDATE users SET nextcloud = ?
+              WHERE subject = ?
+                AND json_extract(nextcloud, '$.account') = json_extract(?, '$.account')",
+            new,
+            subject,
+            old
+        )
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            > 0)
+    }
+
+    /// Without an account nothing changes, so removing twice does not lose the kept one.
+    async fn remove_nextcloud(&self, subject: &str, now: i64) -> Result<()> {
+        sqlx::query!(
+            "UPDATE users
+                SET nextcloud = json_object('removed', json_extract(nextcloud, '$.account'),
+                                            'removed_at', ?)
+              WHERE subject = ? AND json_extract(nextcloud, '$.account') IS NOT NULL",
+            now,
+            subject
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Whether there was a removed account to bring back, no older than ten minutes.
+    pub async fn undo_nextcloud_removal(&self, subject: &str) -> Result<bool> {
+        self.undo_nextcloud_removal_at(subject, super::now()).await
+    }
+
+    /// Checks the time itself: the purge may not have run yet.
+    async fn undo_nextcloud_removal_at(&self, subject: &str, now: i64) -> Result<bool> {
+        let before = now - NEXTCLOUD_UNDO;
+        Ok(sqlx::query!(
+            "UPDATE users
+                SET nextcloud = json_object('account', json_extract(nextcloud, '$.removed'))
+              WHERE subject = ? AND json_extract(nextcloud, '$.removed_at') > ?",
+            subject,
+            before
+        )
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            > 0)
+    }
+
+    /// Erases every removed account whose ten minutes are over, password included.
+    pub async fn purge_removed_nextcloud(&self, now: i64) -> Result<()> {
+        let before = now - NEXTCLOUD_UNDO;
+        // `CASE`, not `AND`: one row that is not JSON must not stop the others' erasure.
+        sqlx::query!(
+            "UPDATE users SET nextcloud = '{}'
+              WHERE CASE WHEN json_valid(nextcloud)
+                         THEN json_extract(nextcloud, '$.removed_at') <= ? END",
+            before
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Whom the to-do sync runs for: everyone with an account that is not paused. Read here, so
+    /// nobody else's database is opened to find out.
+    pub async fn nextcloud_subjects(&self) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar!(
+            r#"SELECT subject AS "subject!" FROM users
+                WHERE CASE WHEN json_valid(nextcloud)
+                           THEN json_extract(nextcloud, '$.account.paused') = 0 END
+                ORDER BY created_at, subject"#
+        )
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     /// One transaction, credentials first, identity last. `sessions`, `api_tokens` and `pair_grants` have no
@@ -724,6 +857,190 @@ mod tests {
         assert_eq!(c.notify("u").await.unwrap()["gotify"]["token"], "t");
     }
 
+    fn account(user: &str) -> Account {
+        Account {
+            url: "https://cloud.example.org".into(),
+            user: user.into(),
+            password: format!("secret-of-{user}"),
+            lists: vec![format!("/dav/calendars/{user}/tasks/")],
+            target: format!("/dav/calendars/{user}/tasks/"),
+            paused: false,
+        }
+    }
+
+    async fn stored(c: &Control, subject: &str) -> String {
+        sqlx::query_scalar!("SELECT nextcloud FROM users WHERE subject = ?", subject)
+            .fetch_one(&c.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn connected(subjects: &[&str]) -> Control {
+        let c = Control::memory().await.unwrap();
+        for s in subjects {
+            c.provision(s, None).await.unwrap();
+            c.set_nextcloud(s, Some(&account(s))).await.unwrap();
+        }
+        c
+    }
+
+    #[tokio::test]
+    async fn an_account_is_none_until_set_and_survives_a_reread() {
+        let c = Control::memory().await.unwrap();
+        c.provision("u", None).await.unwrap();
+        assert!(c.nextcloud("u").await.unwrap().is_none());
+        assert!(c.nextcloud("nobody").await.unwrap().is_none());
+        c.set_nextcloud("u", Some(&account("u"))).await.unwrap();
+        let a = c.nextcloud("u").await.unwrap().unwrap();
+        assert_eq!(
+            (a.key(), a.password, a.lists, a.target, a.paused),
+            (
+                "u@https://cloud.example.org".into(),
+                "secret-of-u".into(),
+                vec!["/dav/calendars/u/tasks/".to_string()],
+                "/dav/calendars/u/tasks/".into(),
+                false
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn an_account_is_replaced_only_while_it_is_the_connected_one() {
+        let c = connected(&["u"]).await;
+        let old = c.nextcloud("u").await.unwrap().unwrap();
+        let mut new = old.clone();
+        new.lists.clear();
+        c.set_nextcloud("u", None).await.unwrap();
+        assert!(!c.replace_nextcloud("u", &old, &new).await.unwrap());
+        assert!(c.nextcloud("u").await.unwrap().is_none(), "still removed");
+
+        // Also as the undo wrote it.
+        assert!(c.undo_nextcloud_removal("u").await.unwrap());
+        assert!(c.replace_nextcloud("u", &old, &new).await.unwrap());
+        assert!(c.nextcloud("u").await.unwrap().unwrap() == new);
+        assert!(!c.replace_nextcloud("u", &old, &old).await.unwrap());
+        assert!(c.nextcloud("u").await.unwrap().unwrap() == new);
+    }
+
+    #[tokio::test]
+    async fn a_removal_is_undone_within_ten_minutes_and_not_after() {
+        let c = connected(&["u"]).await;
+        c.remove_nextcloud("u", 1_000).await.unwrap();
+        assert!(c.nextcloud("u").await.unwrap().is_none());
+        // Removing again neither loses the kept account nor prolongs its time.
+        c.remove_nextcloud("u", 1_300).await.unwrap();
+
+        assert!(!c.undo_nextcloud_removal_at("u", 1_600).await.unwrap());
+        assert!(c.nextcloud("u").await.unwrap().is_none());
+
+        assert!(c.undo_nextcloud_removal_at("u", 1_599).await.unwrap());
+        let back = c.nextcloud("u").await.unwrap().unwrap();
+        assert_eq!(back.password, "secret-of-u");
+        assert_eq!(back.lists, account("u").lists);
+        assert!(!back.paused);
+        assert!(!c.undo_nextcloud_removal_at("u", 1_599).await.unwrap());
+        assert!(c.nextcloud("u").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_removal_can_be_undone_by_the_clock_on_the_wall() {
+        let c = connected(&["u"]).await;
+        c.set_nextcloud("u", None).await.unwrap();
+        c.purge_removed_nextcloud(crate::store::now())
+            .await
+            .unwrap();
+        assert!(c.undo_nextcloud_removal("u").await.unwrap());
+        assert!(c.nextcloud("u").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_removed_password_is_erased() {
+        let c = connected(&["u", "stays"]).await;
+        c.remove_nextcloud("u", 1_000).await.unwrap();
+        c.purge_removed_nextcloud(1_599).await.unwrap();
+        assert!(stored(&c, "u").await.contains("secret-of-u"));
+        c.purge_removed_nextcloud(1_600).await.unwrap();
+        assert_eq!(stored(&c, "u").await, "{}");
+        assert!(c.nextcloud("stays").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn connecting_another_account_drops_the_removed_one() {
+        let c = connected(&["u"]).await;
+        c.set_nextcloud("u", None).await.unwrap();
+        c.set_nextcloud("u", Some(&account("other"))).await.unwrap();
+        assert!(!stored(&c, "u").await.contains("secret-of-u"));
+        assert!(!c.undo_nextcloud_removal("u").await.unwrap());
+        assert_eq!(c.nextcloud("u").await.unwrap().unwrap().user, "other");
+    }
+
+    #[tokio::test]
+    async fn two_users_do_not_mix() {
+        let c = connected(&["a", "b"]).await;
+        c.provision("none", None).await.unwrap();
+        assert_eq!(c.nextcloud_subjects().await.unwrap(), ["a", "b"]);
+        assert_eq!(c.nextcloud("a").await.unwrap().unwrap().user, "a");
+        assert!(c.nextcloud("none").await.unwrap().is_none());
+
+        let mut paused = account("a");
+        paused.paused = true;
+        c.set_nextcloud("a", Some(&paused)).await.unwrap();
+        assert_eq!(c.nextcloud_subjects().await.unwrap(), ["b"]);
+        assert!(!c.nextcloud("b").await.unwrap().unwrap().paused);
+
+        c.set_nextcloud("b", None).await.unwrap();
+        assert!(c.nextcloud_subjects().await.unwrap().is_empty());
+        assert!(!c.undo_nextcloud_removal("a").await.unwrap());
+        assert!(c.nextcloud("b").await.unwrap().is_none());
+        assert!(c.nextcloud("a").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn one_unreadable_account_stops_nobody_else_and_quotes_nothing() {
+        let c = connected(&["a", "b", "c", "gone"]).await;
+        c.remove_nextcloud("gone", 0).await.unwrap();
+        for (subject, raw) in [
+            ("a", "secret-of-a, not JSON"),
+            ("b", r#"{"account": {"url": 1, "paused": "secret-of-b"}}"#),
+        ] {
+            sqlx::query!(
+                "UPDATE users SET nextcloud = ? WHERE subject = ?",
+                raw,
+                subject
+            )
+            .execute(&c.pool)
+            .await
+            .unwrap();
+            let e = c.nextcloud(subject).await.unwrap_err();
+            assert!(!format!("{e} {e:?}").contains("secret"), "{e:?}");
+        }
+        assert_eq!(c.nextcloud_subjects().await.unwrap(), ["c"]);
+        c.purge_removed_nextcloud(10_000).await.unwrap();
+        assert_eq!(stored(&c, "gone").await, "{}");
+    }
+
+    #[tokio::test]
+    async fn debug_output_hides_the_account() {
+        let c = connected(&["u"]).await;
+        let shown = format!("{:?}", c.nextcloud("u").await.unwrap());
+        for hidden in ["secret-of-u", "cloud.example.org", "/dav/"] {
+            assert!(!shown.contains(hidden), "{shown}");
+        }
+    }
+
+    #[tokio::test]
+    async fn deleting_a_user_takes_their_nextcloud_account_too() {
+        let c = connected(&["kept", "active", "removed"]).await;
+        c.set_nextcloud("removed", None).await.unwrap();
+        for s in ["active", "removed"] {
+            assert!(c.delete_user(s).await.unwrap());
+            c.provision(s, None).await.unwrap();
+            assert_eq!(stored(&c, s).await, "{}");
+            assert!(!c.undo_nextcloud_removal(s).await.unwrap());
+        }
+        assert_eq!(c.nextcloud_subjects().await.unwrap(), ["kept"]);
+    }
+
     #[tokio::test]
     async fn a_users_table_without_notify_gains_the_column() {
         let pool = empty_pool().await;
@@ -741,6 +1058,7 @@ mod tests {
         control.migrate().await.unwrap();
         control.provision("u", None).await.unwrap();
         assert_eq!(control.notify("u").await.unwrap(), serde_json::json!({}));
+        assert!(control.nextcloud("u").await.unwrap().is_none());
     }
 
     #[tokio::test]

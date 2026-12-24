@@ -1630,6 +1630,10 @@ async fn patch_artifact(
             .update_artifact_title(&cid, t.as_deref())
             .await?;
     }
+    let retitled = title.as_ref().is_some_and(|t| *t != held.title);
+    if retitled || text.as_ref().is_some_and(|t| *t != held.text) {
+        tenant.core.store.person_edited(&cid, retitled).await?;
+    }
     if let Some(c) = &category {
         tenant
             .core

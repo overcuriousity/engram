@@ -1,0 +1,62 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT a.id AS \"id!\", a.text, a.title, c.id AS \"corpus_id!\"\n                 FROM moments m\n                 JOIN artifacts a ON a.id = m.artifact_id\n                 JOIN corpora c ON c.id = a.corpus_id\n                WHERE m.id = ? AND c.origin = ? AND COALESCE(m.origin_corpus_id, c.id) = c.id\n                  AND a.status <> 'trashed'",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "artifacts",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "text",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "artifacts",
+            "name": "text"
+          }
+        }
+      },
+      {
+        "name": "title",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "artifacts",
+            "name": "title"
+          }
+        }
+      },
+      {
+        "name": "corpus_id!",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "corpora",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      true,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "9cf2da3db1b7fe74baa1f92b5869709181aae34e65bc96318b7cb51b4dc3cd3d"
+}

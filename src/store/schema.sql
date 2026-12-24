@@ -939,6 +939,11 @@ CREATE TABLE IF NOT EXISTS moments (
   -- row's current artifact can belong to a different note entirely -- which
   -- sank a note nobody had set a reminder on. Stamped once, never re-derived.
   origin_corpus_id TEXT,
+  -- A name given to this reminder in a calendar, shown instead of the note's.
+  label         TEXT,
+  -- The instant the series counts from, set when this one occurrence was moved
+  -- alone. NULL where the row sits on the series' own instant.
+  slot          INTEGER,
   created_at    INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_moments_open     ON moments(kind, done_at, at);
@@ -975,9 +980,77 @@ CREATE TABLE IF NOT EXISTS held_moments (
   moved_at      INTEGER,
   series_id     TEXT,
   origin_corpus_id TEXT,
+  label         TEXT,
+  slot          INTEGER,
   created_at    INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_held_moments_corpus ON held_moments(corpus_id);
+
+-- One reminder and its Nextcloud to-do. No foreign keys: a link outlives what it
+-- names, or the sync could not tell a removal from an entry it never knew.
+CREATE TABLE IF NOT EXISTS todo_links (
+  uid         TEXT NOT NULL,
+  -- "<user>@<server address>": connecting the same account again continues here.
+  account     TEXT NOT NULL,
+  moment_id   TEXT NOT NULL,
+  -- Where the moment was last seen; `moment_id` is what counts.
+  artifact_id TEXT NOT NULL,
+  list        TEXT NOT NULL,
+  href        TEXT NOT NULL,
+  etag        TEXT,
+  -- 'new' | 'linked' | 'aside' | 'removed'
+  state       TEXT NOT NULL,
+  -- 1: the note was made from the to-do.
+  made_there  INTEGER NOT NULL,
+  -- `todo_sync::Side` as JSON, as last synced.
+  base        TEXT NOT NULL,
+  -- With `made_there`: the note as the sync last wrote it; else the description engram last sent.
+  note_text   TEXT,
+  -- How often a person changed the note's title or text since.
+  edited      INTEGER NOT NULL DEFAULT 0,
+  -- The moment as JSON, when a person removed it; '{}' where it is gone for good.
+  dropped     TEXT,
+  -- What Nextcloud would not take, as `base`.
+  refused     TEXT,
+  -- 1: its to-do could not be found, and a person wants the reminder kept. Once the to-do turns
+  -- out to be gone, the reminder goes out again.
+  keep        INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (account, uid),
+  UNIQUE (account, moment_id)
+);
+CREATE INDEX IF NOT EXISTS idx_todo_links_moment ON todo_links(moment_id);
+
+-- Entries in ticked lists that have no link.
+CREATE TABLE IF NOT EXISTS todo_seen (
+  account TEXT NOT NULL,
+  href    TEXT NOT NULL,
+  list    TEXT NOT NULL,
+  etag    TEXT NOT NULL,
+  -- 'done' | 'repeats' | 'unreadable' | 'twice'
+  why     TEXT NOT NULL,
+  title   TEXT,
+  PRIMARY KEY (account, href)
+);
+
+-- One row: how the sync with Nextcloud stands.
+CREATE TABLE IF NOT EXISTS todo_sync (
+  id       INTEGER PRIMARY KEY CHECK (id = 1),
+  phase    TEXT NOT NULL,
+  last_ok  INTEGER,
+  failures INTEGER NOT NULL DEFAULT 0,
+  next_try INTEGER NOT NULL DEFAULT 0,
+  problem  TEXT,
+  -- The account this row speaks of, as in `todo_links`; another one starts anew.
+  account  TEXT,
+  -- The lists a person pressed Start for, as JSON; a further one asks again.
+  lists    TEXT,
+  -- `todo_sync::run::Shown` as JSON: what waits for a person's word.
+  shown    TEXT,
+  -- 1: a list that cannot be searched keeps some of the missing to-dos from being deleted here.
+  held_back INTEGER NOT NULL DEFAULT 0,
+  -- Entries the last pass left out because Nextcloud failed on them.
+  skipped   INTEGER NOT NULL DEFAULT 0
+);
 
 -- Where a reaped artifact's text goes. Never read by search, FTS, or the
 -- embedder; permanent by design — its purpose is that no reap verdict is

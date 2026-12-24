@@ -653,16 +653,17 @@ async fn put_artifact(
     if f.text.trim().is_empty() {
         return Err(Error::Validation("chunk text is empty".into()).into());
     }
+    // A form sends the other line ends, which are no change of anybody's.
+    let text = f.text.replace("\r\n", "\n");
     // As the API's edit: nothing in Trash is rewritten.
     let held = tenant.core.store.get_artifact(&cid).await?;
     if held.status == crate::store::artifacts::ArtifactStatus::Trashed {
         return Err(Error::NotFound.into());
     }
-    tenant
-        .core
-        .store
-        .update_artifact_text(&cid, &f.text)
-        .await?;
+    tenant.core.store.update_artifact_text(&cid, &text).await?;
+    if text != held.text.replace("\r\n", "\n") {
+        tenant.core.store.person_edited(&cid, false).await?;
+    }
     // The stored vector describes wording that no longer exists.
     tenant
         .core
@@ -1733,6 +1734,46 @@ mod tests {
             crate::store::artifacts::EmbedState::Pending,
             "the stored vector describes wording that no longer exists"
         );
+    }
+
+    #[tokio::test]
+    async fn saving_a_note_unchanged_is_no_edit() {
+        use crate::store::todo_links::{Link, State};
+        let (app, cookie, core) = app_session_and_core().await;
+        let side = crate::todo_sync::Side {
+            title: "Water the plants".into(),
+            description: "The fern first".into(),
+            ..Default::default()
+        };
+        let link = Link {
+            uid: "u1".into(),
+            account: "ada@https://cloud.example".into(),
+            moment_id: String::new(),
+            artifact_id: String::new(),
+            list: "/cal/tasks/".into(),
+            href: "/cal/tasks/u1.ics".into(),
+            etag: None,
+            state: State::Linked,
+            made_there: true,
+            base: side.clone(),
+            note_text: None,
+            edited: 0,
+            dropped: None,
+            refused: None,
+            keep: false,
+        };
+        let l = core.note_from_todo(&side, "UTC", link).await.unwrap();
+        let uri = format!("/ui/artifacts/{}", l.artifact_id);
+        let text = "Water+the+plants%0D%0A%0D%0AThe+fern+";
+        for (word, edited) in [("first", 0), ("last", 1)] {
+            let form = put_form(&uri, &cookie, &format!("text={text}{word}"));
+            let res = app.clone().oneshot(form).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let note = core.store.get_artifact(&l.artifact_id).await.unwrap();
+            assert_eq!(note.text, format!("Water the plants\n\nThe fern {word}"));
+            let links = core.store.todo_links(&l.account).await.unwrap();
+            assert_eq!(links[0].edited, edited, "{word}");
+        }
     }
 
     #[tokio::test]

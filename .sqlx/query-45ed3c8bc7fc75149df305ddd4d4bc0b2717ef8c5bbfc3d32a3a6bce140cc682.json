@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT metadata FROM corpora WHERE id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "metadata",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "corpora",
+            "name": "metadata"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "45ed3c8bc7fc75149df305ddd4d4bc0b2717ef8c5bbfc3d32a3a6bce140cc682"
+}

@@ -303,36 +303,14 @@ pub struct NotAReminderAnswer {
     pub undo: Option<String>,
 }
 
-/// Retracts the stage's reading; a reminder somebody set is left.
+/// Retracts the stage's reading; a reminder somebody set is left, unless it is linked to a to-do.
 async fn not_a_reminder(
     tenant: Tenant,
     Path(id): Path<String>,
 ) -> Result<Json<NotAReminderAnswer>> {
-    let m = tenant
-        .core
-        .store
-        .moment(&id)
-        .await?
-        .ok_or(Error::NotFound)?;
-    let takes_it_back = tenant
-        .core
-        .can_be_a_reminder(&m.artifact_id)
-        .await
-        .unwrap_or(false);
-    let did = tenant.core.set_reminder(&m.artifact_id, false).await?;
-    tenant
-        .core
-        .store
-        .undo_action_on(
-            &id,
-            crate::store::actions::Kind::Moment,
-            crate::store::actions::UndoneBy::Operator,
-            "not a reminder",
-        )
-        .await?;
-    Ok(Json(NotAReminderAnswer {
-        undo: (did && takes_it_back).then_some(m.artifact_id),
-    }))
+    let did = tenant.core.not_a_reminder(&id).await?;
+    let undo = did.ok_or(Error::NotFound)?.undo;
+    Ok(Json(NotAReminderAnswer { undo }))
 }
 
 /// The undo of `not_a_reminder`.

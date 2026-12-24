@@ -1,0 +1,74 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT href, list, etag, why, title FROM todo_seen WHERE account = ? ORDER BY href",
+  "describe": {
+    "columns": [
+      {
+        "name": "href",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_seen",
+            "name": "href"
+          }
+        }
+      },
+      {
+        "name": "list",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_seen",
+            "name": "list"
+          }
+        }
+      },
+      {
+        "name": "etag",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_seen",
+            "name": "etag"
+          }
+        }
+      },
+      {
+        "name": "why",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_seen",
+            "name": "why"
+          }
+        }
+      },
+      {
+        "name": "title",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_seen",
+            "name": "title"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "2af7cb926a27758dc696a64063092573d9507abfc10d90c6bdd7996a7fbe0a97"
+}

@@ -1,0 +1,194 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT uid, account, moment_id, artifact_id, list, href, etag, state, made_there,\n                    base, note_text, edited, dropped, refused, keep\n               FROM todo_links WHERE account = ? AND uid = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "uid",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_links",
+            "name": "uid"
+          }
+        }
+      },
+      {
+        "name": "account",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_links",
+            "name": "account"
+          }
+        }
+      },
+      {
+        "name": "moment_id",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_links",
+            "name": "moment_id"
+          }
+        }
+      },
+      {
+        "name": "artifact_id",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_links",
+            "name": "artifact_id"
+          }
+        }
+      },
+      {
+        "name": "list",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_links",
+            "name": "list"
+          }
+        }
+      },
+      {
+        "name": "href",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_links",
+            "name": "href"
+          }
+        }
+      },
+      {
+        "name": "etag",
+        "ordinal": 6,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_links",
+            "name": "etag"
+          }
+        }
+      },
+      {
+        "name": "state",
+        "ordinal": 7,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_links",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "name": "made_there",
+        "ordinal": 8,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "todo_links",
+            "name": "made_there"
+          }
+        }
+      },
+      {
+        "name": "base",
+        "ordinal": 9,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_links",
+            "name": "base"
+          }
+        }
+      },
+      {
+        "name": "note_text",
+        "ordinal": 10,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_links",
+            "name": "note_text"
+          }
+        }
+      },
+      {
+        "name": "edited",
+        "ordinal": 11,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "todo_links",
+            "name": "edited"
+          }
+        }
+      },
+      {
+        "name": "dropped",
+        "ordinal": 12,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_links",
+            "name": "dropped"
+          }
+        }
+      },
+      {
+        "name": "refused",
+        "ordinal": 13,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_links",
+            "name": "refused"
+          }
+        }
+      },
+      {
+        "name": "keep",
+        "ordinal": 14,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "todo_links",
+            "name": "keep"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "94aa39c41435f224e49366581f7b8e7c799595a87b96d339033855bd670304cf"
+}

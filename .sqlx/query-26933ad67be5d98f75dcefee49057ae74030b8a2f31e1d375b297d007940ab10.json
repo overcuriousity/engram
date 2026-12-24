@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM moments WHERE id IN (SELECT id FROM held_moments WHERE corpus_id = ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "26933ad67be5d98f75dcefee49057ae74030b8a2f31e1d375b297d007940ab10"
+}

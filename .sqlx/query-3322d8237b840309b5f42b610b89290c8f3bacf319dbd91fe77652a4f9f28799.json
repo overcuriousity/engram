@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE todo_links\n            SET artifact_id = (SELECT m.artifact_id FROM moments m\n                                WHERE m.id = todo_links.moment_id)\n          WHERE EXISTS (SELECT 1 FROM moments m\n                         WHERE m.id = todo_links.moment_id\n                           AND m.artifact_id <> todo_links.artifact_id)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "3322d8237b840309b5f42b610b89290c8f3bacf319dbd91fe77652a4f9f28799"
+}

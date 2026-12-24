@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE users SET nextcloud = ? WHERE subject = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "874e2a2e3bc88b66e62d0387ddff6ea8a3c92751be9c185511dc9931099e6fa9"
+}

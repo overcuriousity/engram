@@ -1,5 +1,6 @@
 {% extends "layout.html" %}
 {% block title %}Settings — engram{% endblock %}
+{% block live %} hx-ext="sse" sse-connect="/ui/live"{% endblock %}
 {% block content %}
 <div class="oc-page-head"><h1 class="oc-text-page">Settings</h1></div>
 <p class="muted">Signed in as <span class="mono">{{ account }}</span> · private to this account</p>
@@ -78,6 +79,8 @@
     <button class="oc-btn" type="button" hx-post="/ui/settings/notify/test" hx-vals='{"channel":"unifiedpush"}' hx-target="#notify-result">Test UnifiedPush</button>
   </div>
 </form>
+
+{{ nextcloud|safe }}
 
 {% if recommends %}
 <h2 class="oc-text-section">Place</h2>

@@ -1,5 +1,9 @@
+use super::artifacts::{CorpusSpan, NewArtifact, Provenance};
 use super::jobs::Stage;
+use super::moments::{Kind, NewMoment, Source};
+use super::todo_links::Link;
 use super::{Store, new_id, now};
+use crate::core::todo_note::ORIGIN_TODO;
 use crate::error::{Error, Result};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
@@ -174,6 +178,39 @@ impl Followup {
     }
 }
 
+/// See `Store::standing_of`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Standing {
+    pub todo: bool,
+    pub finished: bool,
+}
+
+/// A to-do on its way to being a note; see `Core::note_from_todo`.
+pub struct NewTodoNote<'a> {
+    pub title: &'a str,
+    pub text: &'a str,
+    pub tz: &'a str,
+    pub due: Option<i64>,
+    pub notified_at: Option<i64>,
+}
+
+/// Under the to-do's UID, so two with equal text are two sources, and neither is the capture that
+/// says the same.
+fn todo_hash(uid: &str, text: &str) -> String {
+    content_hash(format!("{ORIGIN_TODO}:{uid}\n{text}"))
+}
+
+/// For a to-do that came back while its earlier note still holds `todo_hash`, in Trash or under
+/// another account.
+fn todo_hash_again(uid: &str, text: &str, corpus_id: &str) -> String {
+    content_hash(format!("{ORIGIN_TODO}:{uid}\n{text}\n{corpus_id}"))
+}
+
+/// The note is all its lines.
+fn whole(text: &str) -> CorpusSpan {
+    CorpusSpan::located(1, (text.lines().count() as i64).max(1))
+}
+
 /// `ON CONFLICT(content_hash) DO NOTHING`; answers whether the row was written.
 async fn insert_corpus_row<'e>(
     exec: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
@@ -227,6 +264,23 @@ pub(crate) struct CorpusRow {
     pub retired_at: Option<i64>,
     pub auto_reread_at: Option<i64>,
     pub metadata: String,
+}
+
+/// `query_as!` over `corpora`, given what follows its `FROM`. Names the columns: the macro reads by
+/// position, and a base that gained a column by `ALTER TABLE` has it at the end.
+macro_rules! corpus_rows {
+    ($($rest:tt)+) => {
+        sqlx::query_as!(
+            $crate::store::corpora::CorpusRow,
+            "SELECT corpora.id, corpora.raw_text, corpora.origin, corpora.title_hint,
+                    corpora.content_hash, corpora.status, corpora.created_at, corpora.updated_at,
+                    corpora.coverage, corpora.shingles, corpora.near_dupe_of,
+                    corpora.near_dupe_score, corpora.source_url, corpora.restored_at,
+                    corpora.retired_at, corpora.auto_reread_at, corpora.metadata
+               FROM corpora "
+                + $($rest)+
+        )
+    };
 }
 
 fn row_to_corpus(r: CorpusRow) -> Corpus {
@@ -382,25 +436,17 @@ impl Store {
     }
 
     pub async fn get_corpus(&self, id: &str) -> Result<Corpus> {
-        let row = sqlx::query_as!(
-            crate::store::corpora::CorpusRow,
-            "SELECT * FROM corpora WHERE id = ?",
-            id
-        )
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(Error::NotFound)?;
+        let row = corpus_rows!("WHERE id = ?", id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(Error::NotFound)?;
         Ok(row_to_corpus(row))
     }
 
     pub async fn find_by_hash(&self, hash: &str) -> Result<Option<Corpus>> {
-        let row = sqlx::query_as!(
-            crate::store::corpora::CorpusRow,
-            "SELECT * FROM corpora WHERE content_hash = ?",
-            hash
-        )
-        .fetch_optional(&self.pool)
-        .await?;
+        let row = corpus_rows!("WHERE content_hash = ?", hash)
+            .fetch_optional(&self.pool)
+            .await?;
         Ok(row.map(row_to_corpus))
     }
 
@@ -628,9 +674,8 @@ impl Store {
     }
 
     pub async fn list_corpora(&self, limit: i64, offset: i64) -> Result<Vec<Corpus>> {
-        let rows = sqlx::query_as!(
-            crate::store::corpora::CorpusRow,
-            "SELECT * FROM corpora ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+        let rows = corpus_rows!(
+            "ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
             limit,
             offset
         )
@@ -683,13 +728,13 @@ impl Store {
     }
 
     pub async fn corpora_between(&self, from: i64, to: i64) -> Result<Vec<Corpus>> {
-        let rows = sqlx::query_as!(
-            crate::store::corpora::CorpusRow,
-            "SELECT * FROM corpora WHERE created_at >= ? AND created_at < ? ORDER BY created_at, id",
+        let rows = corpus_rows!(
+            "WHERE created_at >= ? AND created_at < ? ORDER BY created_at, id",
             from,
             to
-        ).fetch_all(&self.pool)
-            .await?;
+        )
+        .fetch_all(&self.pool)
+        .await?;
         Ok(rows.into_iter().map(row_to_corpus).collect())
     }
 
@@ -704,10 +749,8 @@ impl Store {
             Some((ts, id)) => (*ts, id.as_str()),
             None => (i64::MIN, ""),
         };
-        let rows = sqlx::query_as!(
-            crate::store::corpora::CorpusRow,
-            "SELECT * FROM corpora
-             WHERE created_at > ? OR (created_at = ? AND id > ?)
+        let rows = corpus_rows!(
+            "WHERE created_at > ? OR (created_at = ? AND id > ?)
              ORDER BY created_at ASC, id ASC LIMIT ?",
             ts,
             ts,
@@ -775,6 +818,237 @@ impl Store {
         Ok(Insertion::Created(src))
     }
 
+    /// In the shape of a finished reading, so no stage finds anything left to do but the embed:
+    /// one window, done and never promoted, and one note over all of it. `protected` stays a
+    /// person's mark: the origin alone keeps the base off this text. No shingles: a capture is not held against a to-do that resembles it. The caller queues the embed.
+    pub async fn insert_todo_note(&self, n: NewTodoNote<'_>, mut link: Link) -> Result<Link> {
+        let at = now();
+        let mut src = Corpus {
+            id: new_id(),
+            raw_text: n.text.to_string(),
+            origin: ORIGIN_TODO.into(),
+            title_hint: Some(n.title.to_string()),
+            content_hash: todo_hash(&link.uid, n.text),
+            status: CorpusStatus::Embedding,
+            created_at: at,
+            updated_at: at,
+            coverage: None,
+            shingles: vec![],
+            near_dupe_of: None,
+            near_dupe_score: None,
+            source_url: None,
+            restored_at: None,
+            auto_reread_at: None,
+            metadata: serde_json::json!({}),
+        };
+        let span = whole(n.text);
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !insert_corpus_row(&mut *tx, &src).await? {
+            src.content_hash = todo_hash_again(&link.uid, n.text, &src.id);
+            insert_corpus_row(&mut *tx, &src).await?;
+        }
+        sqlx::query!("UPDATE corpora SET coverage = 1.0 WHERE id = ?", &src.id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query!(
+            "INSERT INTO segments (corpus_id, idx, start_line, end_line, text, state, no_promote)
+             VALUES (?, 0, ?, ?, ?, 'done', 1)",
+            &src.id,
+            span.start_line,
+            span.end_line,
+            n.text
+        )
+        .execute(&mut *tx)
+        .await?;
+        let note = super::artifacts::insert_into(
+            &mut tx,
+            &src.id,
+            &[NewArtifact {
+                ordinal: 0,
+                text: n.text.to_string(),
+                corpus_span: Some(span),
+                title: Some(n.title.to_string()),
+                category: None,
+                tags: vec![],
+                segment_idx: Some(0),
+                caveats: vec![],
+            }],
+            Provenance::Captured,
+        )
+        .await?
+        .pop()
+        .ok_or_else(|| Error::Internal("a to-do's note was not written".into()))?;
+        let moment_id = super::moments::insert_moment_on(
+            &mut tx,
+            &NewMoment {
+                artifact_id: note.id.clone(),
+                kind: Kind::Due,
+                at: n.due,
+                tz: n.tz.to_string(),
+                rule: None,
+                source: Source::Set,
+                span: None,
+                series_id: None,
+            },
+        )
+        .await?;
+        sqlx::query!(
+            "UPDATE moments SET notified_at = ? WHERE id = ?",
+            n.notified_at,
+            &moment_id
+        )
+        .execute(&mut *tx)
+        .await?;
+        link.moment_id = moment_id;
+        link.artifact_id = note.id;
+        link.made_there = true;
+        link.note_text = Some(n.text.to_string());
+        super::todo_links::save_on(&mut tx, &link, 0).await?;
+        tx.commit().await?;
+        Ok(link)
+    }
+
+    /// Whether the moment still sits on the note that was made for it: a merge or a replacement
+    /// may have carried it onto another, whose text is not the to-do's.
+    pub async fn is_todo_note(&self, moment_id: &str, artifact_id: &str) -> Result<bool> {
+        let n: i64 = sqlx::query_scalar!(
+            "SELECT COUNT(*) FROM moments m
+               JOIN artifacts a ON a.id = m.artifact_id
+               JOIN corpora c ON c.id = a.corpus_id
+              WHERE m.id = ? AND a.id = ? AND c.origin = ?
+                AND COALESCE(m.origin_corpus_id, c.id) = c.id",
+            moment_id,
+            artifact_id,
+            ORIGIN_TODO
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(n > 0)
+    }
+
+    /// Whether the note was made from a to-do, and whether it is finished: it carries a reminder
+    /// that was ticked off, which retired its source, and none is open. Another note of that source
+    /// is not finished: what it says may still hold.
+    pub async fn standing_of(&self, artifact_id: &str) -> Result<Standing> {
+        let row = sqlx::query!(
+            r#"SELECT c.origin = ?1 AS "todo!: bool",
+                      c.retired_at IS NOT NULL
+                      AND EXISTS (SELECT 1 FROM moments d
+                                   WHERE d.artifact_id = a.id AND d.kind = 'due'
+                                     AND d.done_at IS NOT NULL)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM moments m JOIN artifacts h ON h.id = m.artifact_id
+                           WHERE m.kind = 'due' AND m.done_at IS NULL
+                             AND (m.artifact_id = a.id
+                                  OR COALESCE(m.origin_corpus_id, h.corpus_id) = c.id)
+                      ) AS "finished!: bool"
+                 FROM artifacts a JOIN corpora c ON c.id = a.corpus_id
+                WHERE a.id = ?2"#,
+            ORIGIN_TODO,
+            artifact_id
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        // A merge has no source of its own.
+        Ok(row.map_or_else(Standing::default, |r| Standing {
+            todo: r.todo,
+            finished: r.finished,
+        }))
+    }
+
+    /// Source, window and note together. The note's id where its own text or title changed and it
+    /// needs a new vector. See `Core::rewrite_todo_note`.
+    pub async fn rewrite_todo_note(
+        &self,
+        uid: &str,
+        moment_id: &str,
+        title: &str,
+        text: &str,
+    ) -> Result<Option<String>> {
+        let at = now();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // As `is_todo_note`; what is in Trash comes back as it went in.
+        let Some(note) = sqlx::query!(
+            r#"SELECT a.id AS "id!", a.text, a.title, c.id AS "corpus_id!"
+                 FROM moments m
+                 JOIN artifacts a ON a.id = m.artifact_id
+                 JOIN corpora c ON c.id = a.corpus_id
+                WHERE m.id = ? AND c.origin = ? AND COALESCE(m.origin_corpus_id, c.id) = c.id
+                  AND a.status <> 'trashed'"#,
+            moment_id,
+            ORIGIN_TODO
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Ok(None);
+        };
+        let mut hash = todo_hash(uid, text);
+        let taken: i64 = sqlx::query_scalar!(
+            "SELECT COUNT(*) FROM corpora WHERE content_hash = ? AND id <> ?",
+            &hash,
+            &note.corpus_id
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if taken > 0 {
+            hash = todo_hash_again(uid, text, &note.corpus_id);
+        }
+        sqlx::query!(
+            "UPDATE corpora SET raw_text = ?, content_hash = ?, title_hint = ?, updated_at = ?
+              WHERE id = ?",
+            text,
+            hash,
+            title,
+            at,
+            &note.corpus_id
+        )
+        .execute(&mut *tx)
+        .await?;
+        let span = whole(text);
+        sqlx::query!(
+            "UPDATE segments SET text = ?, start_line = ?, end_line = ? WHERE corpus_id = ? AND idx = 0",
+            text,
+            span.start_line,
+            span.end_line,
+            &note.corpus_id
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query!(
+            "UPDATE artifacts SET corpus_span = ? WHERE id = ?",
+            serde_json::to_string(&span).unwrap_or_default(),
+            &note.id
+        )
+        .execute(&mut *tx)
+        .await?;
+        let differs = note.text != text || note.title.as_deref() != Some(title);
+        if differs {
+            sqlx::query!(
+                "UPDATE artifacts
+                    SET text = ?, title = ?, embed_state = 'pending', embed_model = NULL,
+                        embed_rev = embed_rev + 1, updated_at = ?
+                  WHERE id = ?",
+                text,
+                title,
+                at,
+                &note.id
+            )
+            .execute(&mut *tx)
+            .await?;
+            // As a person's edit does; see `update_artifact_text`.
+            sqlx::query!(
+                "UPDATE rehearsals SET retired_at = ? WHERE artifact_id = ? AND retired_at IS NULL",
+                at,
+                &note.id
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(differs.then_some(note.id))
+    }
+
     pub async fn clear_read_text(&self, id: &str) -> Result<()> {
         sqlx::query!(
             "UPDATE corpora SET raw_text = '', shingles = '', updated_at = ? WHERE id = ?",
@@ -840,13 +1114,18 @@ impl Store {
         Ok(())
     }
 
+    /// The to-dos of its reminders go too. Where one source only gives way to another, call
+    /// `hand_linked_over` first.
     pub async fn delete_corpus(&self, id: &str) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        super::todo_links::mark_corpus_gone(&mut tx, id).await?;
         let res = sqlx::query!("DELETE FROM corpora WHERE id = ?", id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
         if res.rows_affected() == 0 {
             return Err(Error::NotFound);
         }
+        tx.commit().await?;
         Ok(())
     }
 }

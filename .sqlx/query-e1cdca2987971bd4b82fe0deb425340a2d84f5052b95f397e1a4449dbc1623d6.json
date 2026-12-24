@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT DISTINCT l.dropped AS \"dropped!\", l.artifact_id, a.corpus_id\n                 FROM todo_links l JOIN artifacts a ON a.id = l.artifact_id\n                WHERE l.dropped IS NOT NULL AND l.dropped <> ?1\n                  AND (json_extract(l.dropped, '$.artifact_id') = ?2\n                       OR (l.artifact_id = ?2\n                           AND NOT EXISTS (SELECT 1 FROM todo_links o\n                                            WHERE o.dropped IS NOT NULL\n                                              AND json_extract(o.dropped, '$.artifact_id') = ?2)))",
+  "describe": {
+    "columns": [
+      {
+        "name": "dropped!",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_links",
+            "name": "dropped"
+          }
+        }
+      },
+      {
+        "name": "artifact_id",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_links",
+            "name": "artifact_id"
+          }
+        }
+      },
+      {
+        "name": "corpus_id",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "artifacts",
+            "name": "corpus_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      true,
+      false,
+      true
+    ]
+  },
+  "hash": "e1cdca2987971bd4b82fe0deb425340a2d84f5052b95f397e1a4449dbc1623d6"
+}

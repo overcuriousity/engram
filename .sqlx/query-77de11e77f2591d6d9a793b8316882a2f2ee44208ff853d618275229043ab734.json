@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE segments SET text = ?, start_line = ?, end_line = ? WHERE corpus_id = ? AND idx = 0",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "77de11e77f2591d6d9a793b8316882a2f2ee44208ff853d618275229043ab734"
+}

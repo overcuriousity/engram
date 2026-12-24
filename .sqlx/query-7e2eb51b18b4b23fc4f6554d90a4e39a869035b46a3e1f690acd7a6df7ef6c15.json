@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) FROM moments\n              WHERE artifact_id = ? AND kind = 'due' AND done_at IS NULL\n                AND (notified_at IS NOT NULL OR snoozed_until IS NOT NULL\n                     OR label IS NOT NULL)",
+  "describe": {
+    "columns": [
+      {
+        "name": "COUNT(*)",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7e2eb51b18b4b23fc4f6554d90a4e39a869035b46a3e1f690acd7a6df7ef6c15"
+}

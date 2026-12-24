@@ -17,5 +17,6 @@ pub mod jobs;
 pub mod mcp;
 pub mod store;
 pub mod tenants;
+pub mod todo_sync;
 pub mod vector;
 pub mod web;
