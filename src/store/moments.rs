@@ -1225,25 +1225,49 @@ impl Store {
         Ok(n > 0)
     }
 
-    /// `delete_armed_occurrence` for a row with a series: the row written next in it, whatever date
-    /// it was given, on the same terms. Where that one is done, a later row is not this undo's.
-    pub async fn delete_armed_successor(&self, id: &str) -> Result<bool> {
+    /// `delete_armed_occurrence` within the row's own series. First the row at `reckoned`, even if it
+    /// was moved there, unless one written before it was finished since: that one armed it. Else the
+    /// row written next, whatever date it was given, if nobody touched it.
+    pub async fn delete_armed_successor(&self, id: &str, reckoned: Option<i64>) -> Result<bool> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let gone: Option<String> = sqlx::query_scalar!(
+        let mut gone: Option<String> = sqlx::query_scalar!(
             r#"DELETE FROM moments
               WHERE id = (SELECT n.id FROM moments n JOIN moments d ON d.series_id = n.series_id
-                           WHERE d.id = ?1 AND n.kind = 'due'
+                           WHERE d.id = ?1 AND n.kind = 'due' AND n.at = ?2 AND n.rule = d.rule
+                             AND n.artifact_id = d.artifact_id AND n.label IS d.label
+                             AND n.source = 'armed' AND n.done_at IS NULL
+                             AND n.notified_at IS NULL AND n.snoozed_until IS NULL
                              AND (n.created_at, n.id) > (d.created_at, d.id)
+                             AND NOT EXISTS
+                                 (SELECT 1 FROM moments b
+                                   WHERE b.series_id = d.series_id
+                                     AND b.done_at >= COALESCE(d.done_at, 0)
+                                     AND (b.created_at, b.id) > (d.created_at, d.id)
+                                     AND (b.created_at, b.id) < (n.created_at, n.id))
                            ORDER BY n.created_at, n.id LIMIT 1)
-                AND artifact_id = (SELECT artifact_id FROM moments WHERE id = ?1)
-                AND label IS (SELECT label FROM moments WHERE id = ?1)
-                AND source = 'armed' AND done_at IS NULL AND moved_at IS NULL
-                AND notified_at IS NULL AND snoozed_until IS NULL
               RETURNING id AS "id!""#,
-            id
+            id,
+            reckoned
         )
         .fetch_optional(&mut *tx)
         .await?;
+        if gone.is_none() {
+            gone = sqlx::query_scalar!(
+                r#"DELETE FROM moments
+                  WHERE id = (SELECT n.id FROM moments n JOIN moments d ON d.series_id = n.series_id
+                               WHERE d.id = ?1 AND d.done_at IS NOT NULL AND n.kind = 'due'
+                                 AND (n.created_at, n.id) > (d.created_at, d.id)
+                               ORDER BY n.created_at, n.id LIMIT 1)
+                    AND artifact_id = (SELECT artifact_id FROM moments WHERE id = ?1)
+                    AND label IS (SELECT label FROM moments WHERE id = ?1)
+                    AND source = 'armed' AND done_at IS NULL AND moved_at IS NULL
+                    AND notified_at IS NULL AND snoozed_until IS NULL
+                  RETURNING id AS "id!""#,
+                id
+            )
+            .fetch_optional(&mut *tx)
+            .await?;
+        }
         if let Some(gone) = &gone {
             mark_moment_gone(&mut tx, gone).await?;
         }
