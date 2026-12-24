@@ -113,25 +113,39 @@ impl World {
                 );
                 self.set(&ics.replace("END:VCALENDAR", &one));
             }
-            App::Tablet => self.set(&tablet(&todo.side, true)),
+            App::Tablet => self.set(&tablet(&plain(&ics), true, BERLIN)),
         }
     }
 }
 
-/// What the BOOX calendar leaves of an entry.
-fn tablet(side: &Side, is_done: bool) -> String {
+/// The to-do as an app reads it that knows neither rules nor exceptions.
+fn plain(ics: &str) -> Side {
+    let end = ics.find("END:VTODO").unwrap();
+    let lines = ics[..end].split_inclusive("\r\n");
+    let kept = lines.filter(|l| !l.starts_with("RRULE") && !l.starts_with("EXDATE"));
+    let one = kept.collect::<String>() + "END:VTODO\r\nEND:VCALENDAR\r\n";
+    ical::read(&one, BERLIN).unwrap().side
+}
+
+/// What the BOOX calendar leaves of an entry: a timed due in its own zone, whatever that had been.
+fn tablet(side: &Side, is_done: bool, zone: Tz) -> String {
     let due = chrono::DateTime::from_timestamp(side.due.unwrap(), 0).unwrap();
+    let due = match side.all_day {
+        true => format!("VALUE=DATE:{}", due.with_timezone(&BERLIN).format("%Y%m%d")),
+        false => {
+            let due = due.with_timezone(&zone).format("%Y%m%dT%H%M%S");
+            format!("TZID={}:{due}", zone.name())
+        }
+    };
     let state = match is_done {
         true => "COMPLETED:20260821T135200Z",
         false => "STATUS:NEEDS-ACTION",
     };
     format!(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//com.onyx.mail//iCal4j//EN\r\nBEGIN:VTODO\r\n\
-         UID:s1\r\nSUMMARY:{}\r\nDESCRIPTION:{}\r\nDUE:{}\r\n{state}\r\n\
+         UID:s1\r\nSUMMARY:{}\r\nDESCRIPTION:{}\r\nDUE;{due}\r\n{state}\r\n\
          END:VTODO\r\nEND:VCALENDAR\r\n",
-        side.title,
-        side.description,
-        due.format("%Y%m%dT%H%M%SZ"),
+        side.title, side.description,
     )
 }
 
@@ -159,12 +173,13 @@ async fn a_repeating_todo_comes_in_as_one_repeating_reminder() {
 #[tokio::test]
 async fn every_app_ticks_in_turn() {
     use App::*;
-    let w = World::series(PLANTS).await;
+    let mut w = World::series(PLANTS).await;
     let apps = [
         Mover, Excepter, Tablet, Engram, Closer, Excepter, Engram, Tablet, Mover,
     ];
     for (n, app) in (1..).zip(apps) {
         let case = format!("{n}: {app:?}");
+        w.core.clock = Clock::Fixed(week(n - 1));
         w.tick(app).await;
         let plan = w.plan().await.unwrap();
         assert!(plan.removed_here().is_empty() && plan.removed_there().is_empty());
@@ -539,7 +554,7 @@ async fn an_edit_on_the_tablet_leaves_the_rule_standing() {
     let mut side = w.there("s1");
     side.title = "Water the fern".into();
     side.due = Some(week(0) + HOUR);
-    w.set(&tablet(&side, false));
+    w.set(&tablet(&side, false, BERLIN));
     w.pass().await;
     w.is_quiet("edited").await;
     assert_eq!(
@@ -553,6 +568,261 @@ async fn an_edit_on_the_tablet_leaves_the_rule_standing() {
     );
     assert!(w.ics().contains("RRULE:FREQ=WEEKLY;COUNT=10\r\n"));
     assert!(!t.drops_rules, "or a rule taken away later would come back");
+}
+
+/// The entry stays at its first date while exceptions tick it, and the BOOX calendar sees no more
+/// than that one.
+#[tokio::test]
+async fn the_tablet_writes_a_date_that_has_passed() {
+    let named = |rule: &'static str| [&PLANTS[..5], &[rule]].concat();
+    let left_out = [PLANTS, &["EXDATE;TZID=Europe/Berlin:20260929T080000"]].concat();
+    let days = vec![
+        "SUMMARY:Water the plants",
+        "DUE;VALUE=DATE:20260929",
+        "RRULE:FREQ=WEEKLY;COUNT=10",
+    ];
+    for (lines, is_ticked, left) in [
+        (PLANTS.to_vec(), true, Some(9)),
+        (named("RRULE:FREQ=WEEKLY;BYDAY=TU;COUNT=10"), true, Some(9)),
+        (named("RRULE:FREQ=WEEKLY;BYDAY=TU"), true, None),
+        (left_out, false, Some(9)),
+        (days, true, Some(9)),
+    ] {
+        for zone in [BERLIN, Tz::America__New_York] {
+            for act in ["rename", "tick before its day", "tick on its day", "both"] {
+                let case = format!("{lines:?} {zone} {act}");
+                let mut w = World::series(&lines).await;
+                if is_ticked {
+                    // By the start, which is the due where there is no other.
+                    let id = match lines[1].contains("VALUE=DATE") {
+                        true => ";VALUE=DATE:20260929",
+                        false => ";TZID=Europe/Berlin:20260929T080000",
+                    };
+                    let one = format!(
+                        "BEGIN:VTODO\r\nUID:s1\r\nRECURRENCE-ID{id}\r\nSTATUS:COMPLETED\r\n\
+                         END:VTODO\r\nEND:VCALENDAR"
+                    );
+                    w.set(&w.ics().replace("END:VCALENDAR", &one));
+                    w.pass().await;
+                }
+                w.is_quiet(&case).await;
+                let (first, done) = (w.standing().await, w.finished().await);
+                assert_eq!(first.at, Some(week(1)), "{case}");
+
+                let mut side = plain(&w.ics());
+                assert_eq!(side.due, Some(week(0)), "{case}: the entry stays there");
+                if act == "rename" {
+                    side.title = "Water the fern".into();
+                }
+                if act == "tick on its day" {
+                    w.core.clock = Clock::Fixed(week(1) - 2 * HOUR);
+                }
+                if act == "both" {
+                    w.tick(App::Engram).await;
+                }
+                w.set(&tablet(&side, act.starts_with("tick"), zone));
+                w.pass().await;
+                w.is_quiet(&case).await;
+
+                let n = i64::from(matches!(act, "tick on its day" | "both"));
+                let m = w.standing().await;
+                assert_eq!(m.at, Some(week(1 + n)), "{case}");
+                assert_eq!(m.id == first.id, n == 0, "{case}");
+                assert_eq!(w.finished().await as i64, done as i64 + n, "{case}");
+                let t = w.todo();
+                assert_eq!((t.side.due, t.side.done), (m.at, false), "{case}");
+                assert_eq!(t.side.all_day, side.all_day, "{case}");
+                assert_eq!(t.side.title, side.title, "{case}");
+                let left = left.map(|left| left - n as u32);
+                assert_eq!(t.series.unwrap().left, left, "{case}");
+                assert_eq!(w.link().await.series.unwrap().left, left, "{case}");
+            }
+        }
+    }
+}
+
+/// Another app moves a date, and the rule goes on naming the day it was on.
+#[tokio::test]
+async fn a_date_moved_off_its_rule_there_takes_the_rule_along() {
+    let yearly = "RRULE:FREQ=YEARLY;BYMONTH=9;BYMONTHDAY=30;COUNT=5";
+    let nine = |day: &str| at(&format!("{day}T09:00:00"), 0);
+    for (lines, moves, to, rule, next) in [
+        (
+            vec!["DUE;TZID=Europe/Berlin:20260930T090000", yearly],
+            vec![("20260930", "20261001")],
+            "2026-10-01",
+            "FREQ=YEARLY;BYMONTH=10;BYMONTHDAY=1;COUNT=5",
+            "2027-10-01",
+        ),
+        (
+            vec!["DUE;VALUE=DATE:20260930", yearly],
+            vec![("20260930", "20261001")],
+            "2026-10-01",
+            "FREQ=YEARLY;BYMONTH=10;BYMONTHDAY=1;COUNT=5",
+            "2027-10-01",
+        ),
+        // From Monday to Wednesday.
+        (
+            vec![
+                "DTSTART;TZID=Europe/Berlin:20260928T080000",
+                "DUE;TZID=Europe/Berlin:20260930T090000",
+                "RRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=5",
+            ],
+            vec![("20260930", "20261001"), ("20260928", "20260929")],
+            "2026-10-01",
+            "FREQ=WEEKLY;BYDAY=TU;COUNT=5",
+            "2026-10-08",
+        ),
+        (
+            vec![
+                "DTSTART;TZID=Europe/Berlin:20261005T080000",
+                "DUE;TZID=Europe/Berlin:20261007T090000",
+                "RRULE:FREQ=MONTHLY;BYMONTHDAY=5;COUNT=5",
+            ],
+            vec![("20261007", "20261008"), ("20261005", "20261006")],
+            "2026-10-08",
+            "FREQ=MONTHLY;BYMONTHDAY=6;COUNT=5",
+            "2026-11-08",
+        ),
+    ] {
+        let case = lines.join(" ");
+        let w = World::series(&[&["SUMMARY:Pay rent"], &lines[..]].concat()).await;
+        let first = w.standing().await;
+        let put = |back: bool| {
+            let ics = moves.iter().fold(w.ics(), |ics, (from, to)| match back {
+                true => ics.replace(&format!(":{to}"), &format!(":{from}")),
+                false => ics.replace(&format!(":{from}"), &format!(":{to}")),
+            });
+            w.set(&ics);
+        };
+        for back in [false, true, false] {
+            put(back);
+            let there = plain(&w.ics());
+            w.pass().await;
+            w.is_quiet(&case).await;
+            let m = w.standing().await;
+            let due = if back { first.at } else { Some(nine(to)) };
+            assert_eq!((&m.id, m.at), (&first.id, due), "{case}");
+            assert_eq!(plain(&w.ics()), there, "{case}: the dates stay as given");
+            assert_eq!(w.ics().contains(rule), !back, "{case}: {}", w.ics());
+            assert_eq!(w.todo().series.unwrap().left, Some(5), "{case}");
+            assert!(w.seen().await.is_empty(), "{case}");
+        }
+        w.tick(App::Engram).await;
+        w.pass().await;
+        w.is_quiet(&case).await;
+        assert_eq!(w.standing().await.at, Some(nine(next)), "{case}");
+        assert_eq!(w.there("s1").due, Some(nine(next)), "{case}");
+        assert_eq!(w.todo().series.unwrap().left, Some(4), "{case}");
+    }
+}
+
+/// Where the rule cannot go along, both sides wait as they are until it fits again.
+#[tokio::test]
+async fn a_date_the_known_rule_does_not_fit_waits() {
+    let lines = [
+        "SUMMARY:Pay rent",
+        "DTSTART;TZID=Europe/Berlin:20261005T080000",
+        "DUE;TZID=Europe/Berlin:20261007T090000",
+        "RRULE:FREQ=MONTHLY;BYMONTHDAY=5",
+    ];
+    let first = at("2026-10-07T09:00:00", 0);
+    for act in ["nothing", "ticked", "removed", "another rule"] {
+        let w = World::series(&lines).await;
+        let m = w.standing().await;
+        let fits = w.ics();
+        w.set(&fits.replace(
+            "DUE;TZID=Europe/Berlin:20261007",
+            "DUE;TZID=Europe/Berlin:20261030",
+        ));
+        let (there, link) = (w.ics(), w.link().await);
+        let waits = async || {
+            assert_eq!(w.pass().await, Outcome::default(), "{act}");
+            w.is_quiet(act).await;
+            assert_eq!((w.ics(), w.link().await), (there.clone(), link.clone()));
+            let seen = w.seen().await;
+            assert_eq!(seen.len(), 1, "{act}");
+            assert_eq!(seen[0].why, Why::Repeats, "{act}");
+        };
+        waits().await;
+        assert_eq!(w.standing().await.at, Some(first), "{act}");
+        match act {
+            "ticked" => {
+                w.tick(App::Engram).await;
+                w.pass().await;
+                w.is_quiet(act).await;
+                assert_eq!(w.ics(), there);
+            }
+            "removed" => {
+                drop(w.core.not_a_reminder(&m.id).await.unwrap().unwrap());
+                w.pass().await;
+                w.is_quiet(act).await;
+                assert_eq!(w.ics(), there);
+            }
+            "another rule" => {
+                w.set(&there.replace("FREQ=MONTHLY;BYMONTHDAY=5", "FREQ=HOURLY"));
+                w.pass().await;
+                assert!(w.open().await.is_empty(), "as a rule changed always did");
+                continue;
+            }
+            _ => {}
+        }
+        w.set(&fits);
+        w.pass().await;
+        w.is_quiet(act).await;
+        assert!(w.seen().await.is_empty(), "{act}");
+        if act == "removed" {
+            assert!(w.nc.uids("tasks").is_empty() && w.open().await.is_empty());
+            continue;
+        }
+        let due = match act {
+            "ticked" => at("2026-11-07T09:00:00", 0),
+            _ => first,
+        };
+        assert_eq!(w.standing().await.at, Some(due), "{act}");
+        assert_eq!(w.there("s1").due, Some(due), "{act}");
+    }
+}
+
+/// An app that knows no exceptions takes the rule away and leaves them in the file.
+#[tokio::test]
+async fn a_rule_taken_away_beside_exceptions_leaves_the_open_date() {
+    let days = [PLANTS[0], "DUE;VALUE=DATE:20260929", PLANTS[5]];
+    for lines in [PLANTS, &days] {
+        for done_here in [false, true] {
+            let case = format!("{} {done_here}", lines.len());
+            let w = World::series(lines).await;
+            if lines.len() == 3 {
+                let one = "BEGIN:VTODO\r\nUID:s1\r\nRECURRENCE-ID;VALUE=DATE:20260929\r\n\
+                           STATUS:COMPLETED\r\nEND:VTODO\r\nEND:VCALENDAR";
+                w.set(&w.ics().replace("END:VCALENDAR", one));
+            } else {
+                w.tick(App::Excepter).await;
+            }
+            w.pass().await;
+            let m = w.standing().await;
+            assert_eq!(m.at, Some(week(1)), "{case}");
+            if done_here {
+                w.tick(App::Engram).await;
+            }
+            w.set(&w.ics().replace("RRULE:FREQ=WEEKLY;COUNT=10\r\n", ""));
+            for _ in 0..2 {
+                w.pass().await;
+            }
+            w.is_quiet(&case).await;
+            let side = w.there("s1");
+            assert_eq!((side.due, side.done), (Some(week(1)), done_here), "{case}");
+            assert_eq!(side.all_day, lines.len() == 3, "{case}");
+            assert_eq!(w.link().await.series, None, "{case}");
+            if done_here {
+                assert!(w.open().await.is_empty(), "{case}");
+            } else {
+                let now = w.standing().await;
+                assert_eq!((now.id, now.at), (m.id, Some(week(1))), "{case}");
+                assert_eq!(now.rule, None, "{case}");
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -781,7 +1051,7 @@ async fn an_act_before_engrams_half_wins() {
     let w = World::series(PLANTS).await;
     let m = w.standing().await;
     let moved = ical::edit(&w.ics(), &later, BERLIN, NOW).unwrap();
-    w.set(&tablet(&ical::read(&moved, BERLIN).unwrap().side, false));
+    w.set(&tablet(&plain(&moved), false, BERLIN));
     let core = w.core.clone();
     w.nc.before_next_write(move |_| async move {
         drop(core.not_a_reminder(&m.id).await.unwrap().unwrap());
@@ -957,6 +1227,11 @@ const CASES: &[&str] = &[
     "gone there",
     "removed here",
     "back",
+    "moved there and ticked here",
+    "off its rule",
+    "off its rule and ticked here",
+    "renamed behind",
+    "off there behind",
 ];
 
 /// Both sides after a stopped pass and some whole ones, and whether that one came to its end.
@@ -970,9 +1245,17 @@ async fn stopped(case: &str, stop: Stop) -> (bool, String) {
     w.core.store = store.unwrap();
     let last = [&PLANTS[..5], &["RRULE:FREQ=WEEKLY;COUNT=1"]].concat();
     let out = [PLANTS, &["EXDATE;TZID=Europe/Berlin:20261006T080000"]].concat();
+    let endless = [&PLANTS[..5], &["RRULE:FREQ=WEEKLY"]].concat();
+    let yearly = [
+        "SUMMARY:Pay rent",
+        "DUE;TZID=Europe/Berlin:20260930T090000",
+        "RRULE:FREQ=YEARLY;BYMONTH=9;BYMONTHDAY=30",
+    ];
     w.put(
         "s1",
         match case {
+            "moved there and ticked here" => &endless,
+            "off its rule" | "off its rule and ticked here" => &yearly,
             "last here" | "last there" | "last closed" | "undo the last" => &last,
             "left out" => &out,
             "repeats now" => &PLANTS[..5],
@@ -1005,12 +1288,15 @@ async fn stopped(case: &str, stop: Stop) -> (bool, String) {
             w.core.uncomplete_moment(&first.id).await.unwrap();
         }
         "move here" => drop(edit(week(0) + DAY, Some("FREQ=WEEKLY")).await.unwrap()),
-        "move there" => {
+        "move there" | "moved there and ticked here" => {
             let to = Change {
                 due: Some(Some(week(0) + DAY)),
                 ..Change::default()
             };
             w.set(&ical::edit(&w.ics(), &to, BERLIN, NOW).unwrap());
+            if case != "move there" {
+                w.tick(App::Engram).await;
+            }
         }
         "tick and move here" => {
             w.tick(App::Engram).await;
@@ -1046,6 +1332,23 @@ async fn stopped(case: &str, stop: Stop) -> (bool, String) {
             w.core.not_a_reminder(&next.id).await.unwrap().unwrap();
             if case == "back" {
                 w.set(&ical::edit(&w.ics(), &title("Water them all"), BERLIN, NOW).unwrap());
+            }
+        }
+        "off its rule" | "off its rule and ticked here" => {
+            w.set(&w.ics().replace(":20260930", ":20261001"));
+            if case != "off its rule" {
+                w.tick(App::Engram).await;
+            }
+        }
+        "renamed behind" | "off there behind" => {
+            w.tick(App::Excepter).await;
+            w.pass().await;
+            if case == "renamed behind" {
+                let mut side = plain(&w.ics());
+                side.title = "Water them all".into();
+                w.set(&tablet(&side, false, BERLIN));
+            } else {
+                w.set(&w.ics().replace("RRULE:FREQ=WEEKLY;COUNT=10\r\n", ""));
             }
         }
         other => panic!("{other}"),

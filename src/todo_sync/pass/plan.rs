@@ -484,8 +484,28 @@ impl Planner<'_> {
                             series: link.series.clone(),
                             closed_early: false,
                             drops_rules: false,
+                            is_refit: false,
                         };
                         (there_of(&known.side), Some(known))
+                    }
+                    Content::Todo(todo, ics)
+                        if todo.repeats
+                            && let Some(known) = &link.series
+                            && ical::has_rule_of(ics, known, self.tz) =>
+                    {
+                        // Only its dates left the rule: nobody ended this pair.
+                        let new = ical::refit(ics, known, self.tz, self.core.clock.now());
+                        let Some((new, todo)) =
+                            new.and_then(|n| ical::read(&n, self.tz).map(|t| (n, t)))
+                        else {
+                            self.note_seen(e, Why::Repeats, Some(&todo.side.title));
+                            return Ok(());
+                        };
+                        let entry = Entry {
+                            is_refit: true,
+                            ..fetched(e, &todo, &new)
+                        };
+                        (there_of(&todo.side), Some(entry))
                     }
                     Content::Todo(todo, ics) => {
                         if todo.repeats {
@@ -651,6 +671,7 @@ impl Planner<'_> {
             turn: turn.map(Box::new),
         };
         let h = match &here {
+            Here::Hidden if entry.is_refit => return None,
             Here::Hidden => {
                 // Compared once the note shows again; until then only its place is noted.
                 let is_same = is_same_rule && entry.series.is_some() && !entry.closed_early;
@@ -679,6 +700,9 @@ impl Planner<'_> {
         };
 
         let mut turn = self.turn_of(&local, &entry)?;
+        if entry.is_refit && !turn.asks() && turn.series.is_some() {
+            turn.ask = Ask::Refit;
+        }
         // Without the date and the done mark, which the turn settles.
         let texts = |s: &Side| Side {
             title: s.title.clone(),
@@ -1085,6 +1109,7 @@ fn fetched(e: &Found, todo: &Todo, ics: &str) -> Entry {
         series: todo.series.clone(),
         closed_early: todo.closed_early,
         drops_rules: todo.drops_rules,
+        is_refit: false,
     }
 }
 

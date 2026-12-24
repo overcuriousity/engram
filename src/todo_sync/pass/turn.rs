@@ -83,6 +83,10 @@ pub(super) enum Ask {
     Move,
     /// The last date is done.
     Finish,
+    /// Its rule goes along with the date somebody moved there.
+    Refit,
+    /// No series any more, it goes from the date it was left at to the open one.
+    Bring,
 }
 
 /// Where both sides are to stand, and what that takes.
@@ -133,6 +137,7 @@ fn place(known: &Known, theirs: &Theirs, due: Option<i64>, tz: Tz) -> (Moved, Se
         left,
         row: old.row.clone(),
         asked: old.asked.clone(),
+        sent: None,
         ..now.clone()
     };
     if known.is_new {
@@ -351,11 +356,34 @@ fn after_moved(
     (from, next)
 }
 
+/// Exceptions tick a series and leave the entry at the date it had. An app that keeps no rule then
+/// writes that date, and means the open one: whether it did, and the side as it is meant.
+fn at_open_date(known: &Known, theirs: &Theirs, now: i64, tz: Tz) -> (Side, bool) {
+    let mut side = theirs.side.clone();
+    let is_written = side.due.is_some() && side.due == ical::written_due(known.series, tz);
+    if theirs.series.is_some() || known.is_new || !is_written {
+        return (side, false);
+    }
+    let Some(open) = known.base.due.filter(|&due| Some(due) != side.due) else {
+        return (side, false);
+    };
+    // Before its day, a tick is one of a date that has passed.
+    let day =
+        |at| chrono::DateTime::from_timestamp(at, 0).map(|d| d.with_timezone(&tz).date_naive());
+    if !known.base.done && side.due < Some(known.series.slot) && day(now) < day(open) {
+        side.done = false;
+    }
+    side.due = Some(open);
+    (side, true)
+}
+
 /// `None`: there is no next date although the rule has not ended, so nothing is known, and nothing
 /// is done.
 pub(super) fn judge(known: &Known, ours: &Ours, theirs: &Theirs, now: i64, tz: Tz) -> Option<Turn> {
-    let (side, base) = (theirs.side, known.base);
-    let is_lost = theirs.series.is_none() && (theirs.drops_rules || side.done);
+    let base = known.base;
+    let is_lost = theirs.series.is_none() && (theirs.drops_rules || theirs.side.done);
+    let (side, is_behind) = at_open_date(known, theirs, now, tz);
+    let side = &side;
     // The BOOX calendar may drop a due it was not given as one.
     let due = if is_lost {
         side.due.or(base.due)
@@ -416,6 +444,9 @@ pub(super) fn judge(known: &Known, ours: &Ours, theirs: &Theirs, now: i64, tz: T
             t.ask = Ask::Move;
             t.due = row.due;
             t.all_day = false;
+        }
+        if is_behind && t.ask == Ask::Nothing {
+            t.ask = Ask::Bring;
         }
         return Some(t);
     }
@@ -564,6 +595,19 @@ pub(super) fn judge(known: &Known, ours: &Ours, theirs: &Theirs, now: i64, tz: T
             // The date that was moved there is done here.
             (Moved::Elsewhere, Stand::Ticked { at }) => match mine {
                 Some(mine) if is_put_off || ours.restated.is_some() => to_mine(Some(mine), false)?,
+                // engram's own write, by a pass that was stopped after it.
+                _ if let Some(sent) = known.series.sent
+                    && due == Some(sent.due) =>
+                {
+                    if ours.since.len() > sent.ticks {
+                        let next = seen.after(at, zone);
+                        let has_ended = seen.has_ended(at, zone);
+                        to_mine(next.map(|s| (s.clone(), Some(s.slot))), has_ended)?
+                    } else {
+                        let act = if is_open { Act::Keep } else { Act::Arm };
+                        turn(act, Ask::Nothing, seen.clone(), due, false)
+                    }
+                }
                 _ => {
                     let (from, next) = after_moved(known.series, &seen, ours, at, zone);
                     let has_ended = from.has_ended(at.max(from.slot), zone);
@@ -636,6 +680,7 @@ mod tests {
             ],
             row: Some("r".into()),
             asked: None,
+            sent: None,
         }
     }
 

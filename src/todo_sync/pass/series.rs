@@ -13,7 +13,7 @@ use crate::store::moments::{Moment, Place};
 use crate::store::todo_links::Link;
 use crate::todo_sync::ical::{self, Change, Refusal, Todo};
 use crate::todo_sync::merge::{Here, Verdict};
-use crate::todo_sync::{Series, Side, TodoError};
+use crate::todo_sync::{Series, Side, TodoError, Underway};
 
 /// The entry as it is to be written, and as it then reads.
 fn compose(
@@ -24,9 +24,14 @@ fn compose(
     tz: Tz,
     now: i64,
 ) -> Result<(String, Todo), Refusal> {
-    let was = ical::read(ics, tz).filter(|t| !t.repeats);
-    let was = was.ok_or(Refusal::Unreadable)?;
     let mut new = ics.to_owned();
+    let mut was = ical::read(ics, tz).ok_or(Refusal::Unreadable)?;
+    // One the server would not take before is fetched as it is there.
+    if was.repeats {
+        let fits = known.and_then(|k| ical::refit(ics, k, tz, now));
+        new = fits.ok_or(Refusal::Unreadable)?;
+        was = ical::read(&new, tz).ok_or(Refusal::Unreadable)?;
+    }
     let restore = known.filter(|_| was.series.is_none());
     let left = turn.series.as_ref().and_then(|s| s.left);
     let mut change = Change {
@@ -44,7 +49,11 @@ fn compose(
         ical::set_rule(ics, rule.as_deref(), left, tz, now)
     };
     match ask {
-        Ask::Nothing => {}
+        Ask::Nothing | Ask::Refit => {}
+        Ask::Bring => {
+            let at = turn.due.ok_or(Refusal::Unfollowable)?;
+            new = ical::bring_to(&new, at, tz, now)?;
+        }
         // Only by a new rule may this date be the last one.
         Ask::Finish if matches!(turn.rule, Some(Some(_))) => {
             new = with_rule(&new)?;
@@ -91,7 +100,7 @@ fn as_written(turn: Turn, read: &Todo) -> Turn {
     if let (Some(at), Some(now)) = (&mut t.series, &read.series) {
         at.rule.clone_from(&now.rule);
         at.lines.clone_from(&now.lines);
-        at.asked = None;
+        (at.asked, at.sent) = (None, None);
         // The date has a VTODO of its own where its due is not the rule's.
         if !t.over && (is_later || is_new_rule || Some(now.slot) != read.side.due) {
             (at.slot, at.left) = (now.slot, now.left);
@@ -117,12 +126,14 @@ impl Applier<'_> {
 
     async fn send(
         &self,
-        link: &Link,
+        local: &Local,
+        link: &mut Link,
         entry: &Entry,
         turn: &Turn,
         texts: &Change,
-        known: Option<&Series>,
     ) -> Result<(Sent, Option<Todo>), TodoError> {
+        let stored = &local.link;
+        let known = stored.series.as_ref();
         let Some(ics) = self.content(link, entry).await? else {
             return Ok((Sent::Changed, None));
         };
@@ -132,6 +143,18 @@ impl Applier<'_> {
             Err(Refusal::Unreadable) => return Ok((Sent::Changed, None)),
             Err(Refusal::Unfollowable) => return Ok((Sent::Refused, None)),
         };
+        let ticks = known.and_then(|k| local.ours(k)).map(|o| o.since.len());
+        if let (Some(known), Some(due), Some(ticks)) = (known, read.side.due, ticks)
+            && turn.ask == Ask::Advance
+            && entry.side.due != stored.base.due
+            && ticks > 0
+        {
+            link.series = Some(Series {
+                sent: Some(Underway { due, ticks }),
+                ..known.clone()
+            });
+            self.core.store.save_todo_link(link).await?;
+        }
         Ok((self.put(link, entry, &new).await?, Some(read)))
     }
 
@@ -154,8 +177,7 @@ impl Applier<'_> {
         // What the texts of the entry are after this pass.
         let mut there_now = entry.side.clone();
         if is_sent {
-            let known = stored.series.as_ref();
-            let (sent, read) = self.send(&link, &entry, &turn, &there, known).await?;
+            let (sent, read) = self.send(local, &mut link, &entry, &turn, &there).await?;
             match (sent, read) {
                 (Sent::Written(answered), Some(read)) => {
                     there_now = with(&entry.side, &there);

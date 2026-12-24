@@ -12,7 +12,7 @@ use crate::store::todo_links::{Link, State};
 use crate::todo_sync::client::Client;
 use crate::todo_sync::ical::{self, Change};
 use crate::todo_sync::merge::{Here, Verdict};
-use crate::todo_sync::{Side, TodoError};
+use crate::todo_sync::{Series, Side, TodoError};
 
 /// What came of one step.
 pub(super) enum Did {
@@ -148,7 +148,7 @@ impl Applier<'_> {
             Twin::Nowhere => true,
             Twin::Ticked => self.is_lost(before, false).await?,
             Twin::Everywhere => self.is_lost(before, true).await?,
-            Twin::Repeats { list, href } => self.repeats(list, href).await?,
+            Twin::Repeats { list, href } => self.repeats(list, href, None).await?,
         };
         if !is_free {
             return Ok(Did::Nothing);
@@ -237,18 +237,28 @@ impl Applier<'_> {
         Ok(true)
     }
 
-    /// Whether the entry is there now and has a rule engram cannot follow.
-    async fn repeats(&self, list: &str, href: &str) -> Result<bool, TodoError> {
+    /// Whether the entry is there now and has a rule engram cannot follow, other than `known`'s.
+    async fn repeats(
+        &self,
+        list: &str,
+        href: &str,
+        known: Option<&Series>,
+    ) -> Result<bool, TodoError> {
         let entry = self.client.fetch(list, &[href.to_owned()]).await?.pop();
-        let todo = entry.and_then(|e| ical::read(&e.ics, self.tz));
-        Ok(todo.is_some_and(|t| t.repeats))
+        Ok(entry.is_some_and(|e| {
+            ical::read(&e.ics, self.tz).is_some_and(|t| t.repeats)
+                && !known.is_some_and(|k| ical::has_rule_of(&e.ics, k, self.tz))
+        }))
     }
 
     /// Whether what ends a pair for its to-do's sake is still so.
     async fn still_ends(&self, p: &Pair) -> Result<bool, TodoError> {
         let here_only = matches!(p.here, Here::Done(_)) || p.local.link.state == State::Removed;
         match &p.verdict {
-            Verdict::RemoveHere if p.repeats => self.repeats(&p.link.list, &p.link.href).await,
+            Verdict::RemoveHere if p.repeats => {
+                let known = p.local.link.series.as_ref();
+                self.repeats(&p.link.list, &p.link.href, known).await
+            }
             // Forgotten while it is still somewhere, it would come back as if restored.
             Verdict::Forget if p.there.is_some() || here_only => Ok(true),
             Verdict::RemoveHere | Verdict::Forget => self.is_lost(&p.local.link.uid, true).await,

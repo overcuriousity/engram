@@ -563,6 +563,74 @@ fn with_date(rule: String, old: NaiveDate, new: NaiveDate) -> String {
     }
 }
 
+/// A rule that names the one day it starts on, for another start.
+fn named_anew(rule: &str, start: NaiveDate) -> String {
+    let mut new = rule.to_owned();
+    let mut name = |key, is_one: &dyn Fn(&str) -> bool, value: String| {
+        if part(rule, key).is_some_and(|v| is_one(v.trim())) {
+            new = with_part(&new, key, Some(&value));
+        }
+    };
+    let is_freq = |f: &str| part(rule, "FREQ").is_some_and(|v| v.trim().eq_ignore_ascii_case(f));
+    let is_number = |v: &str| v.parse::<u32>().is_ok();
+    if is_freq("WEEKLY") {
+        let day = start.weekday().to_string()[..2].to_ascii_uppercase();
+        name("BYDAY", &|v| v.len() == 2, day);
+    }
+    if is_freq("MONTHLY") || is_freq("YEARLY") {
+        name("BYMONTHDAY", &is_number, start.day().to_string());
+    }
+    if is_freq("YEARLY") {
+        name("BYMONTH", &is_number, start.month().to_string());
+    }
+    new
+}
+
+/// The rule of an entry with `named_anew` for the start it has, where either is the one `known`
+/// has: then only its dates were changed. Its end is no matter here.
+fn known_rule(c: &Component, lines: &[Line], known: &Series, default_tz: Tz) -> Option<String> {
+    let rule = &c.find(lines, "RRULE")?.value;
+    let bare = |rule: &str| with_part(&with_part(rule, "COUNT", None), "UNTIL", None);
+    let mut kept = known.lines.iter().cloned().map(Line::parse);
+    let old = bare(&kept.find(|l| l.name == "RRULE")?.value);
+    let first = c.find(lines, "DTSTART").or_else(|| c.find(lines, "DUE"));
+    let anew = first.and_then(|l| {
+        let start = when(l, default_tz)?;
+        let zone = clock(l).unwrap_or(default_tz);
+        let day = start.day.or_else(|| Some(local_in(start.at, zone)?.date()));
+        Some(named_anew(rule, day?))
+    });
+    let anew = anew.unwrap_or_else(|| rule.clone());
+    [rule, &anew]
+        .iter()
+        .any(|r| is_same_rule(&bare(r), &old))
+        .then_some(anew)
+}
+
+/// Whether the entry still has the rule of `known`, so that nobody gave it another one.
+pub fn has_rule_of(ics: &str, known: &Series, default_tz: Tz) -> bool {
+    let lines = content_lines(ics);
+    let todos = vtodos(&lines);
+    master(&todos, &lines).is_some_and(|c| known_rule(c, &lines, known, default_tz).is_some())
+}
+
+/// An entry whose dates another app moved off the day its rule names, with the rule moved along.
+/// `None` where it would not be the series `known` even so.
+pub fn refit(ics: &str, known: &Series, default_tz: Tz, now: i64) -> Option<String> {
+    let lines = content_lines(ics);
+    let todos = vtodos(&lines);
+    let c = master(&todos, &lines)?;
+    let rule = known_rule(c, &lines, known, default_tz)?;
+    let params = c.find(&lines, "RRULE")?.params.concat();
+    let (new, ()) = rewrite(ics, &lines, c, |e| {
+        e.set("RRULE", &params, &rule);
+        e.stamp(now);
+    });
+    let bare = |rule: &str| with_part(rule, "UNTIL", None);
+    let series = read(&new, default_tz)?.series?;
+    is_same_rule(&bare(&series.rule), &bare(&known.rule)).then_some(new)
+}
+
 /// The starts' rule as one for the dues. Where these fall on other days, only a rule that says the
 /// same of both will do: "every Monday" is not when a thing begun on Mondays is due.
 fn for_dues(mut rule: String, start: NaiveDate, due: NaiveDate) -> Option<String> {
@@ -776,6 +844,18 @@ pub(super) fn anchor_of(series: &Series, zone: Tz) -> i64 {
     hour().unwrap_or(series.slot)
 }
 
+/// The due of the entry itself, which stays behind the open date where exceptions tick it.
+pub(super) fn written_due(series: &Series, default_tz: Tz) -> Option<i64> {
+    let lines: Vec<Line> = series.lines.iter().cloned().map(Line::parse).collect();
+    let all = Component {
+        end: lines.len(),
+        props: (0..lines.len()).collect(),
+        triggers: Vec::new(),
+        insert: lines.len(),
+    };
+    Some(date_of(&all, &lines, default_tz)?.at)
+}
+
 /// `COUNT` as the entry has it, which ticks by exception leave alone.
 pub fn count_of(series: &Series) -> Option<u32> {
     let mut lines = series.lines.iter().cloned().map(Line::parse);
@@ -847,12 +927,21 @@ pub fn read(ics: &str, default_tz: Tz) -> Option<Todo> {
             .any(|l| l.name == "PRODID" && l.value.trim().starts_with(DROPS_RULES)),
     };
     let has = |name| c.find(&lines, name).is_some();
-    if (todos.len() > 1 || has("RRULE") || has("RDATE"))
+    if (has("RRULE") || has("RDATE") || !is_single(c, &todos, &lines))
         && read_series(&mut todo, &todos, &lines, default_tz).is_none()
     {
         todo.repeats = true;
     }
     Some(todo)
+}
+
+/// Whether a to-do without a rule is the one VTODO that counts: single occurrences that an app left
+/// behind when it took the rule away say nothing any more.
+fn is_single(c: &Component, todos: &[Component], lines: &[Line]) -> bool {
+    let id = |c: &Component| c.find(lines, "RECURRENCE-ID").is_some();
+    let uid = |c: &Component| c.find(lines, "UID").map(|l| l.value.clone());
+    let others = todos.iter().filter(|o| o.end != c.end);
+    todos.len() == 1 || (!id(c) && others.into_iter().all(|o| id(o) && uid(o) == uid(c)))
 }
 
 /// What `read` says of an entry that repeats. `None`, with `todo` as it was, where engram cannot
@@ -1251,12 +1340,9 @@ fn rewrite<'a, T>(
     (e.finish(), result)
 }
 
-/// The entry with `change` made to it, every other line as it was.
-///
-/// Of a series, title and description are the whole one's. A due moves the open date, or that one
-/// alone where it already has a VTODO of its own. The start goes along where both are on one day,
-/// or it would come after the due. What this does to the later dates, see `Series::moved_to`;
-/// `COUNT` stays as it was.
+/// The entry with `change` made to it, every other line as it was, `COUNT` too. The texts are those
+/// of the whole series; a due is the open date's, alone where that has a VTODO of its own. For the
+/// later dates see `Series::moved_to`. The start goes along on one day, or if it would come later.
 pub fn edit(ics: &str, change: &Change, default_tz: Tz, now: i64) -> Result<String, Refusal> {
     let lines = content_lines(ics);
     let todos = vtodos(&lines);
@@ -1369,11 +1455,9 @@ fn edit_alone(
     new
 }
 
-/// The entry moved on to `to`: DTSTART and DUE (their distance kept), COUNT, open again.
-/// `restore`: lines to put back first. `to` is a due, as `Series::slot`; without one the entry is
-/// completed. `left`: the dates left from `to` on, whatever the entry itself says.
-///
-/// A date left out by `EXDATE` is stepped over and counted, so read the result for where it stands.
+/// The entry, with the lines of `restore` put back, moved on to the due `to` with `left` dates from
+/// there on, and open again; without `to` it is completed. A date left out by `EXDATE` is stepped
+/// over and counted, so read the result for where it stands.
 pub fn advance(
     ics: &str,
     to: Option<i64>,
@@ -1431,6 +1515,34 @@ pub fn advance(
         return Err(Refusal::Unfollowable);
     }
     Ok(new)
+}
+
+/// A single to-do, start and due, brought to the date `at`, each written as it was.
+pub fn bring_to(ics: &str, at: i64, default_tz: Tz, now: i64) -> Result<String, Refusal> {
+    let lines = content_lines(ics);
+    let todos = vtodos(&lines);
+    let todo = master(&todos, &lines).ok_or(Refusal::Unreadable)?;
+    let old = date_of(todo, &lines, default_tz).ok_or(Refusal::Unreadable)?;
+    let (new, moved) = rewrite(ics, &lines, todo, |e| {
+        for name in ["DTSTART", "DUE"] {
+            let Some(line) = todo.find(&lines, name) else {
+                continue;
+            };
+            let zone = clock(line).unwrap_or(default_tz);
+            let by = local_in(at, zone)? - local_in(old.at, zone)?;
+            let to = local_in(when(line, default_tz)?.at, zone)?.checked_add_signed(by)?;
+            let value = match (is_day(line), line.value.trim().ends_with('Z')) {
+                (true, _) => to.format("%Y%m%d"),
+                (_, true) => to.format("%Y%m%dT%H%M%SZ"),
+                _ => to.format("%Y%m%dT%H%M%S"),
+            };
+            e.set(name, &line.params.concat(), &value.to_string());
+        }
+        e.move_alarms(old.at, at, at.saturating_sub(old.at));
+        e.stamp(now);
+        Some(())
+    });
+    moved.map(|()| new).ok_or(Refusal::Unfollowable)
 }
 
 /// The entry with the rule a person gave its reminder in engram and `left` dates to go, or, for
@@ -1677,13 +1789,17 @@ mod tests {
             let t = read_berlin(&todo(&props));
             assert!(t.repeats && t.series.is_none(), "{props:?}");
         }
-        let two = with_exceptions(
-            &["SUMMARY:master"],
-            &[&["RECURRENCE-ID:20260901T070000Z", "SUMMARY:moved"]],
-        );
-        let t = read_berlin(&two);
-        assert!(t.repeats && t.series.is_none());
+        // Without a rule, what an app left of single dates makes no series.
+        let one = ["RECURRENCE-ID:20260901T070000Z", "SUMMARY:moved"];
+        let t = read_berlin(&with_exceptions(&["SUMMARY:master"], &[&one]));
+        assert!(!t.repeats && t.series.is_none());
         assert_eq!(t.side.title, "master");
+        for two in [
+            with_exceptions(&["SUMMARY:master"], &[&["SUMMARY:another"]]),
+            with_exceptions(&one, &[&one]),
+        ] {
+            assert!(read_berlin(&two).repeats);
+        }
         // From here on, every date: not one engram can keep to one date.
         let range = with_exceptions(
             &WEEKLY,

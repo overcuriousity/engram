@@ -472,3 +472,42 @@ async fn an_act_on_a_date_left_out_during_the_write_stands() {
         assert!(w.link().await.refused.is_none(), "{act}");
     }
 }
+
+/// Moved there, ticked here, and the pass that wrote both stopped before it noted so. What a person
+/// does until the next one counts from the date the entry has by then.
+#[tokio::test]
+async fn an_act_after_a_stopped_write_of_a_moved_date_counts_once() {
+    let endless = [&PLANTS[..5], &["RRULE:FREQ=WEEKLY"]].concat();
+    for (act, next) in [
+        ("nothing", week(1) + DAY),
+        ("tick", week(2) + DAY),
+        ("snooze", week(1) + HOUR),
+    ] {
+        let w = World::series(&endless).await;
+        let to = Change {
+            due: Some(Some(week(0) + DAY)),
+            ..Change::default()
+        };
+        w.set(&ical::edit(&w.ics(), &to, BERLIN, NOW).unwrap());
+        w.tick(App::Engram).await;
+        w.nc.drop_answer_after_write();
+        assert!(w.try_pass().await.is_err(), "{act}");
+        assert_eq!(w.there("s1").due, Some(week(1) + DAY), "{act}");
+        match act {
+            "tick" => w.tick(App::Engram).await,
+            "snooze" => {
+                let id = w.standing().await.id;
+                assert!(w.core.store.snooze(&id, next).await.unwrap());
+            }
+            _ => {}
+        }
+        for _ in 0..2 {
+            w.pass().await;
+        }
+        w.is_quiet(act).await;
+        assert_eq!(w.standing().await.effective(), Some(next), "{act}");
+        assert_eq!(w.there("s1").due, Some(next), "{act}");
+        let done = 1 + usize::from(act == "tick");
+        assert_eq!(w.finished().await, done, "{act}");
+    }
+}

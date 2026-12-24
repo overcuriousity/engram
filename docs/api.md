@@ -284,9 +284,11 @@ reminder, which stands at the open date.
 
 **Not synced.** Appointments, in either direction, and the dates engram reads out of notes.
 To-dos that repeat in a way engram cannot follow; one that gets such a rule later loses
-its reminder in engram, as if it had been deleted on the server. A to-do moved to a list that is not
-ticked, or whose list you untick, stays on both sides and is not updated until the list is ticked
-again.
+its reminder in engram, as if it had been deleted on the server. Where only its date was moved, to
+one its rule does not fit, the rule goes along ("every 30 September" becomes "every 1 October"), or
+else both sides stay as they are, and the page names the to-do, until it fits again. A to-do moved
+to a list that is not ticked, or whose list you untick, stays on both sides and is not updated until
+the list is ticked again.
 
 **When it stops and asks.** If one pass would delete more than 5 entries and more than half of
 the linked open ones on one side, or a ticked list with such entries is gone, nothing is deleted

@@ -45,6 +45,17 @@ pub struct Series {
     /// asked again for the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked: Option<String>,
+    /// What a pass was about to write where the date had been moved there and ticked here. Stopped
+    /// after it, the next one would take the new date for one more move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<Underway>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Underway {
+    pub due: i64,
+    /// How many dates engram had finished by then since both sides were last alike.
+    pub ticks: usize,
 }
 
 impl Series {
@@ -101,11 +112,9 @@ impl Series {
             })
     }
 
-    /// The series once its open date was moved to `due`; `tz` is the zone it is counted in.
-    ///
-    /// Where the rule names days ("every Tuesday"), the others stay: the moved date keeps the slot it
-    /// had. Moved to the next date or past it, it takes the place of the last one it reached, and
-    /// those before are passed. A rule that only counts ("every week") goes along.
+    /// The series once its open date was moved to `due`; `tz` is the zone it is counted in. A rule
+    /// that only counts ("every week") goes along. Where it names days ("every Tuesday"), the date
+    /// keeps its slot, or takes that of the last date it reached, and those before are passed.
     pub fn moved_to(&self, due: i64, tz: Tz) -> Series {
         let mut moved = self.clone();
         if !["BYDAY=", "BYMONTHDAY="]

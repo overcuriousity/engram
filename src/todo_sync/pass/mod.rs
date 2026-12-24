@@ -127,6 +127,8 @@ struct Entry {
     series: Option<Series>,
     closed_early: bool,
     drops_rules: bool,
+    /// `ics` has the rule moved along with the date, which the server is still to be told.
+    is_refit: bool,
 }
 
 impl Pair {
@@ -152,7 +154,10 @@ impl Pair {
     fn turns(&self, in_engram: bool) -> bool {
         self.turn.as_ref().is_some_and(|t| match in_engram {
             // Once the entry is written, engram's row follows what it says then.
-            true => t.act != Act::Keep || (t.ask == Ask::Nothing && self.is_misplaced(t)),
+            true => {
+                let is_there = matches!(t.ask, Ask::Nothing | Ask::Refit);
+                t.act != Act::Keep || (is_there && self.is_misplaced(t))
+            }
             false => t.asks(),
         })
     }
