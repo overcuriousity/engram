@@ -1,14 +1,18 @@
 //! engram's side of a pair.
 
+use chrono_tz::Tz;
+
+use super::home_zone;
+use super::turn::{Ours, Row, Stand};
 use crate::core::Core;
 use crate::core::moments::zone;
 use crate::core::todo_note::{parts_of, text_of};
 use crate::error::{Error, Result};
 use crate::store::artifacts::{ArtifactStatus, Provenance};
-use crate::store::moments::{Moment, named};
+use crate::store::moments::{Finished, Moment, named};
 use crate::store::todo_links::{Link, State};
-use crate::todo_sync::Side;
 use crate::todo_sync::merge::Here;
+use crate::todo_sync::{Series, Side, ical};
 
 /// A link and all of engram's that its comparison depends on, read at one moment. Read again
 /// before a write: what differs then is a person's, and the step waits.
@@ -19,6 +23,10 @@ pub(super) struct Local {
     pub note: Option<Note>,
     /// Put aside while its note is read again.
     held: bool,
+    /// The dates finished in engram, where the to-do repeats and its date is not the known one.
+    pub finished: Vec<Finished>,
+    /// The reader's zone, for a series that names none.
+    pub home: Tz,
 }
 
 #[derive(Clone, PartialEq)]
@@ -69,12 +77,86 @@ impl Local {
             Err(e) => return Err(e),
         };
         let held = moment.is_none() && core.store.is_moment_held(&link.moment_id).await?;
+        let row = link.series.as_ref().and_then(|s| s.row.as_ref());
+        let finished = match &moment {
+            Some(m) if link.series.is_some() && (m.done_at.is_some() || row != Some(&m.id)) => {
+                let known = row.unwrap_or(&m.id);
+                core.store.finished_dates(known, &m.id).await?
+            }
+            _ => Vec::new(),
+        };
         Ok(Local {
             link,
             moment,
             note,
             held,
+            finished,
+            home: home_zone(core),
         })
+    }
+
+    /// engram's side of a to-do that repeats; `None` without a reminder. `known` is the series as
+    /// the link has it.
+    pub fn ours(&self, known: &Series) -> Option<Ours> {
+        let m = self.moment.as_ref()?;
+        let date = m.slot.or(m.at);
+        let row = known.row.as_ref().unwrap_or(&m.id);
+        let ticked = || {
+            // The last one, as several can be ticked between two passes.
+            let dates = self.finished.iter().filter(|f| f.date >= known.slot);
+            let last = dates.max_by_key(|f| f.date);
+            let known_row = self.finished.iter().find(|f| f.id == *row);
+            Stand::Ticked {
+                last: last.map_or(known.slot, |f| f.date),
+                at: last
+                    .or(known_row)
+                    .or(self.finished.last())
+                    .map_or(known.slot, |f| f.done_at),
+            }
+        };
+        let is_known_done = self.finished.iter().any(|f| f.id == *row);
+        let stand = if m.done_at.is_some() || (*row != m.id && is_known_done) {
+            ticked()
+        } else if *row == m.id || date == Some(known.slot) {
+            Stand::Open
+        } else if date < Some(known.slot) {
+            Stand::Reopened
+        } else {
+            ticked()
+        };
+        Some(Ours {
+            stand,
+            open: m.done_at.is_none().then(|| Row {
+                date,
+                due: m.effective(),
+                moved: m.moved_at.is_some(),
+                snoozed: m.postponed(),
+                rule: m.rule.clone(),
+            }),
+            finished: self.finished.iter().map(|f| f.date).collect(),
+        })
+    }
+
+    /// The date last finished, which the next one is armed after.
+    pub fn last_finished(&self) -> Option<&str> {
+        let known = self.link.series.as_ref()?.row.as_deref()?;
+        let is_known = |f: &&Finished| f.id == known;
+        let last = self.finished.last();
+        let last = self
+            .finished
+            .iter()
+            .find(is_known)
+            .filter(|k| last.is_none_or(|l| l.date <= k.date))
+            .or(last);
+        last.map(|f| f.id.as_str())
+    }
+
+    /// Whether the open reminder has yet to be placed where the series stands.
+    pub fn is_misplaced(&self, series: Option<&Series>, due: Option<i64>, tz: Tz) -> bool {
+        let Some(m) = self.moment.as_ref().filter(|m| m.done_at.is_none()) else {
+            return false;
+        };
+        is_misplaced(m, series, due, tz)
     }
 
     /// Whether engram still has it as it was read.
@@ -237,9 +319,18 @@ impl Local {
         address(note, public_url)
     }
 
-    pub fn tz(&self) -> Option<chrono_tz::Tz> {
+    pub fn tz(&self) -> Option<Tz> {
         self.moment.as_ref().map(|m| zone(Some(&m.tz)))
     }
+}
+
+/// `tz` is the reader's zone, for a series that names none.
+pub(super) fn is_misplaced(m: &Moment, series: Option<&Series>, due: Option<i64>, tz: Tz) -> bool {
+    let is_there = m.effective() == due && m.rule.as_ref() == series.map(|s| &s.rule);
+    let is_counted = series.is_none_or(|s| {
+        m.slot.or(m.at) == Some(s.slot) && zone(Some(&m.tz)) == ical::zone_of(s, tz)
+    });
+    !is_there || !is_counted
 }
 
 fn address(note: &Note, public_url: Option<&str>) -> Option<String> {

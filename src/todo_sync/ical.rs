@@ -27,6 +27,13 @@ pub struct Todo {
     pub drops_rules: bool,
 }
 
+impl Todo {
+    /// Somebody finished it, whatever dates are left.
+    pub fn is_closed(&self) -> bool {
+        self.side.done || self.closed_early
+    }
+}
+
 /// What to write into an entry; `None` leaves a field as it is.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Change {
@@ -736,6 +743,75 @@ fn kept_lines(c: &Component, lines: &[Line]) -> Vec<String> {
         .collect()
 }
 
+/// The zone a series is counted in, as `Todo::tz` says of a whole entry.
+pub fn zone_of(series: &Series, default_tz: Tz) -> Tz {
+    let lines: Vec<Line> = series.lines.iter().cloned().map(Line::parse).collect();
+    let find = |name| lines.iter().find(|l: &&Line| l.name == name);
+    let (start, due) = (find("DTSTART"), find("DUE"));
+    if due.or(start).is_none_or(is_day) {
+        return default_tz;
+    }
+    let timed = [start, due].into_iter().flatten().find(|l| !is_day(l));
+    timed.and_then(clock).unwrap_or(default_tz)
+}
+
+/// An instant with the time of day the series is due at. Not always the open date's own: the change
+/// of the clocks may have moved that one, and the entry still says the hour.
+pub(super) fn anchor_of(series: &Series, zone: Tz) -> i64 {
+    let hour = || {
+        let lines: Vec<Line> = series.lines.iter().cloned().map(Line::parse).collect();
+        let find = |name| lines.iter().find(|l: &&Line| l.name == name);
+        let has_length = find("DURATION").is_some();
+        let due = find("DUE").or_else(|| find("DTSTART").filter(|_| !has_length))?;
+        if clock(due).is_some_and(|tz| tz != zone) || when(due, zone)?.at != series.slot {
+            return None;
+        }
+        let value = due.value.trim().trim_end_matches('Z');
+        let local = NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%S").ok()?;
+        if local_in(series.slot, zone)? == local {
+            return None;
+        }
+        resolve_local(local.checked_add_signed(TimeDelta::days(1))?, zone)
+    };
+    hour().unwrap_or(series.slot)
+}
+
+/// `COUNT` as the entry has it, which ticks by exception leave alone.
+pub fn count_of(series: &Series) -> Option<u32> {
+    let mut lines = series.lines.iter().cloned().map(Line::parse);
+    let rule = lines.find(|l| l.name == "RRULE")?;
+    part(&rule.value, "COUNT")?.trim().parse().ok()
+}
+
+/// The rule without `COUNT`, and that.
+pub fn without_count(rule: &str) -> (String, Option<u32>) {
+    let count = part(rule, "COUNT").and_then(|n| n.trim().parse().ok());
+    (with_part(rule, "COUNT", None), count)
+}
+
+/// Whether two rules in engram's subset say the same, however they are written.
+pub fn is_same_rule(a: &str, b: &str) -> bool {
+    let parts = |rule: &str| {
+        let mut parts: Vec<String> = rule
+            .to_ascii_uppercase()
+            .split(';')
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && *p != "INTERVAL=1")
+            .map(|p| match p.split_once('=') {
+                Some((key, list)) => {
+                    let mut list: Vec<&str> = list.split(',').collect();
+                    list.sort_unstable();
+                    format!("{key}={}", list.join(","))
+                }
+                None => p.to_owned(),
+            })
+            .collect();
+        parts.sort_unstable();
+        parts
+    };
+    parts(a) == parts(b)
+}
+
 /// `None` where there is no readable VTODO with a UID.
 pub fn read(ics: &str, default_tz: Tz) -> Option<Todo> {
     let lines = content_lines(ics);
@@ -805,6 +881,7 @@ fn read_series(todo: &mut Todo, todos: &[Component], lines: &[Line], default_tz:
         rule: s.count.by_due,
         slot,
         lines: kept_lines(&todos[s.master], lines),
+        ..Series::default()
     });
     Some(())
 }
@@ -1351,6 +1428,61 @@ pub fn advance(
     Ok(new)
 }
 
+/// The entry with the rule a person gave its reminder in engram and `left` dates to go, or, for
+/// `None`, without one. Its open date stays. Single occurrences would be left without a series, so
+/// an entry that holds some keeps its rule.
+pub fn set_rule(
+    ics: &str,
+    rule: Option<&str>,
+    left: Option<u32>,
+    default_tz: Tz,
+    now: i64,
+) -> Result<String, Refusal> {
+    let lines = content_lines(ics);
+    let todos = vtodos(&lines);
+    let todo = master(&todos, &lines).ok_or(Refusal::Unreadable)?;
+    let Some(rule) = rule else {
+        if todos.len() > 1 {
+            return Err(Refusal::Unfollowable);
+        }
+        let (new, ()) = rewrite(ics, &lines, todo, |e| {
+            ["RRULE", "EXDATE", "RDATE", "EXRULE"]
+                .iter()
+                .for_each(|name| e.remove(name));
+            e.stamp(now);
+        });
+        return Ok(new);
+    };
+    let left = left.map(|n| n.to_string());
+    let mut value = with_part(rule, "COUNT", left.as_deref());
+    // Where the start has an hour, so has the end.
+    let start = todo
+        .find(&lines, "DTSTART")
+        .or_else(|| todo.find(&lines, "DUE"));
+    if let Some(start) = start.filter(|l| !is_day(l))
+        && let Some(day) = part(rule, "UNTIL").filter(|u| u.len() == 8)
+        && let Ok(day) = NaiveDate::parse_from_str(day, "%Y%m%d")
+        && let Some(end) = day.and_hms_opt(23, 59, 59)
+        && let Some(end) = resolve_local(end, clock(start).unwrap_or(default_tz))
+    {
+        value = with_part(&value, "UNTIL", Some(&utc(end)));
+    }
+    let (new, ()) = rewrite(ics, &lines, todo, |e| {
+        e.set("RRULE", "", &value);
+        e.stamp(now);
+    });
+    let due = |ics: &str| {
+        read(ics, default_tz)
+            .filter(|t| !t.repeats)
+            .map(|t| t.side.due)
+    };
+    let is_kept = read(&new, default_tz).is_some_and(|t| t.series.is_some());
+    match is_kept && (due(&new) == due(ics) || due(ics).is_none()) {
+        true => Ok(new),
+        false => Err(Refusal::Unfollowable),
+    }
+}
+
 /// The entry completed for good. Dates missed before the end are passed over: only at its last one
 /// does it read as done. `None` where the rule has no end.
 fn complete(
@@ -1596,6 +1728,7 @@ mod tests {
                 slot: AT,
                 left: Some(5),
                 lines: WEEKLY[1..].iter().map(|l| l.to_string()).collect(),
+                ..Series::default()
             }
         );
         // A start alone is the date.
@@ -2212,7 +2345,7 @@ mod tests {
                 rule: rule.into(),
                 slot: nine(slot.0, slot.1),
                 left: Some(5),
-                lines: vec![],
+                ..Series::default()
             };
             let moved = s.moved_to(nine(to.0, to.1) - 3_600, BERLIN);
             assert_eq!(moved.slot, nine(want.0, want.1), "{rule} {to:?}");
@@ -2226,7 +2359,7 @@ mod tests {
             rule: "FREQ=DAILY;BYDAY=MO".into(),
             slot: nine(9, 7),
             left: None,
-            lines: vec![],
+            ..Series::default()
         };
         assert_eq!(s.moved_to(far, BERLIN).slot, far);
 
@@ -2718,6 +2851,46 @@ mod tests {
             let left = if start.is_some() { 2 } else { 1 };
             assert_eq!(out.matches("BEGIN:VALARM").count(), left, "{out}");
             assert_eq!(out.matches("END:VALARM").count(), left, "{out}");
+        }
+    }
+
+    #[test]
+    fn a_rule_from_engram_is_written_and_taken_away() {
+        let ics = todo(&[
+            "DTSTART;TZID=Europe/Berlin:20260901T080000",
+            "DUE;TZID=Europe/Berlin:20260901T090000",
+            "RRULE:FREQ=WEEKLY;COUNT=10",
+            "EXDATE;TZID=Europe/Berlin:20260908T080000",
+        ]);
+        let set = |rule, left| set_rule(&ics, rule, left, BERLIN, NOW);
+        let new = set(Some("FREQ=DAILY;UNTIL=20261231"), None).unwrap();
+        // Berlin's last day of the year, in the form a start with an hour asks for.
+        assert!(
+            new.contains("RRULE:FREQ=DAILY;UNTIL=20261231T225959Z\r\n"),
+            "{new}"
+        );
+        let new = set(Some("FREQ=DAILY"), Some(3)).unwrap();
+        assert!(new.contains("RRULE:FREQ=DAILY;COUNT=3\r\n"), "{new}");
+        let off = set(None, None).unwrap();
+        assert!(!off.contains("RRULE") && !off.contains("EXDATE"), "{off}");
+        assert!(off.contains("DUE;TZID=Europe/Berlin:20260901T090000\r\n"));
+        // A single occurrence would be left without its series.
+        let one = "BEGIN:VTODO\r\nUID:u1\r\nRECURRENCE-ID;TZID=Europe/Berlin:20260901T080000\r\n\
+                   STATUS:COMPLETED\r\nEND:VTODO\r\nEND:VCALENDAR";
+        let with_one = ics.replace("END:VCALENDAR", one);
+        let refused = set_rule(&with_one, None, None, BERLIN, NOW);
+        assert_eq!(refused, Err(Refusal::Unfollowable));
+    }
+
+    #[test]
+    fn the_same_rule_is_known_in_other_words() {
+        for (a, b, same) in [
+            ("FREQ=WEEKLY;BYDAY=MO,TU", "BYDAY=TU,MO;FREQ=WEEKLY", true),
+            ("FREQ=DAILY", "freq=daily;INTERVAL=1", true),
+            ("FREQ=DAILY", "FREQ=DAILY;INTERVAL=2", false),
+            ("FREQ=WEEKLY", "FREQ=WEEKLY;BYDAY=MO", false),
+        ] {
+            assert_eq!(is_same_rule(a, b), same, "{a} and {b}");
         }
     }
 }

@@ -15,18 +15,18 @@ use crate::todo_sync::merge::{Here, Verdict};
 use crate::todo_sync::{Side, TodoError};
 
 /// What came of one step.
-enum Did {
+pub(super) enum Did {
     Wrote,
     /// Something changed since the plan, or only the link was saved.
     Nothing,
     Refused,
 }
 
-struct Applier<'a> {
-    core: &'a Core,
+pub(super) struct Applier<'a> {
+    pub(super) core: &'a Core,
     client: &'a Client,
-    s: &'a Settings<'a>,
-    tz: Tz,
+    pub(super) s: &'a Settings<'a>,
+    pub(super) tz: Tz,
     /// Lists that were gone when the plan was made.
     missing: Vec<String>,
 }
@@ -82,6 +82,10 @@ pub async fn apply(
     Ok(out)
 }
 
+fn repeats_there(p: &Pair) -> bool {
+    p.link.series.is_some() || p.there.as_ref().is_some_and(|e| e.series.is_some())
+}
+
 /// Whether Nextcloud objects to this one entry, which says nothing about the others.
 fn is_refusal(e: &TodoError) -> bool {
     matches!(
@@ -91,7 +95,7 @@ fn is_refusal(e: &TodoError) -> bool {
 }
 
 /// `base` without what `change` was to bring: those fields as they were in `old`.
-fn without(base: &Side, change: &Change, old: &Side) -> Side {
+pub(super) fn without(base: &Side, change: &Change, old: &Side) -> Side {
     let mut side = base.clone();
     if change.title.is_some() {
         side.title.clone_from(&old.title);
@@ -109,7 +113,7 @@ fn without(base: &Side, change: &Change, old: &Side) -> Side {
 }
 
 /// The entry as it reads once `change` is written: a due engram wrote is a timed one.
-fn with(side: &Side, change: &Change) -> Side {
+pub(super) fn with(side: &Side, change: &Change) -> Side {
     let mut now = side.clone();
     if let Some(title) = &change.title {
         now.title.clone_from(title);
@@ -150,16 +154,27 @@ impl Applier<'_> {
             return Ok(Did::Nothing);
         }
         let mut link = e.link;
+        let sent = link.base.clone();
+        let address = e.local.address(self.s.public_url);
+        let now = self.core.clock.now();
+        let tz = e.local.tz().unwrap_or(self.tz);
+        let mut ics = ical::create(&link.uid, &link.base, address.as_deref(), tz, now);
+        match self.series_anew(&ics, &link) {
+            Some((repeating, read)) => {
+                ics = repeating;
+                (link.base.due, link.base.all_day) = (read.side.due, read.side.all_day);
+                if let (Some(at), Some(new)) = (&mut link.series, read.series) {
+                    (at.rule, at.lines) = (new.rule, new.lines);
+                }
+            }
+            None => link.series = None,
+        }
         // Before the entry: a pass that stops after writing it finds it by this UID.
         match &e.renews {
             Some(old) => self.core.store.renew_todo_link(old, &link).await?,
             None => self.core.store.settle_todo_link(&link).await?,
         }
         link.edited = 0;
-        let address = e.local.address(self.s.public_url);
-        let now = self.core.clock.now();
-        let tz = e.local.tz().unwrap_or(self.tz);
-        let ics = ical::create(&link.uid, &link.base, address.as_deref(), tz, now);
         match self.client.create(&link.list, &link.uid, &ics).await {
             Ok((href, etag)) => {
                 let side = link.base.clone();
@@ -172,7 +187,7 @@ impl Applier<'_> {
             // Already there: the next pass finds it by its UID.
             Err(TodoError::Changed) => Ok(Did::Nothing),
             Err(e) if is_refusal(&e) => {
-                link.refused = Some(link.base.clone());
+                link.refused = Some(sent);
                 self.core.store.save_todo_link(&link).await?;
                 Ok(Did::Refused)
             }
@@ -182,7 +197,7 @@ impl Applier<'_> {
 
     /// The ETag of what was just written. Asked for where the answer named none, and then only
     /// taken for an entry that says what was sent; `None` has the next pass read it again.
-    async fn written_etag(
+    pub(super) async fn written_etag(
         &self,
         list: &str,
         href: &str,
@@ -222,11 +237,11 @@ impl Applier<'_> {
         Ok(true)
     }
 
-    /// Whether the entry is there now and has a rule.
+    /// Whether the entry is there now and has a rule engram cannot follow.
     async fn repeats(&self, list: &str, href: &str) -> Result<bool, TodoError> {
         let entry = self.client.fetch(list, &[href.to_owned()]).await?.pop();
         let todo = entry.and_then(|e| ical::read(&e.ics, self.tz));
-        Ok(todo.is_some_and(|t| t.repeats || t.series.is_some()))
+        Ok(todo.is_some_and(|t| t.repeats))
     }
 
     /// Whether what ends a pair for its to-do's sake is still so.
@@ -241,7 +256,7 @@ impl Applier<'_> {
         }
     }
 
-    async fn pair(&self, p: Pair) -> Result<Did, TodoError> {
+    async fn pair(&self, mut p: Pair) -> Result<Did, TodoError> {
         // Engram's side last, as nothing may come between it and a write.
         if !self.still_ends(&p).await? || !p.local.is_unchanged(self.core).await? {
             return Ok(Did::Nothing);
@@ -273,7 +288,11 @@ impl Applier<'_> {
                 Ok(Did::Wrote)
             }
             Verdict::RemoveThere => self.remove_there(p).await,
-            Verdict::Write { .. } => self.write(p).await,
+            Verdict::Write { .. } => match p.turn.take() {
+                Some(turn) => self.write_series(p, *turn).await,
+                None if p.here == Here::Removed && repeats_there(&p) => self.return_series(p).await,
+                None => self.write(p).await,
+            },
         }
     }
 
@@ -431,15 +450,8 @@ impl Applier<'_> {
     }
 
     async fn update(&self, link: &Link, entry: &Entry, change: &Change) -> Result<Sent, TodoError> {
-        let ics = match &entry.ics {
-            Some(ics) => ics.clone(),
-            None => {
-                let hrefs = [link.href.clone()];
-                match self.client.fetch(&link.list, &hrefs).await?.pop() {
-                    Some(e) if e.etag == entry.etag => e.ics,
-                    _ => return Ok(Sent::Changed),
-                }
-            }
+        let Some(ics) = self.content(link, entry).await? else {
+            return Ok(Sent::Changed);
         };
         if ical::read(&ics, self.tz).is_none_or(|t| t.repeats || t.series.is_some()) {
             return Ok(Sent::Changed);
@@ -448,12 +460,49 @@ impl Applier<'_> {
         let Ok(new) = ical::edit(&ics, change, self.tz, now) else {
             return Ok(Sent::Changed);
         };
-        match self.client.update(&link.href, &entry.etag, &new).await {
+        self.put(link, entry, &new).await
+    }
+
+    /// The entry as it was read, fetched where its ETag was the known one. `None` once it is another.
+    pub(super) async fn content(
+        &self,
+        link: &Link,
+        entry: &Entry,
+    ) -> Result<Option<String>, TodoError> {
+        if let Some(ics) = &entry.ics {
+            return Ok(Some(ics.clone()));
+        }
+        let hrefs = [link.href.clone()];
+        let now = self.client.fetch(&link.list, &hrefs).await?.pop();
+        Ok(now.filter(|e| e.etag == entry.etag).map(|e| e.ics))
+    }
+
+    pub(super) async fn put(
+        &self,
+        link: &Link,
+        entry: &Entry,
+        new: &str,
+    ) -> Result<Sent, TodoError> {
+        match self.client.update(&link.href, &entry.etag, new).await {
             Ok(etag) => Ok(Sent::Written(etag)),
             Err(TodoError::Changed) => Ok(Sent::Changed),
             Err(e) if is_refusal(&e) => Ok(Sent::Refused),
             Err(e) => Err(e),
         }
+    }
+
+    /// Takes a person's removal back as far as it goes.
+    pub(super) async fn restore(&self, local: &Local, link: &Link) -> Result<Local, TodoError> {
+        let core = self.core;
+        if let Some(note) = local.note.as_ref().filter(|n| n.trashed)
+            && local.can_come_back()
+        {
+            core.restore_artifact(&note.id).await?;
+        }
+        if local.moment.is_none() {
+            core.store.restore_removed(&link.moment_id).await?;
+        }
+        Ok(Local::read(core, link.clone()).await?)
     }
 
     /// Removed in engram and changed in Nextcloud since: the reminder comes back as it was and
@@ -465,15 +514,7 @@ impl Applier<'_> {
         w: &Writing<'_>,
     ) -> Result<Option<Link>, TodoError> {
         let core = self.core;
-        if let Some(note) = local.note.as_ref().filter(|n| n.trashed)
-            && local.can_come_back()
-        {
-            core.restore_artifact(&note.id).await?;
-        }
-        if local.moment.is_none() {
-            core.store.restore_removed(&link.moment_id).await?;
-        }
-        let back = Local::read(core, link.clone()).await?;
+        let back = self.restore(local, link).await?;
         if back.moment.is_none() {
             let tz =
                 w.tz.map_or_else(|| self.tz.name().to_string(), str::to_string);
@@ -492,7 +533,7 @@ impl Applier<'_> {
 
     /// Reopened first and ticked last: what follows an occurrence is reckoned from the name and
     /// the time it has then.
-    async fn write_here(
+    pub(super) async fn write_here(
         &self,
         local: &Local,
         link: &mut Link,
@@ -541,21 +582,21 @@ impl Applier<'_> {
     }
 }
 
-enum Sent {
+pub(super) enum Sent {
     Written(Option<String>),
     Changed,
     Refused,
 }
 
 /// What engram is to take over.
-struct Writing<'a> {
-    change: &'a Change,
+pub(super) struct Writing<'a> {
+    pub(super) change: &'a Change,
     /// What both sides have afterwards.
-    base: &'a Side,
+    pub(super) base: &'a Side,
     /// Title or description of the to-do's note.
-    text: bool,
+    pub(super) text: bool,
     /// Part of that text was written in engram.
-    from_here: bool,
+    pub(super) from_here: bool,
     /// The zone Nextcloud's due names.
-    tz: Option<&'a str>,
+    pub(super) tz: Option<&'a str>,
 }

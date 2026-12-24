@@ -1276,7 +1276,7 @@ mod tests {
         let w = world().await;
         w.nc.add_list("odd", "<b>odd</b>");
         put(&w.nc, "u1", "<script>alert(1)</script>", "");
-        put(&w.nc, "u2", "<img src=x>", "RRULE:FREQ=DAILY\r\n");
+        put(&w.nc, "u2", "<img src=x>", "RRULE:FREQ=HOURLY\r\n");
         let mut html = w.connect().await;
         w.choose(&["tasks"], "tasks").await;
         w.look().await;
@@ -2148,7 +2148,7 @@ mod tests {
             &w.nc,
             "u3",
             &"Pay the rent ".repeat(12),
-            "RRULE:FREQ=MONTHLY\r\n",
+            "RRULE:FREQ=HOURLY\r\n",
         );
         w.connect().await;
         w.choose(&["tasks"], "tasks").await;

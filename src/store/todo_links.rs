@@ -621,6 +621,14 @@ impl Store {
         Ok(())
     }
 
+    /// See `follow_open_rows`.
+    pub async fn follow_open_dates(&self) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        follow_moments(&mut tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// The link points at the row now open, and `series` says which date that is; `None` where the
     /// repetition ended. False, and nothing changed, where the row is gone again: a link to nothing
     /// would tell neither a removal nor a date.
@@ -1184,6 +1192,7 @@ pub(crate) mod tests {
                 "DTSTART;TZID=Europe/Berlin:20961002T090640".into(),
                 "RRULE:FREQ=DAILY;COUNT=4".into(),
             ],
+            ..Series::default()
         }
     }
 

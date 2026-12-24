@@ -836,7 +836,7 @@ async fn the_page_reads_what_is_not_synced() {
         "tasks",
         "r1",
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:r1\r\nSUMMARY:Pay rent\r\n\
-         DUE:20260901T070000Z\r\nRRULE:FREQ=MONTHLY\r\nEND:VTODO\r\nEND:VCALENDAR\r\n",
+         DUE:20260901T070000Z\r\nRRULE:FREQ=HOURLY\r\nEND:VTODO\r\nEND:VCALENDAR\r\n",
     );
     w.nc.put("tasks", "bad", "BEGIN:VTODO nonsense");
     let l = w.links().await.remove(0);
@@ -1395,7 +1395,7 @@ async fn keeping_sends_out_again_what_repeats_in_nextcloud() {
     let w = running(8).await;
     for i in 0..6 {
         let ics = w.nc.get("tasks", &format!("u{i}")).unwrap();
-        let ics = ics.replace("END:VTODO", "RRULE:FREQ=MONTHLY\r\nEND:VTODO");
+        let ics = ics.replace("END:VTODO", "RRULE:FREQ=HOURLY\r\nEND:VTODO");
         w.nc.put("tasks", &format!("u{i}"), &ics);
     }
     w.once().await;
@@ -1412,7 +1412,7 @@ async fn a_kept_to_do_that_no_longer_repeats_is_not_doubled() {
     let w = running(8).await;
     for i in 0..6 {
         let ics = w.nc.get("tasks", &format!("u{i}")).unwrap();
-        let ics = ics.replace("END:VTODO", "RRULE:FREQ=MONTHLY\r\nEND:VTODO");
+        let ics = ics.replace("END:VTODO", "RRULE:FREQ=HOURLY\r\nEND:VTODO");
         w.nc.put("tasks", &format!("u{i}"), &ics);
     }
     w.once().await;

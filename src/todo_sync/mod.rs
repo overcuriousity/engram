@@ -8,6 +8,8 @@ pub mod merge;
 pub mod pass;
 pub mod run;
 
+use chrono_tz::Tz;
+
 use crate::core::moments::dates_after;
 
 /// Dates of a series looked at before giving up: 27 years of a daily one.
@@ -24,7 +26,7 @@ pub struct Side {
 }
 
 /// What a pair remembers of a to-do that repeats on the server.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Series {
     /// In engram's subset, without `COUNT`. It counts the dues, which may not be the starts.
     pub rule: String,
@@ -35,15 +37,55 @@ pub struct Series {
     /// The `DTSTART`, `RRULE` and `EXDATE` lines as they stood, to be put back; `DUE` and `DURATION`
     /// with them, for the due's zone and its distance from the start.
     pub lines: Vec<String>,
+    /// The reminder that stood at `slot` when both sides were last alike. engram moves the link on
+    /// after a tick and back on an undo; which of the two it was is told from what became of this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row: Option<String>,
+    /// A rule of engram's that the server would not take, empty for none at all, so that it is not
+    /// asked again for the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<String>,
 }
 
 impl Series {
+    /// The dates after the open one, in the zone `tz`, whatever `left` says.
+    fn dates(&self, tz: Tz) -> impl Iterator<Item = i64> {
+        let anchor = ical::anchor_of(self, tz);
+        dates_after(&self.rule, self.slot, tz, Some(anchor))
+    }
+
+    /// How many dates `at` lies after the open one; `None` where the rule does not name it.
+    pub fn steps_to(&self, at: i64, tz: Tz) -> Option<u32> {
+        if at == self.slot {
+            return Some(0);
+        }
+        let mut dates = self.dates(tz).take(MAX_DATES).take_while(|&d| d <= at);
+        let n = dates.position(|d| d == at)?;
+        u32::try_from(n + 1).ok()
+    }
+
+    /// The series at the first date after both the open one and `now`: those missed in between are
+    /// passed over. `None` where no date is left.
+    pub fn after(&self, now: i64, tz: Tz) -> Option<Series> {
+        let left = self
+            .left
+            .map_or(usize::MAX, |n| n.saturating_sub(1) as usize);
+        let mut dates = self.dates(tz).take(left).enumerate();
+        let (n, slot) = dates.find(|&(_, at)| at > now)?;
+        let passed = u32::try_from(n + 1).unwrap_or(u32::MAX);
+        Some(Series {
+            slot,
+            left: self.left.map(|n| n.saturating_sub(passed)),
+            ..self.clone()
+        })
+    }
+
     /// The series once its open date was moved to `due`; `tz` is the zone it is counted in.
     ///
     /// Where the rule names days ("every Tuesday"), the others stay: the moved date keeps the slot it
     /// had. Moved to the next date or past it, it takes the place of the last one it reached, and
     /// those before are passed. A rule that only counts ("every week") goes along.
-    pub fn moved_to(&self, due: i64, tz: chrono_tz::Tz) -> Series {
+    pub fn moved_to(&self, due: i64, tz: Tz) -> Series {
         let mut moved = self.clone();
         if !["BYDAY=", "BYMONTHDAY="]
             .iter()

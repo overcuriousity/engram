@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE moments\n                SET moved_from = CASE WHEN ?1 THEN COALESCE(moved_from, at) ELSE moved_from END,\n                    moved_at = CASE WHEN ?1 THEN ?2 ELSE moved_at END,\n                    notified_at = CASE WHEN at IS ?3 THEN notified_at END,\n                    snoozed_until = CASE WHEN ?4 THEN snoozed_until END,\n                    at = ?3, slot = ?5, rule = ?6, tz = ?7,\n                    series_id = CASE WHEN ?6 IS NOT NULL THEN COALESCE(series_id, id) END\n              WHERE id = ?8 AND done_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 8
+    },
+    "nullable": []
+  },
+  "hash": "d75fd20d9ea1e667428135437b8213a9c016629d0d0dfb5ccdd32f4c501de29d"
+}

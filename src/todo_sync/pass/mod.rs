@@ -4,14 +4,16 @@
 mod apply;
 mod local;
 mod plan;
+mod series;
 #[cfg(test)]
 mod tests;
+mod turn;
 
 use chrono_tz::Tz;
 
 use super::ical::Change;
 use super::merge::{Here, Verdict};
-use super::{Account, Side};
+use super::{Account, Series, Side};
 use crate::core::Core;
 use crate::core::moments::{default_zone_name, zone};
 use crate::store::todo_links::Link;
@@ -19,6 +21,7 @@ use crate::store::todo_links::Link;
 pub use apply::apply;
 use local::Local;
 pub use plan::plan;
+use turn::{Act, Ask, Turn};
 
 pub struct Settings<'a> {
     pub account: &'a Account,
@@ -103,8 +106,11 @@ pub struct Pair {
     local: Local,
     here: Here,
     there: Option<Entry>,
-    /// It has a rule now, so it is no longer this pair's.
+    /// It has a rule engram cannot follow now, so it is no longer this pair's.
     repeats: bool,
+    /// Where the to-do repeats: its open date, which the verdict says nothing of. Not set where the
+    /// pair ends, or comes back.
+    turn: Option<Box<Turn>>,
 }
 
 /// A to-do as a pass found it.
@@ -115,6 +121,10 @@ struct Entry {
     tz: Option<String>,
     /// `None` where its ETag was the known one, so that nothing was fetched.
     ics: Option<String>,
+    /// These three as in `Todo`.
+    series: Option<Series>,
+    closed_early: bool,
+    drops_rules: bool,
 }
 
 impl Pair {
@@ -131,8 +141,30 @@ impl Pair {
         self.here == Here::Removed && matches!(self.verdict, Verdict::Write { .. })
     }
 
+    /// The to-do itself repeats, so the pair is a series and not a single date.
+    pub fn is_series(&self) -> bool {
+        self.link.series.is_some() || self.turn.is_some()
+    }
+
+    /// Whether the open date is written on this side: ticked, moved, or its rule.
+    fn turns(&self, in_engram: bool) -> bool {
+        self.turn.as_ref().is_some_and(|t| match in_engram {
+            // Once the entry is written, engram's row follows what it says then.
+            true => t.act != Act::Keep || (t.ask == Ask::Nothing && self.is_misplaced(t)),
+            false => t.asks(),
+        })
+    }
+
+    fn is_misplaced(&self, t: &Turn) -> bool {
+        let tz = self.local.home;
+        self.local.is_misplaced(t.series.as_ref(), t.due, tz)
+    }
+
     /// Whether something is written on this side that both keep.
     fn changes(&self, in_engram: bool) -> bool {
+        if self.turns(in_engram) {
+            return true;
+        }
         match &self.verdict {
             Verdict::Write { here, .. } if in_engram => {
                 *here != Change::default() && !self.comes_back()
@@ -156,6 +188,13 @@ impl Pair {
             self.verdict,
             Verdict::RemoveHere | Verdict::RemoveThere | Verdict::Forget
         )
+    }
+}
+
+impl Import {
+    /// The to-do repeats, and comes in as one repeating reminder.
+    pub fn is_series(&self) -> bool {
+        self.link.series.is_some()
     }
 }
 

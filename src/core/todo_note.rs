@@ -601,6 +601,7 @@ mod tests {
             slot,
             left: None,
             lines: vec!["RRULE:FREQ=WEEKLY".into()],
+            ..Default::default()
         });
         core.note_from_todo(s, "Europe/Berlin", l).await.unwrap()
     }

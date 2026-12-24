@@ -909,6 +909,9 @@ impl Store {
         )
         .execute(&mut *tx)
         .await?;
+        if let Some(series) = &mut link.series {
+            series.row = Some(moment_id.clone());
+        }
         link.moment_id = moment_id;
         link.artifact_id = note.id;
         link.made_there = true;

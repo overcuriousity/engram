@@ -122,6 +122,24 @@ pub struct NewMoment {
     pub series_id: Option<String>,
 }
 
+/// A date of a series that is done.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Finished {
+    pub id: String,
+    pub date: i64,
+    pub done_at: i64,
+}
+
+/// See `Store::place_in_series`.
+pub struct Place<'a> {
+    pub at: Option<i64>,
+    pub slot: Option<i64>,
+    pub rule: Option<&'a str>,
+    pub tz: &'a str,
+    pub keeps_snooze: bool,
+    pub by_hand: bool,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct DueRow {
     pub moment: Moment,
@@ -1312,6 +1330,98 @@ impl Store {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// The dates finished in the series of either row, with when each was, the last one last.
+    pub async fn finished_dates(&self, a: &str, b: &str) -> Result<Vec<Finished>> {
+        Ok(sqlx::query_as!(
+            Finished,
+            r#"SELECT id AS "id!", COALESCE(slot, at) AS "date!: i64", done_at AS "done_at!"
+                 FROM moments
+                WHERE kind = 'due' AND done_at IS NOT NULL AND at IS NOT NULL
+                  AND series_id IN (SELECT series_id FROM moments WHERE id IN (?1, ?2))
+                ORDER BY COALESCE(slot, at), id"#,
+            a,
+            b
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// The open date of a to-do that repeats on the server, as it stands there: due at `at` and
+    /// counted from `slot`. A snooze stays where it is what made the due. `by_hand`: a person moved
+    /// it, which an undo of the date before spares and the series' time of day follows.
+    pub async fn place_in_series(&self, id: &str, p: &Place<'_>) -> Result<()> {
+        let slot = p.slot.filter(|slot| Some(*slot) != p.at);
+        sqlx::query!(
+            "UPDATE moments
+                SET moved_from = CASE WHEN ?1 THEN COALESCE(moved_from, at) ELSE moved_from END,
+                    moved_at = CASE WHEN ?1 THEN ?2 ELSE moved_at END,
+                    notified_at = CASE WHEN at IS ?3 THEN notified_at END,
+                    snoozed_until = CASE WHEN ?4 THEN snoozed_until END,
+                    at = ?3, slot = ?5, rule = ?6, tz = ?7,
+                    series_id = CASE WHEN ?6 IS NOT NULL THEN COALESCE(series_id, id) END
+              WHERE id = ?8 AND done_at IS NULL",
+            p.by_hand,
+            crate::store::now(),
+            p.at,
+            p.keeps_snooze,
+            slot,
+            p.rule,
+            p.tz,
+            id
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// `next` after a row that is done already, where its completion armed nothing. `None`, and
+    /// nothing written, where the row is open again or the series has an open one.
+    pub async fn arm_after(&self, id: &str, next: &NewMoment) -> Result<Option<String>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let free: i64 = sqlx::query_scalar!(
+            "SELECT COUNT(*) FROM moments d
+              WHERE d.id = ?1 AND d.done_at IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM moments o
+                                 WHERE o.series_id = d.series_id AND o.kind = 'due'
+                                   AND o.done_at IS NULL)",
+            id
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if free == 0 {
+            return Ok(None);
+        }
+        let armed = arm_on(&mut tx, id, next).await?;
+        tx.commit().await?;
+        Ok(Some(armed))
+    }
+
+    /// The date engram armed after the last one of a series: engram counts neither `COUNT` nor
+    /// what the server leaves out. Links go back to `last`. False, and nothing done, where
+    /// somebody touched it.
+    pub async fn take_armed_back(&self, id: &str, last: &str) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let gone = sqlx::query!(
+            "DELETE FROM moments
+              WHERE id = ?1 AND source = 'armed' AND done_at IS NULL AND moved_at IS NULL
+                AND snoozed_until IS NULL
+                AND EXISTS (SELECT 1 FROM moments WHERE id = ?2)
+                AND NOT EXISTS (SELECT 1 FROM todo_links l
+                                  JOIN todo_links own ON own.account = l.account
+                                 WHERE l.moment_id = ?1 AND own.moment_id = ?2)",
+            id,
+            last
+        )
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if gone > 0 {
+            take_back_armed(&mut tx, id, last).await?;
+        }
+        tx.commit().await?;
+        Ok(gone > 0)
     }
 
     /// Returns whether a row was put aside. `notified_at` is kept: the snooze's end re-notifies

@@ -828,6 +828,32 @@ impl crate::core::Core {
         })
     }
 
+    /// The next date of a series whose last one is done and armed nothing, as `complete_series`
+    /// would have given it. `None` where that is no longer so.
+    pub async fn arm_series(
+        &self,
+        id: &str,
+        next: i64,
+        rule: &str,
+    ) -> crate::error::Result<Option<String>> {
+        let m = self
+            .store
+            .moment(id)
+            .await?
+            .ok_or(crate::error::Error::NotFound)?;
+        let next = successor_of(&m, next, Some(rule.to_string()));
+        let armed = self.store.arm_after(id, &next).await?;
+        // As a new reminder does: the note may have been retired with the last date.
+        if armed.is_some()
+            && let Some(cid) = self.store.corpus_of_moment(id).await?
+            && self.store.is_retired(&cid).await?
+        {
+            self.store.unretire_corpus(&cid).await?;
+        }
+        self.store.rearm_remind().await?;
+        Ok(armed)
+    }
+
     /// Best-effort: the completion has committed.
     async fn after_a_completion(&self, id: &str, now: i64) {
         // Warn and carry on: failing here would block the retirement for good.

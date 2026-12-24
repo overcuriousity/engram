@@ -1,0 +1,45 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\", COALESCE(slot, at) AS \"date!: i64\", done_at AS \"done_at!\"\n                 FROM moments\n                WHERE kind = 'due' AND done_at IS NOT NULL AND at IS NOT NULL\n                  AND series_id IN (SELECT series_id FROM moments WHERE id IN (?1, ?2))\n                ORDER BY COALESCE(slot, at), id",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "moments",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "date!: i64",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "done_at!",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "moments",
+            "name": "done_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "f1c90e656547fcf131a2a1f6c565f0a919a4b214e532d9420bcc2c438fb6d144"
+}
