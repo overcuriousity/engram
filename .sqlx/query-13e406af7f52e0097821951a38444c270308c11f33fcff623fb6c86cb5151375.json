@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) FROM moments m\n              WHERE m.artifact_id = ? AND m.kind = ?\n                AND (m.moved_at IS NOT NULL OR m.source = 'set'\n                     OR EXISTS (SELECT 1 FROM todo_links l WHERE l.moment_id = m.id))",
+  "describe": {
+    "columns": [
+      {
+        "name": "COUNT(*)",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "13e406af7f52e0097821951a38444c270308c11f33fcff623fb6c86cb5151375"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE todo_links SET dropped = ? WHERE moment_id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "0d7926fdcb0b88199fff18a6c215309869f7600fc103267b0289686a8263f983"
+}

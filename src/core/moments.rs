@@ -675,7 +675,7 @@ impl crate::core::Core {
             )
         {
             self.store
-                .delete_armed_occurrence(&m.artifact_id, rule, next)
+                .delete_armed_occurrence(&m.artifact_id, rule, next, m.label.as_deref())
                 .await?;
         }
         self.store.undo_done(id).await?;
@@ -747,7 +747,9 @@ impl crate::core::Core {
     /// Every open row goes and the refusal is recorded, so a re-read does not file it again.
     pub async fn clear_reminder(&self, artifact_id: &str) -> crate::error::Result<bool> {
         let refused = self.set_reminder(artifact_id, false).await?;
-        let rest = self.store.delete_open_due(artifact_id).await?;
+        // The linked ones first, one by one: the sync deletes their to-dos.
+        let linked = self.store.drop_linked_due(artifact_id, true).await?;
+        let rest = linked + self.store.delete_open_due(artifact_id).await?;
         self.store.rearm_remind().await?;
         Ok(refused || rest > 0)
     }
@@ -1354,6 +1356,52 @@ mod tests {
         assert_eq!(open.len(), 1, "{open:?}");
         assert_eq!(open[0].moment.id, id);
         assert_eq!(open[0].moment.at, Some(berlin_at(1, 15, 0)));
+    }
+
+    #[tokio::test]
+    async fn completing_again_does_not_arm_beside_a_successor_moved_alone() {
+        let mut core = crate::core::test_support::test_core().await;
+        let id = daily_from(&core, "Take the tablets", berlin_at(1, 9, 0)).await;
+        complete_at(&mut core, &id, berlin_at(1, 9, 5)).await;
+        let next = core.store.open_due(0, i64::MAX).await.unwrap().remove(0);
+        core.store
+            .move_one(&next.moment.id, berlin_at(2, 15, 0), "Europe/Berlin")
+            .await
+            .unwrap();
+        core.uncomplete_moment(&id).await.unwrap();
+        assert_eq!(
+            complete_at(&mut core, &id, berlin_at(1, 9, 10)).await,
+            [berlin_at(2, 15, 0)],
+            "its slot is taken, wherever it was moved to"
+        );
+    }
+
+    #[tokio::test]
+    async fn reopening_spares_a_successor_named_since() {
+        let mut core = crate::core::test_support::test_core().await;
+        let id = daily_from(&core, "Take the tablets", berlin_at(1, 9, 0)).await;
+        core.store
+            .set_moment_label(&id, Some("Morning dose"))
+            .await
+            .unwrap();
+        complete_at(&mut core, &id, berlin_at(1, 9, 5)).await;
+        let next = core.store.open_due(0, i64::MAX).await.unwrap().remove(0);
+        core.store
+            .set_moment_label(&next.moment.id, Some("Half a dose"))
+            .await
+            .unwrap();
+        core.uncomplete_moment(&id).await.unwrap();
+        let left = core.store.moment(&next.moment.id).await.unwrap();
+        assert_eq!(left.unwrap().label.as_deref(), Some("Half a dose"));
+
+        core.store
+            .set_moment_label(&next.moment.id, Some("Morning dose"))
+            .await
+            .unwrap();
+        complete_at(&mut core, &id, berlin_at(1, 9, 5)).await;
+        core.uncomplete_moment(&id).await.unwrap();
+        let left = core.store.moment(&next.moment.id).await.unwrap();
+        assert!(left.is_none(), "an inherited name is no mark of its own");
     }
 
     #[tokio::test]

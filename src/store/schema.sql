@@ -986,6 +986,59 @@ CREATE TABLE IF NOT EXISTS held_moments (
 );
 CREATE INDEX IF NOT EXISTS idx_held_moments_corpus ON held_moments(corpus_id);
 
+-- One reminder and its Nextcloud to-do. No foreign keys: a link outlives what it
+-- names, or the sync could not tell a removal from an entry it never knew.
+CREATE TABLE IF NOT EXISTS todo_links (
+  uid         TEXT NOT NULL,
+  -- "<user>@<server address>": connecting the same account again continues here.
+  account     TEXT NOT NULL,
+  moment_id   TEXT NOT NULL,
+  -- Where the moment was last seen; `moment_id` is what counts.
+  artifact_id TEXT NOT NULL,
+  list        TEXT NOT NULL,
+  href        TEXT NOT NULL,
+  etag        TEXT,
+  -- 'new' | 'linked' | 'aside'
+  state       TEXT NOT NULL,
+  -- 1: the note was made from the to-do.
+  made_there  INTEGER NOT NULL,
+  -- `todo_sync::Side` as JSON, as last synced.
+  base        TEXT NOT NULL,
+  -- With `made_there`: the note as last synced.
+  note_text   TEXT,
+  -- A person changed the note's title or text since.
+  edited      INTEGER NOT NULL DEFAULT 0,
+  -- The moment as JSON, when a person removed it; '{}' where it is gone for good.
+  dropped     TEXT,
+  -- Nextcloud would not take the entry.
+  refused     INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (account, uid),
+  UNIQUE (account, moment_id)
+);
+CREATE INDEX IF NOT EXISTS idx_todo_links_moment ON todo_links(moment_id);
+
+-- Entries in ticked lists that have no link.
+CREATE TABLE IF NOT EXISTS todo_seen (
+  account TEXT NOT NULL,
+  href    TEXT NOT NULL,
+  list    TEXT NOT NULL,
+  etag    TEXT NOT NULL,
+  -- 'done' | 'repeats' | 'unreadable' | 'twice'
+  why     TEXT NOT NULL,
+  title   TEXT,
+  PRIMARY KEY (account, href)
+);
+
+-- One row: how the sync with Nextcloud stands.
+CREATE TABLE IF NOT EXISTS todo_sync (
+  id       INTEGER PRIMARY KEY CHECK (id = 1),
+  phase    TEXT NOT NULL,
+  last_ok  INTEGER,
+  failures INTEGER NOT NULL DEFAULT 0,
+  next_try INTEGER NOT NULL DEFAULT 0,
+  problem  TEXT
+);
+
 -- Where a reaped artifact's text goes. Never read by search, FTS, or the
 -- embedder; permanent by design — its purpose is that no reap verdict is
 -- ever wrong invisibly. `meta_json` snapshots what the stub no longer says:

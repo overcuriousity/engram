@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT DISTINCT dropped AS \"dropped!\" FROM todo_links\n                WHERE artifact_id = ? AND dropped IS NOT NULL AND dropped <> ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "dropped!",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_links",
+            "name": "dropped"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "62c97674a53f42cf59f441590acc909290ed4283179c43adc015220d6839771e"
+}

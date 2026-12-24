@@ -173,6 +173,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_held_link_giving_way_removes_no_linked_reminder() {
+        use crate::store::todo_links::tests::{linked, only_link};
+        let server = MockServer::start().await;
+        let core = test_core().await;
+        let lang = crate::infer::lang::Lang::default;
+        let url = |p: &str| url::Url::parse(&format!("{}/{p}", server.uri())).unwrap();
+        let out = core
+            .ingest_url(&url("later"), None, None, lang())
+            .await
+            .unwrap();
+        crate::jobs::test_support::drain(&core).await;
+        let rows = core.store.artifacts_for_corpus(&out.id).await.unwrap();
+        let aid = &rows.iter().find(|c| c.in_results()).unwrap().id;
+        let m = linked(&core, aid, crate::store::moments::Source::Set, None).await;
+
+        for p in ["/mirror", "/later"] {
+            Mock::given(method("GET"))
+                .and(path(p))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(page(), "text/html"))
+                .mount(&server)
+                .await;
+        }
+        // Not read yet, so the reminder waits for its first passage.
+        let stored = core
+            .ingest_url(&url("mirror"), None, None, lang())
+            .await
+            .unwrap();
+        super::run(&core, &out.id).await.unwrap();
+        assert!(core.store.get_corpus(&out.id).await.is_err());
+        crate::jobs::test_support::drain(&core).await;
+        assert_eq!(
+            core.store.corpus_of_moment(&m.id).await.unwrap(),
+            Some(stored.id)
+        );
+        assert_eq!(only_link(&core).await.dropped, None);
+    }
+
+    #[tokio::test]
     async fn a_title_the_person_gave_survives_the_page_arriving() {
         let server = MockServer::start().await;
         let core = test_core().await;

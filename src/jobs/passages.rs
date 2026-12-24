@@ -337,6 +337,7 @@ pub async fn merge_orphan_passages(
                 core.store
                     .enqueue(crate::store::jobs::Stage::Embed, "artifact", &home.id)
                     .await?;
+                core.store.move_linked(&orphan.id, &home.id).await?;
                 core.delete_artifact(&orphan.id).await?;
             }
             home.corpus_span = Some(span);
@@ -791,8 +792,18 @@ mod tests {
             "a dry run writes nothing"
         );
 
+        use crate::store::todo_links::tests::{linked, only_link};
+        let set = crate::store::moments::Source::Set;
+        let m = linked(&core, &id("is needed."), set, None).await;
         let done = merge_orphan_passages(&core, &out.id, false).await.unwrap();
         assert_eq!(done, planned);
+        let moved = core.store.moment(&m.id).await.unwrap().unwrap();
+        assert_eq!(
+            moved.artifact_id,
+            id(long_b),
+            "a linked reminder goes along"
+        );
+        assert_eq!(only_link(&core).await.dropped, None);
         let after = core.store.artifacts_for_corpus(&out.id).await.unwrap();
         assert_eq!(after.len(), 2);
         assert_eq!(after[0].text, format!("{long_a}.\n\nwerden\n"));

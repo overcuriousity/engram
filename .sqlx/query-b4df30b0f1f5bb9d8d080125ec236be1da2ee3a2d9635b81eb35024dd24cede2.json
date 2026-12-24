@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE held_moments SET corpus_id = ?1, origin_corpus_id = ?1\n              WHERE corpus_id = ?2\n                AND EXISTS (SELECT 1 FROM todo_links l WHERE l.moment_id = held_moments.id)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "b4df30b0f1f5bb9d8d080125ec236be1da2ee3a2d9635b81eb35024dd24cede2"
+}

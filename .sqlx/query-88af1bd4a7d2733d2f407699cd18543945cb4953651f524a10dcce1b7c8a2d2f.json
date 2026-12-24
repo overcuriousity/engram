@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT COUNT(*) FROM moments\n              WHERE artifact_id = ? AND kind = ? AND (moved_at IS NOT NULL OR source = 'set')",
+  "query": "SELECT COUNT(*) FROM todo_links WHERE moment_id = ?",
   "describe": {
     "columns": [
       {
@@ -11,11 +11,11 @@
       }
     ],
     "parameters": {
-      "Right": 2
+      "Right": 1
     },
     "nullable": [
       false
     ]
   },
-  "hash": "ba88a6df85fbe58344ea164aa15db2047b4b657e4a806ea2c2d16db8f065c160"
+  "hash": "88af1bd4a7d2733d2f407699cd18543945cb4953651f524a10dcce1b7c8a2d2f"
 }

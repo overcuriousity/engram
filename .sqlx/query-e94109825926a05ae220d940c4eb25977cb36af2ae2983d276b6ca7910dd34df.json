@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM moments\n              WHERE artifact_id = ? AND kind = 'due' AND rule = ? AND at = ?\n                AND source = 'armed' AND label IS ?\n                AND done_at IS NULL AND notified_at IS NULL AND snoozed_until IS NULL\n              RETURNING id AS \"id!\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "moments",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "e94109825926a05ae220d940c4eb25977cb36af2ae2983d276b6ca7910dd34df"
+}

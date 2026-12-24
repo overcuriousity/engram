@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE moments SET label = NULL WHERE artifact_id = ? AND label IS NOT NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "69fe626b842da890226fab9694c643fd4abd00b629ed8d32de6ea76e2e25c44c"
+}

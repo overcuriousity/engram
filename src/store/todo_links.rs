@@ -1,0 +1,1090 @@
+//! Which reminder belongs to which Nextcloud to-do, and what a person removed since the last
+//! pass. Without a link none of this changes a thing.
+
+use crate::core::moments::{Intent, allow_intent, intent_refused};
+use crate::error::{Error, Result};
+use crate::store::Store;
+use crate::store::moments::Moment;
+use crate::todo_sync::Side;
+
+/// `dropped` of a reminder whose note is gone too: removed, and nothing to bring back.
+const GONE: &str = "{}";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    /// Its UID is fixed and the entry not yet known to be written.
+    New,
+    Linked,
+    /// The to-do sits in a list that is not ticked; both copies stay.
+    Aside,
+}
+
+impl State {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            State::New => "new",
+            State::Linked => "linked",
+            State::Aside => "aside",
+        }
+    }
+    pub fn parse(s: &str) -> Result<Self> {
+        Ok(match s {
+            "new" => State::New,
+            "linked" => State::Linked,
+            "aside" => State::Aside,
+            other => return Err(Error::Store(format!("todo_links: unknown state {other}"))),
+        })
+    }
+}
+
+/// The columns of `todo_links`; see the schema's comments.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Link {
+    pub uid: String,
+    pub account: String,
+    pub moment_id: String,
+    pub artifact_id: String,
+    pub list: String,
+    pub href: String,
+    pub etag: Option<String>,
+    pub state: State,
+    pub made_there: bool,
+    pub base: Side,
+    pub note_text: Option<String>,
+    pub edited: bool,
+    pub dropped: Option<String>,
+    pub refused: bool,
+}
+
+/// Why an entry in a ticked list has no link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    Done,
+    Repeats,
+    Unreadable,
+    /// Its UID is already linked from another list.
+    Twice,
+}
+
+impl Why {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Why::Done => "done",
+            Why::Repeats => "repeats",
+            Why::Unreadable => "unreadable",
+            Why::Twice => "twice",
+        }
+    }
+    pub fn parse(s: &str) -> Result<Self> {
+        Ok(match s {
+            "done" => Why::Done,
+            "repeats" => Why::Repeats,
+            "unreadable" => Why::Unreadable,
+            "twice" => Why::Twice,
+            other => return Err(Error::Store(format!("todo_seen: unknown reason {other}"))),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Seen {
+    pub href: String,
+    pub list: String,
+    pub etag: String,
+    pub why: Why,
+    pub title: Option<String>,
+}
+
+/// How the sync stands. The default is a base that never synced: nothing starts by itself.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Run {
+    pub phase: String,
+    pub last_ok: Option<i64>,
+    pub failures: i64,
+    pub next_try: i64,
+    pub problem: Option<String>,
+}
+
+impl Default for Run {
+    fn default() -> Self {
+        Run {
+            phase: "preview".into(),
+            last_ok: None,
+            failures: 0,
+            next_try: 0,
+            problem: None,
+        }
+    }
+}
+
+/// After moments changed artifact, in the same transaction.
+pub(super) async fn follow_moments(conn: &mut sqlx::SqliteConnection) -> Result<()> {
+    sqlx::query!(
+        "UPDATE todo_links
+            SET artifact_id = (SELECT m.artifact_id FROM moments m
+                                WHERE m.id = todo_links.moment_id)
+          WHERE EXISTS (SELECT 1 FROM moments m
+                         WHERE m.id = todo_links.moment_id
+                           AND m.artifact_id <> todo_links.artifact_id)"
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Before engram itself deletes `from`: what is linked goes on to `to`, as only a person's
+/// removal may end it.
+pub(super) async fn move_linked_on(
+    conn: &mut sqlx::SqliteConnection,
+    from: &str,
+    to: &str,
+) -> Result<()> {
+    sqlx::query!(
+        "UPDATE moments SET artifact_id = ?
+          WHERE artifact_id = ?
+            AND EXISTS (SELECT 1 FROM todo_links l WHERE l.moment_id = moments.id)",
+        to,
+        from
+    )
+    .execute(&mut *conn)
+    .await?;
+    follow_moments(conn).await
+}
+
+/// A deletion there is no way back from.
+pub(super) async fn mark_moment_gone(
+    conn: &mut sqlx::SqliteConnection,
+    moment_id: &str,
+) -> Result<()> {
+    sqlx::query!(
+        "UPDATE todo_links SET dropped = ? WHERE moment_id = ?",
+        GONE,
+        moment_id
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Before a note is deleted: its reminders, and those removed earlier, whose undo needs it.
+pub(super) async fn mark_artifact_gone(
+    conn: &mut sqlx::SqliteConnection,
+    artifact_id: &str,
+) -> Result<()> {
+    sqlx::query!(
+        "UPDATE todo_links SET dropped = ?1
+          WHERE moment_id IN (SELECT id FROM moments WHERE artifact_id = ?2)
+             OR (dropped IS NOT NULL AND artifact_id = ?2)",
+        GONE,
+        artifact_id
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Before a source is deleted: every reminder on it, those put aside for a rerun included, and
+/// those removed earlier.
+pub(super) async fn mark_corpus_gone(
+    conn: &mut sqlx::SqliteConnection,
+    corpus_id: &str,
+) -> Result<()> {
+    sqlx::query!(
+        "UPDATE todo_links SET dropped = ?1
+          WHERE moment_id IN (SELECT m.id FROM moments m JOIN artifacts a ON a.id = m.artifact_id
+                               WHERE a.corpus_id = ?2)
+             OR moment_id IN (SELECT id FROM held_moments WHERE corpus_id = ?2)
+             OR (dropped IS NOT NULL
+                 AND artifact_id IN (SELECT id FROM artifacts WHERE corpus_id = ?2))",
+        GONE,
+        corpus_id
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+impl Store {
+    pub async fn todo_links(&self, account: &str) -> Result<Vec<Link>> {
+        sqlx::query!(
+            "SELECT uid, account, moment_id, artifact_id, list, href, etag, state, made_there,
+                    base, note_text, edited, dropped, refused
+               FROM todo_links WHERE account = ? ORDER BY uid",
+            account
+        )
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(|r| {
+            Ok(Link {
+                uid: r.uid,
+                account: r.account,
+                moment_id: r.moment_id,
+                artifact_id: r.artifact_id,
+                list: r.list,
+                href: r.href,
+                etag: r.etag,
+                state: State::parse(&r.state)?,
+                made_there: r.made_there != 0,
+                // Without the parser's message, which can quote the title.
+                base: serde_json::from_str(&r.base)
+                    .map_err(|_| Error::Store("todo_links: unreadable base".into()))?,
+                note_text: r.note_text,
+                edited: r.edited != 0,
+                dropped: r.dropped,
+                refused: r.refused != 0,
+            })
+        })
+        .collect()
+    }
+
+    /// An upsert, except that `dropped` stands while the link names the same moment: a person may
+    /// have removed the reminder after the pass read the link. `restore_dropped` clears it, and so
+    /// does a link given another moment.
+    pub async fn save_todo_link(&self, l: &Link) -> Result<()> {
+        let base = serde_json::to_string(&l.base)
+            .map_err(|_| Error::Internal("todo_links: base not written".into()))?;
+        sqlx::query!(
+            "INSERT INTO todo_links (uid, account, moment_id, artifact_id, list, href, etag, state,
+                                     made_there, base, note_text, edited, dropped, refused)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (account, uid) DO UPDATE SET
+               dropped = CASE WHEN moment_id = excluded.moment_id
+                              THEN COALESCE(dropped, excluded.dropped)
+                              ELSE excluded.dropped END,
+               moment_id = excluded.moment_id, artifact_id = excluded.artifact_id,
+               list = excluded.list, href = excluded.href, etag = excluded.etag,
+               state = excluded.state, made_there = excluded.made_there, base = excluded.base,
+               note_text = excluded.note_text, edited = excluded.edited,
+               refused = excluded.refused",
+            &l.uid,
+            &l.account,
+            &l.moment_id,
+            &l.artifact_id,
+            &l.list,
+            &l.href,
+            &l.etag,
+            l.state.as_str(),
+            l.made_there,
+            base,
+            &l.note_text,
+            l.edited,
+            &l.dropped,
+            l.refused
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_todo_link(&self, account: &str, uid: &str) -> Result<()> {
+        sqlx::query!(
+            "DELETE FROM todo_links WHERE account = ? AND uid = ?",
+            account,
+            uid
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn replace_todo_seen(&self, account: &str, seen: &[Seen]) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query!("DELETE FROM todo_seen WHERE account = ?", account)
+            .execute(&mut *tx)
+            .await?;
+        for s in seen {
+            sqlx::query!(
+                "INSERT INTO todo_seen (account, href, list, etag, why, title)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+                account,
+                &s.href,
+                &s.list,
+                &s.etag,
+                s.why.as_str(),
+                &s.title
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn todo_seen(&self, account: &str) -> Result<Vec<Seen>> {
+        sqlx::query!(
+            "SELECT href, list, etag, why, title FROM todo_seen WHERE account = ? ORDER BY href",
+            account
+        )
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(|r| {
+            Ok(Seen {
+                href: r.href,
+                list: r.list,
+                etag: r.etag,
+                why: Why::parse(&r.why)?,
+                title: r.title,
+            })
+        })
+        .collect()
+    }
+
+    pub async fn todo_run(&self) -> Result<Run> {
+        Ok(sqlx::query!(
+            "SELECT phase, last_ok, failures, next_try, problem FROM todo_sync WHERE id = 1"
+        )
+        .fetch_optional(&self.pool)
+        .await?
+        .map(|r| Run {
+            phase: r.phase,
+            last_ok: r.last_ok,
+            failures: r.failures,
+            next_try: r.next_try,
+            problem: r.problem,
+        })
+        .unwrap_or_default())
+    }
+
+    pub async fn save_todo_run(&self, r: &Run) -> Result<()> {
+        sqlx::query!(
+            "INSERT OR REPLACE INTO todo_sync (id, phase, last_ok, failures, next_try, problem)
+             VALUES (1, ?, ?, ?, ?, ?)",
+            &r.phase,
+            r.last_ok,
+            r.failures,
+            r.next_try,
+            &r.problem
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn is_linked(&self, moment_id: &str) -> Result<bool> {
+        let n: i64 = sqlx::query_scalar!(
+            "SELECT COUNT(*) FROM todo_links WHERE moment_id = ?",
+            moment_id
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(n > 0)
+    }
+
+    /// A person's removal, and only that: the sync deletes the to-do for it. False, and nothing
+    /// done, where the moment has no link.
+    pub async fn drop_linked(&self, moment_id: &str) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let Some(m) = super::moments::moment_on(&mut tx, moment_id).await? else {
+            return Ok(false);
+        };
+        let kept = serde_json::to_string(&m)
+            .map_err(|_| Error::Internal("todo_links: moment not written".into()))?;
+        let links = sqlx::query!(
+            "UPDATE todo_links SET dropped = ?, artifact_id = ? WHERE moment_id = ?",
+            kept,
+            &m.artifact_id,
+            moment_id
+        )
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if links == 0 {
+            return Ok(false);
+        }
+        sqlx::query!("DELETE FROM moments WHERE id = ?", moment_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// `drop_linked` for the open reminders of one note; those a person set only on `set_too`.
+    pub async fn drop_linked_due(&self, artifact_id: &str, set_too: bool) -> Result<u64> {
+        let ids: Vec<String> = sqlx::query_scalar!(
+            r#"SELECT m.id AS "id!" FROM moments m
+                WHERE m.artifact_id = ? AND m.kind = 'due' AND m.done_at IS NULL
+                  AND (? OR m.source <> 'set')
+                  AND EXISTS (SELECT 1 FROM todo_links l WHERE l.moment_id = m.id)"#,
+            artifact_id,
+            set_too
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut n = 0;
+        for id in ids {
+            n += u64::from(self.drop_linked(&id).await?);
+        }
+        Ok(n)
+    }
+
+    /// The undo of `drop_linked`: the same rows under the same ids, and the note's refusal to be
+    /// a reminder withdrawn. False where the note kept none. The caller re-arms Remind.
+    pub async fn restore_dropped(&self, artifact_id: &str) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let Some(corpus) =
+            sqlx::query_scalar!("SELECT corpus_id FROM artifacts WHERE id = ?", artifact_id)
+                .fetch_optional(&mut *tx)
+                .await?
+        else {
+            return Ok(false);
+        };
+        // Two accounts may hold a link to the same moment.
+        let kept: Vec<String> = sqlx::query_scalar!(
+            r#"SELECT DISTINCT dropped AS "dropped!" FROM todo_links
+                WHERE artifact_id = ? AND dropped IS NOT NULL AND dropped <> ?"#,
+            artifact_id,
+            GONE
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        if kept.is_empty() {
+            return Ok(false);
+        }
+        for json in &kept {
+            // As with `base`: the message could quote the label.
+            let mut m: Moment = serde_json::from_str(json)
+                .map_err(|_| Error::Store("todo_links: unreadable moment".into()))?;
+            m.artifact_id = artifact_id.to_string();
+            super::moments::put_back_on(&mut tx, &m).await?;
+            sqlx::query!(
+                "UPDATE todo_links SET dropped = NULL WHERE moment_id = ?",
+                &m.id
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        if let Some(cid) = corpus {
+            let meta: String =
+                sqlx::query_scalar!("SELECT metadata FROM corpora WHERE id = ?", &cid)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if let Ok(mut meta) = serde_json::from_str::<serde_json::Value>(&meta)
+                && intent_refused(&meta, Intent::Remind)
+            {
+                allow_intent(&mut meta, Intent::Remind);
+                sqlx::query!(
+                    "UPDATE corpora SET metadata = ?, updated_at = ? WHERE id = ?",
+                    meta.to_string(),
+                    super::now(),
+                    &cid
+                )
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// After a person's edit of the note, never a model's: only theirs is sent out. A new title
+    /// also takes the place of the name its reminders were given in Nextcloud.
+    pub async fn person_edited(&self, artifact_id: &str, title_too: bool) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query!(
+            "UPDATE todo_links SET edited = 1
+              WHERE moment_id IN (SELECT id FROM moments WHERE artifact_id = ?)",
+            artifact_id
+        )
+        .execute(&mut *tx)
+        .await?;
+        if title_too {
+            sqlx::query!(
+                "UPDATE moments SET label = NULL WHERE artifact_id = ? AND label IS NOT NULL",
+                artifact_id
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// See `move_linked_on`.
+    pub async fn move_linked(&self, from: &str, to: &str) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        move_linked_on(&mut tx, from, to).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Where one source gives way to another that holds the same thing: its linked reminders go
+    /// over, held until the other has an artifact to hang them on.
+    pub async fn hand_linked_over(&self, from: &str, to: &str) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut n = sqlx::query!(
+            "UPDATE held_moments SET corpus_id = ?1, origin_corpus_id = ?1
+              WHERE corpus_id = ?2
+                AND EXISTS (SELECT 1 FROM todo_links l WHERE l.moment_id = held_moments.id)",
+            to,
+            from
+        )
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        n += sqlx::query!(
+            "INSERT INTO held_moments (id, corpus_id, kind, at, until, tz, rule, source, span,
+                                       done_at, snoozed_until, notified_at, moved_from, moved_at,
+                                       series_id, origin_corpus_id, label, slot, created_at)
+             SELECT m.id, ?1, m.kind, m.at, m.until, m.tz, m.rule, m.source, m.span,
+                    m.done_at, m.snoozed_until, m.notified_at, m.moved_from, m.moved_at,
+                    m.series_id, ?1, m.label, m.slot, m.created_at
+               FROM moments m JOIN artifacts a ON a.id = m.artifact_id
+              WHERE a.corpus_id = ?2
+                AND EXISTS (SELECT 1 FROM todo_links l WHERE l.moment_id = m.id)",
+            to,
+            from
+        )
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if n == 0 {
+            return Ok(());
+        }
+        sqlx::query!(
+            "DELETE FROM moments WHERE id IN (SELECT id FROM held_moments WHERE corpus_id = ?)",
+            to
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        self.return_held_moments(to).await?;
+        self.rearm_remind().await
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::core::Core;
+    use crate::core::ingest::Capture;
+    use crate::core::moments::{Intent, intent_refused};
+    use crate::core::test_support::test_core;
+    use crate::jobs::test_support::drain;
+    use crate::store::jobs::Stage;
+    use crate::store::moments::{Kind, NewMoment, Source};
+    use crate::web::test_support::{
+        app_with_cookie, app_with_token, body_of, form, json_of, put_form,
+    };
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    pub(crate) const ACCOUNT: &str = "ada@https://cloud.example";
+    const AT: i64 = 4_000_000_000;
+
+    fn link(account: &str, uid: &str, m: &Moment) -> Link {
+        Link {
+            uid: uid.into(),
+            account: account.into(),
+            moment_id: m.id.clone(),
+            artifact_id: m.artifact_id.clone(),
+            list: "/cal/tasks/".into(),
+            href: format!("/cal/tasks/{uid}.ics"),
+            etag: Some("\"1\"".into()),
+            state: State::Linked,
+            made_there: false,
+            base: Side {
+                title: "Water the plants".into(),
+                due: m.at,
+                ..Side::default()
+            },
+            note_text: None,
+            edited: false,
+            dropped: None,
+            refused: false,
+        }
+    }
+
+    async fn note(core: &Core, text: &str) -> (String, String) {
+        let out = core.ingest_capture(Capture::new(text, "ui")).await.unwrap();
+        drain(core).await;
+        let aid = live(core, &out.id).await;
+        (out.id, aid)
+    }
+
+    async fn live(core: &Core, corpus_id: &str) -> String {
+        core.store
+            .artifacts_for_corpus(corpus_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|c| c.in_results())
+            .expect("a live artifact")
+            .id
+    }
+
+    async fn remind(core: &Core, aid: &str, source: Source, rule: Option<&str>) -> Moment {
+        let id = core
+            .store
+            .insert_moment(&NewMoment {
+                artifact_id: aid.into(),
+                kind: Kind::Due,
+                at: Some(AT),
+                tz: "Europe/Berlin".into(),
+                rule: rule.map(str::to_string),
+                source,
+                span: None,
+                series_id: None,
+            })
+            .await
+            .unwrap();
+        core.store.moment(&id).await.unwrap().unwrap()
+    }
+
+    pub(crate) async fn linked(
+        core: &Core,
+        aid: &str,
+        source: Source,
+        rule: Option<&str>,
+    ) -> Moment {
+        let m = remind(core, aid, source, rule).await;
+        core.store
+            .save_todo_link(&link(ACCOUNT, &m.id, &m))
+            .await
+            .unwrap();
+        m
+    }
+
+    pub(crate) async fn only_link(core: &Core) -> Link {
+        let mut all = core.store.todo_links(ACCOUNT).await.unwrap();
+        assert_eq!(all.len(), 1);
+        all.remove(0)
+    }
+
+    async fn is_refused(core: &Core, corpus_id: &str) -> bool {
+        let c = core.store.get_corpus(corpus_id).await.unwrap();
+        intent_refused(&c.metadata, Intent::Remind)
+    }
+
+    fn json(m: &Moment) -> serde_json::Value {
+        serde_json::to_value(m).unwrap()
+    }
+
+    fn api(method: &str, uri: &str, token: &str, body: Option<&str>) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn links_round_trip() {
+        let core = test_core().await;
+        let (_, aid) = note(&core, "Water the plants").await;
+        let m = remind(&core, &aid, Source::Set, None).await;
+        assert!(!core.store.is_linked(&m.id).await.unwrap());
+        let mut l = link(ACCOUNT, "u1", &m);
+        l.state = State::New;
+        l.made_there = true;
+        l.note_text = Some("Water the plants".into());
+        l.etag = None;
+        core.store.save_todo_link(&l).await.unwrap();
+        assert_eq!(only_link(&core).await, l);
+        assert!(core.store.is_linked(&m.id).await.unwrap());
+
+        l.state = State::Aside;
+        l.etag = Some("\"2\"".into());
+        l.base.done = true;
+        l.edited = true;
+        l.refused = true;
+        core.store.save_todo_link(&l).await.unwrap();
+        assert_eq!(only_link(&core).await, l, "saved again, not twice");
+
+        core.store.delete_todo_link(ACCOUNT, "u1").await.unwrap();
+        assert!(core.store.todo_links(ACCOUNT).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn links_of_another_account_are_not_listed() {
+        let core = test_core().await;
+        let (_, aid) = note(&core, "Water the plants").await;
+        let m = remind(&core, &aid, Source::Set, None).await;
+        core.store
+            .save_todo_link(&link("bo@https://cloud.example", "u1", &m))
+            .await
+            .unwrap();
+        assert!(core.store.todo_links(ACCOUNT).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn seen_entries_are_replaced_per_account() {
+        let core = test_core().await;
+        let seen = |href: &str, why| Seen {
+            href: href.into(),
+            list: "/cal/tasks/".into(),
+            etag: "\"1\"".into(),
+            why,
+            title: Some("Take out the bins".into()),
+        };
+        let old = [seen("/a", Why::Done), seen("/b", Why::Unreadable)];
+        core.store.replace_todo_seen(ACCOUNT, &old).await.unwrap();
+        core.store.replace_todo_seen("other", &old).await.unwrap();
+        let new = [seen("/b", Why::Repeats), seen("/c", Why::Twice)];
+        core.store.replace_todo_seen(ACCOUNT, &new).await.unwrap();
+        assert_eq!(core.store.todo_seen(ACCOUNT).await.unwrap(), new);
+        assert_eq!(core.store.todo_seen("other").await.unwrap(), old);
+    }
+
+    #[tokio::test]
+    async fn the_run_state_is_one_row() {
+        let core = test_core().await;
+        assert_eq!(core.store.todo_run().await.unwrap(), Run::default());
+        let mut r = Run {
+            phase: "running".into(),
+            last_ok: Some(5),
+            failures: 2,
+            next_try: 9,
+            problem: Some("Nextcloud did not answer.".into()),
+        };
+        core.store.save_todo_run(&r).await.unwrap();
+        r.failures = 3;
+        core.store.save_todo_run(&r).await.unwrap();
+        assert_eq!(core.store.todo_run().await.unwrap(), r);
+    }
+
+    /// A person can press while a pass still holds the link as it read it.
+    #[tokio::test]
+    async fn a_pass_saving_what_it_read_does_not_forget_a_removal() {
+        let core = test_core().await;
+        let (_, aid) = note(&core, "Water the plants").await;
+        let m = linked(&core, &aid, Source::Set, None).await;
+        let read = only_link(&core).await;
+        assert!(core.store.drop_linked(&m.id).await.unwrap());
+        core.store.save_todo_link(&read).await.unwrap();
+        assert!(only_link(&core).await.dropped.is_some());
+
+        let next = remind(&core, &aid, Source::Set, None).await;
+        let mut again = link(ACCOUNT, &m.id, &next);
+        again.dropped = None;
+        core.store.save_todo_link(&again).await.unwrap();
+        assert_eq!(
+            only_link(&core).await.dropped,
+            None,
+            "another reminder on the link starts clean"
+        );
+    }
+
+    #[tokio::test]
+    async fn not_a_reminder_on_a_linked_one_is_remembered_and_undone() {
+        for source in [Source::Classified, Source::Set] {
+            for over_api in [false, true] {
+                let core = test_core().await;
+                let (cid, aid) = note(&core, "Water the plants").await;
+                let m = linked(&core, &aid, source, Some("FREQ=DAILY")).await;
+                core.store
+                    .set_moment_label(&m.id, Some("Plants"))
+                    .await
+                    .unwrap();
+                core.store
+                    .move_one(&m.id, AT + 60, "Europe/Berlin")
+                    .await
+                    .unwrap();
+                let before = core.store.moment(&m.id).await.unwrap().unwrap();
+                assert!(before.slot.is_some());
+
+                let off = format!("/moments/{}/not-a-reminder", m.id);
+                let on = format!("/artifacts/{aid}/is-a-reminder");
+                if over_api {
+                    let (app, token) = app_with_token(core.clone()).await;
+                    let uri = format!("/api/v1{off}");
+                    let res = app.oneshot(api("POST", &uri, &token, None)).await.unwrap();
+                    assert_eq!(json_of(res).await["undo"], aid.as_str());
+                } else {
+                    let (app, cookie) = app_with_cookie(core.clone()).await;
+                    let uri = format!("/ui{off}");
+                    let res = app
+                        .oneshot(form(&uri, &cookie, "tz=Europe/Berlin"))
+                        .await
+                        .unwrap();
+                    assert!(body_of(res).await.contains(&on), "the undo is offered");
+                }
+                assert!(core.store.moment(&m.id).await.unwrap().is_none());
+                assert!(is_refused(&core, &cid).await, "a re-read files nothing");
+                let l = only_link(&core).await;
+                let kept: serde_json::Value =
+                    serde_json::from_str(l.dropped.as_deref().unwrap()).unwrap();
+                assert_eq!(kept, json(&before));
+
+                let status = if over_api {
+                    let (app, token) = app_with_token(core.clone()).await;
+                    let uri = format!("/api/v1{on}");
+                    app.oneshot(api("POST", &uri, &token, None)).await
+                } else {
+                    let (app, cookie) = app_with_cookie(core.clone()).await;
+                    let uri = format!("/ui{on}");
+                    app.oneshot(form(&uri, &cookie, "tz=Europe/Berlin")).await
+                }
+                .unwrap()
+                .status();
+                assert!(status.is_success());
+                let back = core.store.moment(&m.id).await.unwrap().unwrap();
+                assert_eq!(json(&back), json(&before));
+                assert_eq!(only_link(&core).await.dropped, None);
+                assert!(!is_refused(&core, &cid).await);
+                assert!(
+                    !core
+                        .store
+                        .live_job(
+                            Stage::SegmentWindow,
+                            &crate::jobs::window::unit_target(&cid, 0)
+                        )
+                        .await
+                        .unwrap(),
+                    "no model is asked"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn not_a_reminder_leaves_a_hand_made_one_beside_it() {
+        let core = test_core().await;
+        let (_, aid) = note(&core, "Water the plants").await;
+        let read = linked(&core, &aid, Source::Classified, None).await;
+        let set = linked(&core, &aid, Source::Set, None).await;
+        core.not_a_reminder(&read.id).await.unwrap().unwrap();
+        assert!(core.store.moment(&read.id).await.unwrap().is_none());
+        assert!(core.store.moment(&set.id).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn removing_the_reminder_in_the_pane_is_remembered() {
+        for source in [Source::Classified, Source::Set] {
+            let core = test_core().await;
+            let (cid, aid) = note(&core, "Water the plants").await;
+            let m = linked(&core, &aid, source, None).await;
+            assert!(core.clear_reminder(&aid).await.unwrap());
+            assert!(core.store.moment(&m.id).await.unwrap().is_none());
+            assert!(is_refused(&core, &cid).await);
+            assert!(only_link(&core).await.dropped.unwrap().contains(&m.id));
+        }
+    }
+
+    #[tokio::test]
+    async fn deleting_the_source_is_remembered() {
+        let core = test_core().await;
+        let (cid, aid) = note(&core, "Water the plants").await;
+        let gone = linked(&core, &aid, Source::Set, None).await;
+        let removed = linked(&core, &aid, Source::Set, None).await;
+        core.store.drop_linked(&removed.id).await.unwrap();
+        let (_, other) = note(&core, "Something else entirely").await;
+        let stays = linked(&core, &other, Source::Set, None).await;
+
+        core.delete_corpus(&cid).await.unwrap();
+        for l in core.store.todo_links(ACCOUNT).await.unwrap() {
+            let want = (l.moment_id != stays.id).then_some("{}");
+            assert_eq!(l.dropped.as_deref(), want, "{}", l.moment_id == gone.id);
+        }
+        assert!(!core.store.restore_dropped(&aid).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_held_reminder_deleted_with_its_source_is_remembered() {
+        let core = test_core().await;
+        let (cid, aid) = note(&core, "Water the plants").await;
+        linked(&core, &aid, Source::Classified, None).await;
+        assert_eq!(core.store.forget_derived_rows(&cid).await.unwrap(), 1);
+        core.delete_corpus(&cid).await.unwrap();
+        assert_eq!(only_link(&core).await.dropped.as_deref(), Some("{}"));
+    }
+
+    #[tokio::test]
+    async fn emptying_trash_is_remembered() {
+        let core = test_core().await;
+        let (_, aid) = note(&core, "Water the plants").await;
+        linked(&core, &aid, Source::Set, None).await;
+        core.trash_artifact(&aid).await.unwrap();
+        assert_eq!(only_link(&core).await.dropped, None, "Trash can be undone");
+        assert_eq!(core.purge_trash(-1).await.unwrap(), 1);
+        assert_eq!(only_link(&core).await.dropped.as_deref(), Some("{}"));
+    }
+
+    #[tokio::test]
+    async fn reopening_marks_the_armed_successor() {
+        let mut core = test_core().await;
+        let (_, aid) = note(&core, "Water the plants").await;
+        let first = remind(&core, &aid, Source::Set, Some("FREQ=DAILY")).await;
+        core.clock = crate::core::context::Clock::Fixed(AT + 60);
+        assert!(core.complete_moment(&first.id).await.unwrap());
+        let next = core.store.open_due_for_artifact(&aid).await.unwrap();
+        let next = next.unwrap();
+        core.store
+            .save_todo_link(&link(ACCOUNT, "u2", &next))
+            .await
+            .unwrap();
+        core.uncomplete_moment(&first.id).await.unwrap();
+        assert!(core.store.moment(&next.id).await.unwrap().is_none());
+        assert_eq!(only_link(&core).await.dropped.as_deref(), Some("{}"));
+    }
+
+    fn judged(intent: &str, when: Option<&str>) -> crate::infer::Judgement {
+        crate::infer::Judgement {
+            intent: Some(intent.into()),
+            when: when.map(str::to_string),
+            rule: None,
+            events: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn a_re_read_leaves_a_linked_reminder_alone() {
+        use crate::jobs::judgement::apply;
+        let core = test_core().await;
+        let (cid, aid) = note(&core, "Water the plants").await;
+        let m = linked(&core, &aid, Source::Classified, None).await;
+        let same = chrono::DateTime::from_timestamp(AT, 0).unwrap();
+        let same = same.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let repeats = crate::infer::Judgement {
+            rule: Some("FREQ=DAILY".into()),
+            ..judged("remind", Some(&same))
+        };
+        for j in [
+            judged("remind", Some("2098-01-01T09:00")),
+            judged("remind", None),
+            repeats,
+            judged("none", None),
+        ] {
+            apply(&core, &cid, &aid, &j).await.unwrap();
+            let rows = core.store.open_due(0, i64::MAX).await.unwrap();
+            assert_eq!(rows.len(), 1, "{j:?}");
+            assert_eq!(json(&rows[0].moment), json(&m), "{j:?}");
+        }
+        assert_eq!(only_link(&core).await.dropped, None);
+
+        let (cid, aid) = note(&core, "Something else entirely").await;
+        let unlinked = remind(&core, &aid, Source::Classified, None).await;
+        let j = judged("remind", Some("2098-01-01T09:00"));
+        apply(&core, &cid, &aid, &j).await.unwrap();
+        assert!(core.store.moment(&unlinked.id).await.unwrap().is_none());
+        assert!(
+            core.store
+                .open_due_for_artifact(&aid)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reprocess_keeps_a_linked_reminder_and_its_id() {
+        let core = test_core().await;
+        let (cid, aid) = note(&core, "Water the plants").await;
+        let m = linked(&core, &aid, Source::Classified, None).await;
+        core.reprocess(&cid, Stage::Synthesize).await.unwrap();
+        drain(&core).await;
+        assert!(core.store.get_artifact(&aid).await.is_err());
+        let after = core.store.moment(&m.id).await.unwrap().unwrap();
+        assert_eq!((after.at, after.source), (Some(AT), Source::Classified));
+        let l = only_link(&core).await;
+        assert_eq!(l.artifact_id, after.artifact_id, "the link followed");
+        assert_eq!(l.artifact_id, live(&core, &cid).await);
+        assert_eq!(l.dropped, None);
+        assert!(!l.edited, "a promotion is no person's edit");
+    }
+
+    #[tokio::test]
+    async fn a_carried_reminder_keeps_its_link_there_and_back() {
+        let core = test_core().await;
+        let (_, a) = note(&core, "Water the plants").await;
+        let (_, b) = note(&core, "Something else entirely").await;
+        linked(&core, &a, Source::Set, None).await;
+        core.store.carry_moments(&a, &b).await.unwrap();
+        assert_eq!(only_link(&core).await.artifact_id, b);
+        core.store.return_moments(&b, &a).await.unwrap();
+        assert_eq!(only_link(&core).await.artifact_id, a);
+    }
+
+    #[tokio::test]
+    async fn a_split_note_hands_a_linked_reminder_to_its_first_part() {
+        let core = test_core().await;
+        let (cid, aid) = note(&core, "Water the plants").await;
+        let m = linked(&core, &aid, Source::Set, None).await;
+        let part = |i, t: &str| crate::store::artifacts::NewArtifact {
+            ordinal: i,
+            text: t.into(),
+            ..Default::default()
+        };
+        let made = core
+            .store
+            .replace_with_siblings(&cid, &aid, 0, &[part(0, "Water"), part(1, "the plants")])
+            .await
+            .unwrap();
+        let after = core.store.moment(&m.id).await.unwrap().unwrap();
+        assert_eq!(after.artifact_id, made[0].id);
+        assert_eq!(only_link(&core).await.artifact_id, made[0].id);
+    }
+
+    #[tokio::test]
+    async fn a_held_link_that_gives_way_hands_its_linked_reminder_over() {
+        let core = test_core().await;
+        let (from, a) = note(&core, "Water the plants").await;
+        let (to, b) = note(&core, "Something else entirely").await;
+        let m = linked(&core, &a, Source::Classified, None).await;
+        let plain = remind(&core, &a, Source::Set, None).await;
+        core.store.hand_linked_over(&from, &to).await.unwrap();
+        core.delete_corpus(&from).await.unwrap();
+        let after = core.store.moment(&m.id).await.unwrap().unwrap();
+        assert_eq!(after.artifact_id, b);
+        assert_eq!(after.origin_corpus_id.as_deref(), Some(to.as_str()));
+        assert_eq!(only_link(&core).await.dropped, None);
+        assert!(core.store.moment(&plain.id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_persons_edit_is_marked_and_a_models_is_not() {
+        let core = test_core().await;
+        let (_, aid) = note(&core, "Water the plants").await;
+        let m = linked(&core, &aid, Source::Set, None).await;
+        core.store
+            .set_moment_label(&m.id, Some("Plants"))
+            .await
+            .unwrap();
+        let label = async || core.store.moment(&m.id).await.unwrap().unwrap().label;
+        let unmark = async || {
+            let mut l = only_link(&core).await;
+            l.edited = false;
+            core.store.save_todo_link(&l).await.unwrap();
+        };
+        let (app, cookie) = app_with_cookie(core.clone()).await;
+        let (over_api, token) = app_with_token(core.clone()).await;
+        let ui = format!("/ui/artifacts/{aid}");
+        let uri = format!("/api/v1/artifacts/{aid}");
+        let patch = async |body: &str| {
+            let req = api("PATCH", &uri, &token, Some(body));
+            let res = over_api.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+        };
+
+        let held = core.store.get_artifact(&aid).await.unwrap().text;
+        let same = format!("text={}", held.trim().replace(' ', "+"));
+        patch(&format!("{{\"text\": {:?}}}", held.trim())).await;
+        app.clone()
+            .oneshot(put_form(&ui, &cookie, &same))
+            .await
+            .unwrap();
+        patch(r#"{"tags": ["home"]}"#).await;
+        assert!(!only_link(&core).await.edited, "nothing it says changed");
+
+        let res = app
+            .oneshot(put_form(&ui, &cookie, "text=Water+the+cactus"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(only_link(&core).await.edited);
+        unmark().await;
+
+        patch(r#"{"text": "Water the fern"}"#).await;
+        assert!(only_link(&core).await.edited);
+        assert_eq!(label().await.as_deref(), Some("Plants"));
+        unmark().await;
+
+        patch(r#"{"title": "The fern"}"#).await;
+        assert!(only_link(&core).await.edited);
+        assert_eq!(label().await, None, "the person's title shows again");
+    }
+}

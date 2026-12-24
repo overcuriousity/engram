@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO moments (id, artifact_id, kind, at, until, tz, rule, source, span, done_at,\n                              snoozed_until, notified_at, moved_from, moved_at, series_id,\n                              origin_corpus_id, label, slot, created_at)\n         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 19
+    },
+    "nullable": []
+  },
+  "hash": "3571d05e59c0ab20325fffb98ff544447b8ed2616b2c68bfcccd93344a0adccb"
+}

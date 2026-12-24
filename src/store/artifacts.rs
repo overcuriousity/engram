@@ -600,6 +600,9 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         let inserted = insert_into(&mut tx, corpus_id, parts, Provenance::Captured).await?;
+        if let Some(first) = inserted.first() {
+            super::todo_links::move_linked_on(&mut tx, parent, &first.id).await?;
+        }
         let gone = sqlx::query!("DELETE FROM artifacts WHERE id = ?", parent)
             .execute(&mut *tx)
             .await?;
@@ -1118,6 +1121,20 @@ impl Store {
         if res.rows_affected() == 0 {
             return Err(Error::NotFound);
         }
+        Ok(())
+    }
+
+    /// `delete_artifact` as a person's removal: the to-dos of its reminders go too.
+    pub async fn purge_artifact(&self, id: &str) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        super::todo_links::mark_artifact_gone(&mut tx, id).await?;
+        let res = sqlx::query!("DELETE FROM artifacts WHERE id = ?", id)
+            .execute(&mut *tx)
+            .await?;
+        if res.rows_affected() == 0 {
+            return Err(Error::NotFound);
+        }
+        tx.commit().await?;
         Ok(())
     }
 

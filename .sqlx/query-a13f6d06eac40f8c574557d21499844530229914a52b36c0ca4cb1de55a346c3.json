@@ -1,0 +1,74 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT phase, last_ok, failures, next_try, problem FROM todo_sync WHERE id = 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "phase",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_sync",
+            "name": "phase"
+          }
+        }
+      },
+      {
+        "name": "last_ok",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "todo_sync",
+            "name": "last_ok"
+          }
+        }
+      },
+      {
+        "name": "failures",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "todo_sync",
+            "name": "failures"
+          }
+        }
+      },
+      {
+        "name": "next_try",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "todo_sync",
+            "name": "next_try"
+          }
+        }
+      },
+      {
+        "name": "problem",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_sync",
+            "name": "problem"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "a13f6d06eac40f8c574557d21499844530229914a52b36c0ca4cb1de55a346c3"
+}

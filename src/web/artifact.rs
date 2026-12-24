@@ -663,6 +663,9 @@ async fn put_artifact(
         .store
         .update_artifact_text(&cid, &f.text)
         .await?;
+    if f.text != held.text {
+        tenant.core.store.person_edited(&cid, false).await?;
+    }
     // The stored vector describes wording that no longer exists.
     tenant
         .core

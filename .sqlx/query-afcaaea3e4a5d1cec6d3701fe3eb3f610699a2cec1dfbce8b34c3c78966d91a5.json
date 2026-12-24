@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id, artifact_id, kind, at, until, tz, rule, source, span, done_at,\n                    snoozed_until, notified_at, moved_from, moved_at, series_id,\n                    origin_corpus_id, label, slot, created_at\n               FROM moments WHERE id = ?",
+  "query": "SELECT id, artifact_id, kind, at, until, tz, rule, source, span, done_at,\n                snoozed_until, notified_at, moved_from, moved_at, series_id,\n                origin_corpus_id, label, slot, created_at\n           FROM moments WHERE id = ?",
   "describe": {
     "columns": [
       {
@@ -238,5 +238,5 @@
       false
     ]
   },
-  "hash": "535a43080b13ca6fa20f1ee02b5c8df7d4b694d5133d344ccab224130e5902d3"
+  "hash": "afcaaea3e4a5d1cec6d3701fe3eb3f610699a2cec1dfbce8b34c3c78966d91a5"
 }

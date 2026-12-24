@@ -236,6 +236,13 @@ pub fn typed_from(metadata: &serde_json::Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+/// What `Core::not_a_reminder` did.
+pub struct NotAReminder {
+    pub removed: bool,
+    /// The artifact `set_reminder(_, true)` brings it back on.
+    pub undo: Option<String>,
+}
+
 /// What a link held: a page extracted, or a PDF or image as sent.
 #[derive(Debug)]
 pub(crate) enum ReadLink {
@@ -447,6 +454,7 @@ impl Core {
                 if let Some(stored) = self.store.find_by_hash(&content_hash(&markdown)).await?
                     && stored.id != src.id
                 {
+                    self.store.hand_linked_over(&src.id, &stored.id).await?;
                     self.delete_corpus(&src.id).await?;
                     tracing::info!(corpus_id = %src.id, stored = %stored.id, url = %url, "a held link was read; its page is already stored");
                     return Ok(());
@@ -467,6 +475,7 @@ impl Core {
                 let title = title_given.then(|| src.title_hint.clone()).flatten();
                 let tz = src.metadata["tz"].as_str().map(str::to_string);
                 let out = self.ingest_read(&url, read, title, note, lang, tz).await?;
+                self.store.hand_linked_over(&src.id, &out.id).await?;
                 self.delete_corpus(&src.id).await?;
                 tracing::info!(corpus_id = %src.id, now = %out.id, url = %url, "a held link was read into a file capture");
             }
@@ -1413,7 +1422,7 @@ impl Core {
         self.vectors
             .delete_artifacts(std::slice::from_ref(&id.to_string()))
             .await?;
-        self.store.delete_artifact(id).await?;
+        self.store.purge_artifact(id).await?;
         // This may have been the keeper hiding another artifact.
         self.heal_dangling_supersessions().await?;
         tracing::info!(artifact_id = id, "deleted an artifact");
@@ -1629,9 +1638,14 @@ impl Core {
     }
 
     /// `off` deletes the rows the stage owns and records a durable refusal; `on` withdraws it and
-    /// re-reads. Returns whether the refusal removed anything.
+    /// re-reads, or puts back a linked reminder as it was. Returns whether the refusal removed
+    /// anything.
     pub async fn set_reminder(&self, artifact_id: &str, on: bool) -> Result<bool> {
         let art = self.store.get_artifact(artifact_id).await?;
+        if on && self.store.restore_dropped(artifact_id).await? {
+            self.store.rearm_remind().await?;
+            return Ok(true);
+        }
         let intent = crate::core::moments::Intent::Remind;
         let Some(cid) = art.corpus_id.as_deref() else {
             // A merge has no corpus, but `carry_moments` moves due rows onto it: `off` still
@@ -1639,7 +1653,7 @@ impl Core {
             if on {
                 return Ok(false);
             }
-            let gone = self.store.delete_refused_due(artifact_id).await?;
+            let gone = self.forget_refused_due(artifact_id).await?;
             self.store.rearm_remind().await?;
             return Ok(gone > 0);
         };
@@ -1667,9 +1681,47 @@ impl Core {
         }
         crate::core::moments::refuse_intent(&mut meta, intent);
         self.store.set_corpus_metadata(cid, &meta).await?;
-        let gone = self.store.delete_refused_due(artifact_id).await?;
+        let gone = self.forget_refused_due(artifact_id).await?;
         self.store.rearm_remind().await?;
         Ok(gone > 0)
+    }
+
+    /// The linked ones first, each remembered: the sync deletes their to-dos.
+    async fn forget_refused_due(&self, artifact_id: &str) -> Result<u64> {
+        let linked = self.store.drop_linked_due(artifact_id, false).await?;
+        Ok(linked + self.store.delete_refused_due(artifact_id).await?)
+    }
+
+    /// One reminder said not to be one. A row somebody set stays, unless it is linked to a to-do:
+    /// that one can be brought back as it was. `None` where there is no such reminder.
+    pub async fn not_a_reminder(&self, moment_id: &str) -> Result<Option<NotAReminder>> {
+        let Some(m) = self.store.moment(moment_id).await? else {
+            return Ok(None);
+        };
+        let linked = m.done_at.is_none() && self.store.is_linked(moment_id).await?;
+        // The undo only where it can be honoured.
+        let takes_it_back = linked
+            || self
+                .can_be_a_reminder(&m.artifact_id)
+                .await
+                .unwrap_or(false);
+        let mut removed = self.set_reminder(&m.artifact_id, false).await?;
+        if linked && self.store.drop_linked(moment_id).await? {
+            self.store.rearm_remind().await?;
+            removed = true;
+        }
+        self.store
+            .undo_action_on(
+                moment_id,
+                crate::store::actions::Kind::Moment,
+                crate::store::actions::UndoneBy::Operator,
+                "not a reminder",
+            )
+            .await?;
+        Ok(Some(NotAReminder {
+            removed,
+            undo: (removed && takes_it_back).then_some(m.artifact_id),
+        }))
     }
 
     pub async fn reprocess(&self, id: &str, stage: Stage) -> Result<()> {

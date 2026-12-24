@@ -840,13 +840,18 @@ impl Store {
         Ok(())
     }
 
+    /// The to-dos of its reminders go too. Where one source only gives way to another, call
+    /// `hand_linked_over` first.
     pub async fn delete_corpus(&self, id: &str) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        super::todo_links::mark_corpus_gone(&mut tx, id).await?;
         let res = sqlx::query!("DELETE FROM corpora WHERE id = ?", id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
         if res.rows_affected() == 0 {
             return Err(Error::NotFound);
         }
+        tx.commit().await?;
         Ok(())
     }
 }

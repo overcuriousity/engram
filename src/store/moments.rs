@@ -1,11 +1,12 @@
 //! A time attached to an artifact. See the schema comment and the spec's §3.
 
 use crate::error::Result;
+use crate::store::todo_links::{follow_moments, mark_moment_gone};
 use crate::store::{Store, new_id};
 use sqlx::Row;
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Due,
@@ -28,7 +29,7 @@ impl Kind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Source {
     Set,
@@ -62,7 +63,7 @@ impl Source {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Moment {
     pub id: String,
     pub artifact_id: String,
@@ -302,6 +303,56 @@ impl Store {
     }
 }
 
+/// On a connection, so `drop_linked` keeps the row it deletes.
+pub(super) async fn moment_on(
+    conn: &mut sqlx::SqliteConnection,
+    id: &str,
+) -> Result<Option<Moment>> {
+    Ok(sqlx::query_as!(
+        MomentRow,
+        "SELECT id, artifact_id, kind, at, until, tz, rule, source, span, done_at,
+                snoozed_until, notified_at, moved_from, moved_at, series_id,
+                origin_corpus_id, label, slot, created_at
+           FROM moments WHERE id = ?",
+        id
+    )
+    .fetch_optional(&mut *conn)
+    .await?
+    .map(moment_of))
+}
+
+/// The row exactly as it was, id and history included; `insert_moment` makes a new one.
+pub(super) async fn put_back_on(conn: &mut sqlx::SqliteConnection, m: &Moment) -> Result<()> {
+    sqlx::query!(
+        "INSERT INTO moments (id, artifact_id, kind, at, until, tz, rule, source, span, done_at,
+                              snoozed_until, notified_at, moved_from, moved_at, series_id,
+                              origin_corpus_id, label, slot, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        &m.id,
+        &m.artifact_id,
+        m.kind.as_str(),
+        m.at,
+        m.until,
+        &m.tz,
+        &m.rule,
+        m.source.as_str(),
+        &m.span,
+        m.done_at,
+        m.snoozed_until,
+        m.notified_at,
+        m.moved_from,
+        m.moved_at,
+        &m.series_id,
+        &m.origin_corpus_id,
+        &m.label,
+        m.slot,
+        m.created_at
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// On a connection, so `complete_and_arm` writes the successor inside its own transaction.
 async fn insert_moment_on(conn: &mut sqlx::SqliteConnection, m: &NewMoment) -> Result<String> {
     {
@@ -427,12 +478,14 @@ impl Store {
         )
         .execute(&mut *tx)
         .await?;
+        follow_moments(&mut tx).await?;
         tx.commit().await?;
         Ok(res.rows_affected())
     }
 
     /// One transaction, so a reprocess that fails half way has deleted nothing. Rows with a
-    /// history, or that no reading makes again, go to `held_moments`; the cascade takes the rest.
+    /// history or a to-do, or that no reading makes again, go to `held_moments`; the cascade takes
+    /// the rest.
     pub async fn forget_derived_rows(&self, corpus_id: &str) -> Result<u64> {
         let now = super::now();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -447,7 +500,8 @@ impl Store {
               WHERE a.corpus_id = ? AND a.provenance != 'note'
                 AND (m.source IN ('set', 'armed') OR m.done_at IS NOT NULL
                      OR m.notified_at IS NOT NULL OR m.snoozed_until IS NOT NULL
-                     OR m.moved_at IS NOT NULL OR m.label IS NOT NULL)",
+                     OR m.moved_at IS NOT NULL OR m.label IS NOT NULL
+                     OR EXISTS (SELECT 1 FROM todo_links l WHERE l.moment_id = m.id))",
             corpus_id
         )
         .execute(&mut *tx)
@@ -517,6 +571,7 @@ impl Store {
         sqlx::query!("DELETE FROM held_moments WHERE corpus_id = ?", corpus_id)
             .execute(&mut *tx)
             .await?;
+        follow_moments(&mut tx).await?;
         tx.commit().await?;
         Ok(n)
     }
@@ -544,6 +599,7 @@ impl Store {
         )
         .execute(&mut *tx)
         .await?;
+        follow_moments(&mut tx).await?;
         tx.commit().await?;
         Ok(res.rows_affected())
     }
@@ -618,12 +674,14 @@ impl Store {
         at: Option<i64>,
         rule: &str,
     ) -> Result<bool> {
-        // Not on a row a person touched: a rule they removed must not be read back.
+        // Not on a row a person touched, as a rule they removed must not be read back, nor on one
+        // sent out to Nextcloud.
         Ok(sqlx::query!(
             "UPDATE moments SET rule = ?, series_id = COALESCE(series_id, id)
               WHERE artifact_id = ? AND kind = 'due' AND done_at IS NULL AND at IS ?
                 AND (rule IS NULL OR rule <> ?)
-                AND moved_at IS NULL AND source <> 'set'",
+                AND moved_at IS NULL AND source <> 'set'
+                AND NOT EXISTS (SELECT 1 FROM todo_links l WHERE l.moment_id = moments.id)",
             rule,
             artifact_id,
             at,
@@ -635,12 +693,15 @@ impl Store {
             > 0)
     }
 
-    /// A person's date or hand-made reminder outranks a re-read landing on another instant.
+    /// A person's date or hand-made reminder, or one linked to a to-do, outranks a re-read landing
+    /// on another instant.
     /// Only the read is refused: completion still arms the next occurrence.
     pub async fn has_operator_moment(&self, artifact_id: &str, kind: Kind) -> Result<bool> {
         let n: i64 = sqlx::query_scalar!(
-            "SELECT COUNT(*) FROM moments
-              WHERE artifact_id = ? AND kind = ? AND (moved_at IS NOT NULL OR source = 'set')",
+            "SELECT COUNT(*) FROM moments m
+              WHERE m.artifact_id = ? AND m.kind = ?
+                AND (m.moved_at IS NOT NULL OR m.source = 'set'
+                     OR EXISTS (SELECT 1 FROM todo_links l WHERE l.moment_id = m.id))",
             artifact_id,
             kind.as_str()
         )
@@ -723,17 +784,7 @@ impl Store {
     /// Columns by name, here and below: `query_as!` reads by position, and a migrated base
     /// holds its added columns last.
     pub async fn moment(&self, id: &str) -> Result<Option<Moment>> {
-        Ok(sqlx::query_as!(
-            crate::store::moments::MomentRow,
-            "SELECT id, artifact_id, kind, at, until, tz, rule, source, span, done_at,
-                    snoozed_until, notified_at, moved_from, moved_at, series_id,
-                    origin_corpus_id, label, slot, created_at
-               FROM moments WHERE id = ?",
-            id
-        )
-        .fetch_optional(&self.pool)
-        .await?
-        .map(moment_of))
+        moment_on(&mut *self.pool.acquire().await?, id).await
     }
 
     /// Not bounded to a horizon: the pane reports a fact about the artifact.
@@ -769,13 +820,14 @@ impl Store {
     }
 
     /// Spares `set` and `armed` rows and any with a history (`done_at`, `notified_at`,
-    /// `snoozed_until`, `moved_at`, `label`): every embed re-arms this stage.
+    /// `snoozed_until`, `moved_at`, `label`) or a to-do: every embed re-arms this stage.
     pub async fn delete_read_due(&self, artifact_id: &str) -> Result<u64> {
         Ok(sqlx::query!(
             "DELETE FROM moments
               WHERE artifact_id = ? AND kind = 'due' AND source NOT IN ('set', 'armed')
                 AND done_at IS NULL AND notified_at IS NULL AND snoozed_until IS NULL
-                AND moved_at IS NULL AND label IS NULL",
+                AND moved_at IS NULL AND label IS NULL
+                AND NOT EXISTS (SELECT 1 FROM todo_links l WHERE l.moment_id = moments.id)",
             artifact_id
         )
         .execute(&self.pool)
@@ -902,8 +954,8 @@ impl Store {
     }
 
     /// One transaction: the claim, the series adoption and the successor stand or fall
-    /// together. `next` is not written where another row already sits on its instant; the
-    /// finished one may, when it was moved there alone. The label goes on to the successor.
+    /// together. `next` is not written where another row already holds its instant, by `slot`
+    /// where it was moved alone. The label goes on to the successor.
     pub async fn complete_and_arm(
         &self,
         id: &str,
@@ -925,7 +977,7 @@ impl Store {
         if let Some(n) = next {
             let parked: i64 = sqlx::query_scalar!(
                 "SELECT COUNT(*) FROM moments
-                  WHERE artifact_id = ? AND kind = ? AND at IS ? AND id <> ?",
+                  WHERE artifact_id = ? AND kind = ? AND COALESCE(slot, at) IS ? AND id <> ?",
                 &n.artifact_id,
                 n.kind.as_str(),
                 n.at,
@@ -1054,26 +1106,33 @@ impl Store {
     }
 
     /// `source = 'armed'` and untouched only: a row this completion did not create, or with a
-    /// history of its own, is not the undo's to delete.
+    /// history or a name of its own, is not the undo's to delete. `label` is the finished row's.
     pub async fn delete_armed_occurrence(
         &self,
         artifact_id: &str,
         rule: &str,
         at: i64,
+        label: Option<&str>,
     ) -> Result<bool> {
-        let n = sqlx::query!(
-            "DELETE FROM moments
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let gone: Vec<String> = sqlx::query_scalar!(
+            r#"DELETE FROM moments
               WHERE artifact_id = ? AND kind = 'due' AND rule = ? AND at = ?
-                AND source = 'armed'
-                AND done_at IS NULL AND notified_at IS NULL AND snoozed_until IS NULL",
+                AND source = 'armed' AND label IS ?
+                AND done_at IS NULL AND notified_at IS NULL AND snoozed_until IS NULL
+              RETURNING id AS "id!""#,
             artifact_id,
             rule,
-            at
+            at,
+            label
         )
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        Ok(n > 0)
+        .fetch_all(&mut *tx)
+        .await?;
+        for id in &gone {
+            mark_moment_gone(&mut tx, id).await?;
+        }
+        tx.commit().await?;
+        Ok(!gone.is_empty())
     }
 
     /// Returns whether a row was put aside. `notified_at` is kept: the snooze's end re-notifies
@@ -1800,14 +1859,20 @@ mod tests {
         armed.source = Source::Armed;
         let armed = s.insert_moment(&armed).await.unwrap();
 
-        assert!(s.delete_armed_occurrence(&aid, rule, 2_000).await.unwrap());
+        assert!(
+            s.delete_armed_occurrence(&aid, rule, 2_000, None)
+                .await
+                .unwrap()
+        );
         assert!(s.moment(&armed).await.unwrap().is_none());
         assert!(
             s.moment(&read).await.unwrap().is_some(),
             "a row no completion created is not the undo's to take"
         );
         assert!(
-            !s.delete_armed_occurrence(&aid, rule, 2_000).await.unwrap(),
+            !s.delete_armed_occurrence(&aid, rule, 2_000, None)
+                .await
+                .unwrap(),
             "and there is nothing left that is"
         );
     }

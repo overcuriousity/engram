@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT COUNT(*) FROM moments\n                  WHERE artifact_id = ? AND kind = ? AND at IS ? AND id <> ?",
+  "query": "SELECT COUNT(*) FROM moments\n                  WHERE artifact_id = ? AND kind = ? AND COALESCE(slot, at) IS ? AND id <> ?",
   "describe": {
     "columns": [
       {
@@ -17,5 +17,5 @@
       false
     ]
   },
-  "hash": "26f5a4d2a4b3f312969ee28698657819e7e9d8beb4e1d33d362bcb5a67fd29f7"
+  "hash": "47195db010e059cd3e681529afc5ea8b95e6ebb211d2be91e7f6526ae1d01845"
 }
