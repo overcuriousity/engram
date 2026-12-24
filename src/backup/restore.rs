@@ -495,10 +495,12 @@ async fn hold_todo_sync(staged: &Path) -> Result<()> {
     .await
     .map_err(fail)?;
     if tables > 0 {
-        sqlx::query!("UPDATE todo_sync SET phase = 'review' WHERE phase IN ('running', 'held')")
-            .execute(&mut db)
-            .await
-            .map_err(fail)?;
+        sqlx::query!(
+            "UPDATE todo_sync SET phase = 'review' WHERE phase IN ('running', 'held', 'stopped')"
+        )
+        .execute(&mut db)
+        .await
+        .map_err(fail)?;
     }
     db.close().await.map_err(fail)
 }
@@ -1180,7 +1182,7 @@ pub(crate) mod tests {
             ("running", "review"),
             ("held", "review"),
             ("preview", "preview"),
-            ("stopped", "stopped"),
+            ("stopped", "review"),
         ] {
             let base = backed_up_after(match before {
                 "running" => "INSERT INTO todo_sync (id, phase) VALUES (1, 'running')",
