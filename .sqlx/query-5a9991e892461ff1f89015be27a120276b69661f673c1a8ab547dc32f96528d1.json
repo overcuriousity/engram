@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\" FROM moments\n                  WHERE series_id = ? AND kind = 'due' AND done_at IS NULL\n                    AND COALESCE(slot, at) IS ? AND id <> ?\n                  LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "moments",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "5a9991e892461ff1f89015be27a120276b69661f673c1a8ab547dc32f96528d1"
+}
