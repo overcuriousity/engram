@@ -172,6 +172,14 @@ impl<'a> Remote<'a> {
                 Err(_) => return Ok(Place::Unclear),
             }
         }
+        // Moved while the lists were read, it is in none of the answers.
+        for list in self.ticked.iter().filter(|l| !self.missing.contains(l)) {
+            match self.client.find_uid(list, &link.uid).await {
+                Ok(false) => {}
+                Err(e @ (TodoError::Auth | TodoError::Unreachable)) => return Err(e),
+                Ok(true) | Err(_) => return Ok(Place::Unclear),
+            }
+        }
         Ok(Place::Gone)
     }
 }
@@ -219,7 +227,7 @@ pub async fn plan(core: &Core, client: &Client, s: &Settings<'_>) -> Result<Plan
         .await?;
     for c in candidates {
         let list = series_list(&c.local, &locals, &at, &remote);
-        p.export(c.local, c.side, list, None, &remote.missing);
+        p.export(c.local, c.side, list, None, false, &remote.missing);
     }
 
     p.seen.sort_by(|a, b| a.href.cmp(&b.href));
@@ -230,6 +238,7 @@ pub async fn plan(core: &Core, client: &Client, s: &Settings<'_>) -> Result<Plan
     Ok(Plan {
         steps: p.steps,
         linked_open: locals.iter().filter(open).count(),
+        known_missing: remote.missing.clone(),
         missing_lists: remote.missing,
     })
 }
@@ -274,7 +283,42 @@ async fn locate(
         remote.fetch(tz, |e| !e.taken).await?;
         adopt(remote, locals, &seen, &mut at);
     }
+    follow_moved(remote, locals, &mut at, tz).await?;
     Ok(at)
+}
+
+/// A second entry with the UID of a pair is a copy, or the pair's own, moved while the lists were
+/// read: then the one it was listed as is not there any more.
+async fn follow_moved(
+    remote: &mut Remote<'_>,
+    locals: &[Local],
+    at: &mut [Option<usize>],
+    tz: Tz,
+) -> Result<(), TodoError> {
+    let mut doubles = Vec::new();
+    for (n, e) in remote.entries.iter().enumerate().filter(|(_, e)| !e.taken) {
+        if let Content::Todo(todo, _) = &e.content
+            && let Some(i) = locals.iter().position(|l| l.link.uid == todo.uid)
+            && let Some(first) = at[i]
+        {
+            doubles.push((i, first, n));
+        }
+    }
+    let firsts: HashSet<String> = doubles
+        .iter()
+        .map(|&(_, first, _)| remote.entries[first].href.clone())
+        .collect();
+    if firsts.is_empty() {
+        return Ok(());
+    }
+    remote.fetch(tz, |e| firsts.contains(&e.href)).await?;
+    for (i, first, n) in doubles {
+        if at[i] == Some(first) && matches!(remote.entries[first].content, Content::Unanswered) {
+            at[i] = Some(n);
+            remote.entries[n].taken = true;
+        }
+    }
+    Ok(())
 }
 
 fn adopt(
@@ -300,12 +344,15 @@ fn adopt(
         };
         // The to-do of an ended pair was gone, so one that is there now came back. Not so a copy
         // that was there all along, nor a finished one, which may stay when its note goes.
-        let ours = locals[i].link.state != State::Removed
-            || !(todo.repeats
-                || todo.side.done && locals[i].here(None) == Some(Here::Removed)
-                || seen
-                    .get(e.href.as_str())
-                    .is_some_and(|s| s.why == Why::Twice));
+        let copy = seen
+            .get(e.href.as_str())
+            .is_some_and(|s| s.why == Why::Twice);
+        let ours = match (locals[i].link.state, locals[i].here(None)) {
+            (State::Removed, _) if todo.repeats => false,
+            (State::Removed, Some(Here::Removed)) => !todo.side.done && !copy,
+            (State::Removed, Some(Here::Hidden)) => !copy,
+            _ => true,
+        };
         if at[i].is_none() && ours {
             at[i] = Some(n);
             e.taken = true;
@@ -450,7 +497,8 @@ impl Planner<'_> {
         if verdict == Verdict::Same && there == There::Gone && local.moment.is_none() {
             verdict = Verdict::Forget;
         }
-        let unchanged_there = entry.as_ref().is_some_and(|e| e.ics.is_none());
+        let known = local.link.etag.as_ref();
+        let unchanged_there = entry.as_ref().is_some_and(|e| Some(&e.etag) == known);
         if unchanged_there && let Some(refused) = &link.refused {
             match &verdict {
                 Verdict::Write { here, there, base }
@@ -492,7 +540,8 @@ impl Planner<'_> {
             let list = Some(link.list.clone()).filter(|l| self.s.account.lists.contains(l));
             // A list that refused it is given up for the one chosen now.
             let list = list.filter(|_| link.refused.is_none());
-            return self.export(local.clone(), side, list, renews, missing);
+            let retry = link.state == State::New && link.refused.is_none();
+            return self.export(local.clone(), side, list, renews, retry, missing);
         }
         let unread = !remote.ticked.contains(&link.list) || missing.contains(&link.list);
         if link.state == State::New && link.refused.is_none() && unread {
@@ -517,6 +566,7 @@ impl Planner<'_> {
         side: Side,
         list: Option<String>,
         renews: Option<String>,
+        retry: bool,
         missing: &[String],
     ) {
         let account = self.s.account;
@@ -544,6 +594,7 @@ impl Planner<'_> {
         self.steps.push(Step::ExportNew(Export {
             link,
             renews,
+            retry,
             local,
         }));
     }
@@ -749,8 +800,13 @@ fn is_settled(pair: &Pair) -> bool {
     match &pair.verdict {
         // Seen while engram hides the note: to be compared once it shows it again.
         Verdict::Same if entry.side != stored.base => true,
+        // Its ETag must not become the known one: the rule would be forgotten with it.
+        Verdict::Same if pair.repeats => true,
         Verdict::Same => {
-            stored.edited == 0 && pair.link == *stored && stored.etag.as_ref() == Some(&entry.etag)
+            // An edit of a hidden note is still to be compared.
+            (stored.edited == 0 || pair.here == Here::Hidden)
+                && pair.link == *stored
+                && stored.etag.as_ref() == Some(&entry.etag)
         }
         _ => false,
     }

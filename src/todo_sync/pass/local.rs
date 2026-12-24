@@ -200,6 +200,12 @@ impl Local {
         )
     }
 
+    /// What engram calls the reminder now.
+    pub fn name(&self) -> Option<String> {
+        let (m, note) = (self.moment.as_ref()?, self.note.as_ref()?);
+        Some(self.shown(m, note, None).0)
+    }
+
     /// What goes to Nextcloud where it has nothing of this yet. `None` without an open reminder on
     /// a note that can be seen.
     pub fn fresh(&self, public_url: Option<&str>) -> Option<Side> {

@@ -25,6 +25,8 @@ struct Applier<'a> {
     client: &'a Client,
     s: &'a Settings<'a>,
     tz: Tz,
+    /// Lists that were gone when the plan was made.
+    missing: Vec<String>,
 }
 
 /// Ends no pair while the plan names a missing list; see `Plan::missing_lists`.
@@ -39,6 +41,7 @@ pub async fn apply(
         client,
         s,
         tz: home_zone(core),
+        missing: plan.known_missing,
     };
     let hold = !plan.missing_lists.is_empty();
     let mut out = Outcome::default();
@@ -121,6 +124,17 @@ impl Applier<'_> {
         if !e.local.is_unchanged(self.core).await? {
             return Ok(Did::Nothing);
         }
+        // One of the two would be too many. A copy in a list that is not ticked is no concern of a
+        // reminder that goes out under a new UID.
+        let before = match &e.renews {
+            Some(old) => Some((old, false)),
+            None => e.retry.then_some((&e.link.uid, true)),
+        };
+        if let Some((uid, everywhere)) = before
+            && !self.is_lost(uid, everywhere).await?
+        {
+            return Ok(Did::Nothing);
+        }
         let mut link = e.link;
         // Before the entry: a pass that stops after writing it finds it by this UID.
         match &e.renews {
@@ -170,15 +184,61 @@ impl Applier<'_> {
         (todo.side == *sent && !entry.etag.is_empty()).then_some(entry.etag)
     }
 
+    /// Whether the lists hold no such to-do now, `everywhere` or in the ticked ones. False also
+    /// where nobody can say.
+    async fn is_lost(&self, uid: &str, everywhere: bool) -> Result<bool, TodoError> {
+        let ticked = &self.s.account.lists;
+        let known_gone = |list: &String| self.missing.contains(list);
+        let lists: Vec<String> = match self.client.lists().await {
+            Ok(lists) => lists.into_iter().map(|l| l.href).collect(),
+            Err(TodoError::NoLists) => Vec::new(),
+            Err(e @ (TodoError::Auth | TodoError::Unreachable)) => return Err(e),
+            Err(_) => return Ok(false),
+        };
+        if !ticked.iter().all(|l| lists.contains(l) || known_gone(l)) {
+            return Ok(false);
+        }
+        for list in lists.iter().filter(|l| everywhere || ticked.contains(l)) {
+            match self.client.find_uid(list, uid).await {
+                Ok(false) => {}
+                Err(e @ (TodoError::Auth | TodoError::Unreachable)) => return Err(e),
+                Ok(true) | Err(_) => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether what ends a pair for its to-do's sake is still so.
+    async fn still_ends(&self, p: &Pair) -> Result<bool, TodoError> {
+        let here_only = matches!(p.here, Here::Done(_)) || p.local.link.state == State::Removed;
+        match &p.verdict {
+            Verdict::RemoveHere if p.repeats => {
+                let hrefs = [p.link.href.clone()];
+                let entry = self.client.fetch(&p.link.list, &hrefs).await?.pop();
+                let todo = entry.and_then(|e| ical::read(&e.ics, self.tz));
+                Ok(todo.is_some_and(|t| t.repeats))
+            }
+            // Forgotten while it is still somewhere, it would come back as if restored.
+            Verdict::Forget if p.there.is_some() || here_only => Ok(true),
+            Verdict::RemoveHere | Verdict::Forget => self.is_lost(&p.local.link.uid, true).await,
+            _ => Ok(true),
+        }
+    }
+
     async fn pair(&self, p: Pair) -> Result<Did, TodoError> {
-        if !p.local.is_unchanged(self.core).await? {
+        // Engram's side last, as nothing may come between it and a write.
+        if !self.still_ends(&p).await? || !p.local.is_unchanged(self.core).await? {
             return Ok(Did::Nothing);
         }
         match &p.verdict {
             Verdict::Same => {
                 let mut link = p.link;
                 link.etag = p.there.map(|e| e.etag);
-                self.core.store.settle_todo_link(&link).await?;
+                // A hidden note was not compared, so an edit of it is still owed.
+                match p.here {
+                    Here::Hidden => self.core.store.save_todo_link(&link).await?,
+                    _ => self.core.store.settle_todo_link(&link).await?,
+                }
                 Ok(Did::Nothing)
             }
             Verdict::SetAside => {
@@ -206,7 +266,9 @@ impl Applier<'_> {
             return Ok(Did::Nothing);
         };
         match self.client.delete(&p.link.href, &entry.etag).await {
-            Ok(()) => {
+            // Not there any more: moved, or our own deletion, whose answer was lost.
+            Ok(false) if !self.is_lost(&p.local.link.uid, true).await? => Ok(Did::Nothing),
+            Ok(_) => {
                 self.end_link(&p.local.link, false).await?;
                 Ok(Did::Wrote)
             }
@@ -257,7 +319,6 @@ impl Applier<'_> {
         let old = p.local.link.base.clone();
         let mut link = p.link;
         link.refused = None;
-        let mut base = base;
         let mut now_there = entry.side.clone();
         let mut etag = Some(entry.etag.clone());
         let mut refused = false;
@@ -274,7 +335,6 @@ impl Applier<'_> {
                 Sent::Refused => {
                     refused = true;
                     link.refused = Some(base.clone());
-                    base = without(&base, &there, &old);
                 }
             }
         }
@@ -321,8 +381,12 @@ impl Applier<'_> {
         }
 
         // Known only where the base says all the entry does; else it is read again.
-        link.etag = etag.filter(|_| now_there == base);
-        link.base = base;
+        link.base = match refused {
+            // Nextcloud keeps what it has of the fields it refused; engram's own stay owed.
+            true => without(&base, &there, &entry.side),
+            false => base,
+        };
+        link.etag = etag.filter(|_| now_there == link.base);
         if refused {
             store.save_todo_link(&link).await?;
             return Ok(Did::Refused);
@@ -350,6 +414,9 @@ impl Applier<'_> {
                 }
             }
         };
+        if ical::read(&ics, self.tz).is_none_or(|t| t.repeats) {
+            return Ok(Sent::Changed);
+        }
         let now = self.core.clock.now();
         let Some(new) = ical::edit(&ics, change, self.tz, now) else {
             return Ok(Sent::Changed);
@@ -377,13 +444,15 @@ impl Applier<'_> {
             core.restore_artifact(&note.id).await?;
         }
         if local.moment.is_none() {
-            core.store.restore_dropped(&link.artifact_id).await?;
+            core.store.restore_removed(&link.moment_id).await?;
         }
         let back = Local::read(core, link.clone()).await?;
         if back.moment.is_none() {
             let tz =
                 w.tz.map_or_else(|| self.tz.name().to_string(), str::to_string);
-            let fresh = core.note_from_todo(w.base, &tz, link.clone()).await?;
+            let mut link = link.clone();
+            link.dropped = None;
+            let fresh = core.note_from_todo(w.base, &tz, link).await?;
             return Ok(Some(fresh));
         }
         core.store.rearm_remind().await?;
@@ -420,7 +489,7 @@ impl Applier<'_> {
                 link.note_text = Some(text);
             }
         } else if let Some(title) = &w.change.title
-            && *title != local.link.base.title
+            && local.name().as_ref() != Some(title)
         {
             core.store.set_moment_label(&m.id, Some(title)).await?;
         }
