@@ -4,14 +4,9 @@
 use super::Side;
 use super::ical::Change;
 
-/// The reminder as engram has it now.
-///
-/// engram cannot tell a whole day from 09:00: `all_day` is not read, a moved due is a timed one.
-/// A hidden note keeps only its done mark in step.
-///
-/// For a written note ([`PairRules::made_there`] false) the description is not engram's text but
-/// what Nextcloud last had: the caller passes `base.description`, and the note's current opening
-/// only when a person edited the note since the pair was last compared.
+/// The reminder as engram has it now; `all_day` is not read, a moved due is a timed one. For a note
+/// written in engram the caller passes `base.description`, and the note's current opening only when
+/// a person edited it since the pair was last compared.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Here {
     Open(Side),

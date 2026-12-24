@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE todo_links SET artifact_id = ? WHERE artifact_id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "03bfdf85082333f9738a1d55e0f49c29cebd194f1bc6c78b8bf0c1f2639d574d"
+}

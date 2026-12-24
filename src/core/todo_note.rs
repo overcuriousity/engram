@@ -68,11 +68,9 @@ impl Core {
         Ok(link)
     }
 
-    /// The to-do's text over the note's and over its kept original. The caller stores the link's
-    /// new `note_text`, which is `text_of` the same parts. Where the note already says this, only
-    /// the original follows, so that is also how a person's edit in engram is settled. Nothing
-    /// happens to a note the to-do did not make or that is in Trash, or once its reminder has moved
-    /// to another note.
+    /// The to-do's text over the note's and its kept original, the latter alone where a person's
+    /// edit already says this. The caller stores `text_of` as the link's `note_text`. Untouched: a
+    /// note in Trash, one the to-do did not make, or one its reminder has left.
     pub async fn rewrite_todo_note(
         &self,
         link: &Link,
@@ -702,7 +700,7 @@ mod tests {
             .find(Chunk::in_results)
             .unwrap()
             .id;
-        core.store.delete_open_due(&aid).await.unwrap();
+        core.store.remove_due(&aid, true, None).await.unwrap();
         let mut l = unlinked("u1", &side("Water the plants", "", Some(LATER)));
         l.made_there = false;
         l.moment_id = core.edit_reminder(&aid, LATER, "UTC", rule).await.unwrap();
@@ -849,7 +847,7 @@ mod tests {
     }
 
     /// Whether a sweep would have the pair judged.
-    async fn is_up_for_judging(core: &Core) -> bool {
+    async fn may_be_judged(core: &Core) -> bool {
         !core
             .store
             .pairs_to_judge("era", 10)
@@ -864,7 +862,7 @@ mod tests {
             let mut core = test_core().await;
             let (l, ordinary, pair) = beside_an_equal_note(&core).await;
             let decider = crate::jobs::dedupe::tests::deciding(&mut core, pick, 0.99);
-            assert!(!is_up_for_judging(&core).await);
+            assert!(!may_be_judged(&core).await);
             crate::jobs::dedupe::run(&core, &pair.to_string())
                 .await
                 .unwrap();
@@ -881,7 +879,7 @@ mod tests {
             assert!(!p.synthesis_asked);
 
             assert!(core.complete_moment(&l.moment_id).await.unwrap());
-            assert!(is_up_for_judging(&core).await);
+            assert!(may_be_judged(&core).await);
         }
     }
 

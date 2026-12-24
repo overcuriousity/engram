@@ -385,6 +385,99 @@ fn every_runtime_query_says_why() {
     assert!(offenders.is_empty(), "{}", offenders.join("\n"));
 }
 
+/// The string literals of the macro call whose arguments start at `src`, joined.
+fn macro_literals(src: &str) -> String {
+    let b = src.as_bytes();
+    let (mut out, mut depth, mut i) = (String::new(), 1, 0);
+    while i < b.len() && depth > 0 {
+        match b[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                i += src[i..].find('\n').unwrap_or(src.len() - i);
+                continue;
+            }
+            b'"' => {
+                let hashes = b[..i].iter().rev().take_while(|c| **c == b'#').count();
+                let raw = b[..i - hashes].ends_with(b"r");
+                let close = format!("\"{}", "#".repeat(if raw { hashes } else { 0 }));
+                let start = i + 1;
+                i = start;
+                while i < b.len() && !src[i..].starts_with(&close) {
+                    i += if !raw && b[i] == b'\\' { 2 } else { 1 };
+                    while !src.is_char_boundary(i) {
+                        i += 1;
+                    }
+                }
+                out.push_str(&src[start..i]);
+                out.push(' ');
+                i += close.len();
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Whether `sql` asks for every column: `*`, `t.*`, `RETURNING *`; not `COUNT(*)` or a product.
+fn asks_for_every_column(sql: &str) -> bool {
+    sql.match_indices('*').any(|(i, _)| {
+        let before = sql[..i].trim_end().to_ascii_uppercase();
+        before.ends_with(['.', ','])
+            || ["SELECT", "DISTINCT", "ALL", "RETURNING"]
+                .iter()
+                .any(|w| before.ends_with(w))
+    })
+}
+
+/// The checked macros read columns by position, in today's schema's order; a base that gained a
+/// column by `ALTER TABLE` has it at the end. Runtime queries read by name.
+#[test]
+fn no_checked_query_asks_for_every_column() {
+    let macros = [
+        "query!(",
+        "query_as!(",
+        "query_scalar!(",
+        "query_unchecked!(",
+        "query_as_unchecked!(",
+        "query_scalar_unchecked!(",
+        "_rows!(",
+    ];
+    let mut seen = 0;
+    let mut offenders = Vec::new();
+    for (name, src) in files("src", "rs") {
+        assert!(
+            !src.contains("query_file"),
+            "{name}: this test cannot read it"
+        );
+        for m in macros {
+            for (i, _) in src.match_indices(m) {
+                seen += 1;
+                if asks_for_every_column(&macro_literals(&src[i + m.len()..])) {
+                    let line = src[..i].matches('\n').count() + 1;
+                    offenders.push(format!("{name}:{line}: name the columns"));
+                }
+            }
+        }
+    }
+    assert!(seen > 500, "only {seen} checked queries were found");
+    assert!(offenders.is_empty(), "{}", offenders.join("\n"));
+
+    for sql in [
+        "SELECT * FROM t",
+        "SELECT DISTINCT\n a.* FROM a",
+        "SELECT 1, * FROM t",
+        "DELETE FROM t RETURNING *",
+    ] {
+        assert!(asks_for_every_column(sql), "{sql}");
+    }
+    assert!(!asks_for_every_column("SELECT COUNT(*), a * 2 FROM t"));
+    let call = "Row, r#\"SELECT \"a\", ')' \"# + \"* FROM t\", *id) \"SELECT *\"";
+    assert_eq!(macro_literals(call), "SELECT \"a\", ')'  * FROM t ");
+}
+
 fn comment_line(ext: &str, line: &str) -> bool {
     let t = line.trim_start();
     match ext {

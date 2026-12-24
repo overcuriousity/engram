@@ -795,8 +795,10 @@ mod tests {
             "a dry run writes nothing"
         );
 
-        use crate::store::todo_links::tests::{linked, only_link};
+        use crate::store::todo_links::tests::linked;
         let set = crate::store::moments::Source::Set;
+        let removed = linked(&core, &id("is needed."), set, None).await;
+        core.clear_reminder(&id("is needed.")).await.unwrap();
         let m = linked(&core, &id("is needed."), set, None).await;
         let done = merge_orphan_passages(&core, &out.id, false).await.unwrap();
         assert_eq!(done, planned);
@@ -806,7 +808,9 @@ mod tests {
             id(long_b),
             "a linked reminder goes along"
         );
-        assert_eq!(only_link(&core).await.dropped, None);
+        assert!(core.store.restore_dropped(&id(long_b)).await.unwrap());
+        let back = core.store.moment(&removed.id).await.unwrap().unwrap();
+        assert_eq!(back.artifact_id, id(long_b), "and an earlier one's undo");
         let after = core.store.artifacts_for_corpus(&out.id).await.unwrap();
         assert_eq!(after.len(), 2);
         assert_eq!(after[0].text, format!("{long_a}.\n\nwerden\n"));

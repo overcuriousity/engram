@@ -783,12 +783,7 @@ impl crate::core::Core {
 
     /// Every open row goes and the refusal is recorded, so a re-read does not file it again.
     pub async fn clear_reminder(&self, artifact_id: &str) -> crate::error::Result<bool> {
-        let refused = self.set_reminder(artifact_id, false).await?;
-        // The linked ones first, one by one: the sync deletes their to-dos.
-        let linked = self.store.drop_linked_due(artifact_id, true).await?;
-        let rest = linked + self.store.delete_open_due(artifact_id).await?;
-        self.store.rearm_remind().await?;
-        Ok(refused || rest > 0)
+        self.refuse_reminder(artifact_id, true, None).await
     }
 }
 

@@ -4,7 +4,7 @@
 use crate::core::moments::{Intent, allow_intent, intent_refused, refuse_intent};
 use crate::error::{Error, Result};
 use crate::store::Store;
-use crate::store::moments::Moment;
+use crate::store::moments::{Moment, Source};
 use crate::todo_sync::Side;
 
 /// `dropped` of a reminder whose note is gone too: removed, and nothing to bring back.
@@ -117,6 +117,80 @@ impl Default for Run {
     }
 }
 
+/// What `dropped` holds.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Kept {
+    #[serde(flatten)]
+    moment: Moment,
+    /// The same press removed a row without a link, which only another read brings back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reread: bool,
+}
+
+/// What `undo_removal` put back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Restored {
+    Nothing,
+    All,
+    /// The linked ones; the press also took one the model had read, which was not kept.
+    NotTheRead,
+}
+
+/// Removes `rows` (id, linked) of one note. What an earlier press removed there can no longer be
+/// undone: the undo is the last press's.
+async fn remove_on(
+    conn: &mut sqlx::SqliteConnection,
+    artifact_id: &str,
+    rows: &[(String, bool)],
+    reread: bool,
+) -> Result<()> {
+    sqlx::query!(
+        "UPDATE todo_links SET dropped = ? WHERE artifact_id = ? AND dropped IS NOT NULL",
+        GONE,
+        artifact_id
+    )
+    .execute(&mut *conn)
+    .await?;
+    for (id, linked) in rows {
+        if *linked && let Some(moment) = super::moments::moment_on(&mut *conn, id).await? {
+            let kept = serde_json::to_string(&Kept { moment, reread })
+                .map_err(|_| Error::Internal("todo_links: moment not written".into()))?;
+            sqlx::query!(
+                "UPDATE todo_links SET dropped = ?, artifact_id = ? WHERE moment_id = ?",
+                kept,
+                artifact_id,
+                id
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        sqlx::query!("DELETE FROM moments WHERE id = ?", id)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn withdraw_refusal(conn: &mut sqlx::SqliteConnection, corpus_id: &str) -> Result<()> {
+    let meta: String = sqlx::query_scalar!("SELECT metadata FROM corpora WHERE id = ?", corpus_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    if let Ok(mut meta) = serde_json::from_str::<serde_json::Value>(&meta)
+        && intent_refused(&meta, Intent::Remind)
+    {
+        allow_intent(&mut meta, Intent::Remind);
+        sqlx::query!(
+            "UPDATE corpora SET metadata = ?, updated_at = ? WHERE id = ?",
+            meta.to_string(),
+            super::now(),
+            corpus_id
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
 /// After moments changed artifact, in the same transaction.
 pub(super) async fn follow_moments(conn: &mut sqlx::SqliteConnection) -> Result<()> {
     sqlx::query!(
@@ -133,7 +207,7 @@ pub(super) async fn follow_moments(conn: &mut sqlx::SqliteConnection) -> Result<
 }
 
 /// Before engram itself deletes `from`: what is linked goes on to `to`, as only a person's
-/// removal may end it.
+/// removal may end it. An earlier removal's undo goes along.
 pub(super) async fn move_linked_on(
     conn: &mut sqlx::SqliteConnection,
     from: &str,
@@ -143,6 +217,13 @@ pub(super) async fn move_linked_on(
         "UPDATE moments SET artifact_id = ?
           WHERE artifact_id = ?
             AND EXISTS (SELECT 1 FROM todo_links l WHERE l.moment_id = moments.id)",
+        to,
+        from
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query!(
+        "UPDATE todo_links SET artifact_id = ? WHERE artifact_id = ?",
         to,
         from
     )
@@ -385,23 +466,16 @@ impl Store {
         let Some(m) = super::moments::moment_on(&mut tx, moment_id).await? else {
             return Ok(false);
         };
-        let kept = serde_json::to_string(&m)
-            .map_err(|_| Error::Internal("todo_links: moment not written".into()))?;
-        let links = sqlx::query!(
-            "UPDATE todo_links SET dropped = ?, artifact_id = ? WHERE moment_id = ?",
-            kept,
-            &m.artifact_id,
+        let linked: i64 = sqlx::query_scalar!(
+            "SELECT COUNT(*) FROM todo_links WHERE moment_id = ?",
             moment_id
         )
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        if links == 0 {
+        .fetch_one(&mut *tx)
+        .await?;
+        if linked == 0 {
             return Ok(false);
         }
-        sqlx::query!("DELETE FROM moments WHERE id = ?", moment_id)
-            .execute(&mut *tx)
-            .await?;
+        remove_on(&mut tx, &m.artifact_id, &[(m.id, true)], false).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -456,82 +530,89 @@ impl Store {
         Ok(())
     }
 
-    /// `drop_linked` for the open reminders of one note; those a person set only on `set_too`.
-    pub async fn drop_linked_due(&self, artifact_id: &str, set_too: bool) -> Result<u64> {
-        let ids: Vec<String> = sqlx::query_scalar!(
-            r#"SELECT m.id AS "id!" FROM moments m
-                WHERE m.artifact_id = ? AND m.kind = 'due' AND m.done_at IS NULL
-                  AND (? OR m.source <> 'set')
-                  AND EXISTS (SELECT 1 FROM todo_links l WHERE l.moment_id = m.id)"#,
-            artifact_id,
-            set_too
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        let mut n = 0;
-        for id in ids {
-            n += u64::from(self.drop_linked(&id).await?);
-        }
-        Ok(n)
-    }
-
-    /// The undo of `drop_linked`: the same rows under the same ids, and the note's refusal to be
-    /// a reminder withdrawn. False where the note kept none. The caller re-arms Remind.
-    pub async fn restore_dropped(&self, artifact_id: &str) -> Result<bool> {
+    /// One press of a person's: the note's open reminders go, history or not, and the linked ones
+    /// are remembered as the last removal. What a person set goes only on `set_too`, or where it is
+    /// `pressed` and linked. Returns how many went.
+    pub async fn remove_due(
+        &self,
+        artifact_id: &str,
+        set_too: bool,
+        pressed: Option<&str>,
+    ) -> Result<u64> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let Some(corpus) =
-            sqlx::query_scalar!("SELECT corpus_id FROM artifacts WHERE id = ?", artifact_id)
-                .fetch_optional(&mut *tx)
-                .await?
-        else {
-            return Ok(false);
-        };
-        // Two accounts may hold a link to the same moment.
-        let kept: Vec<String> = sqlx::query_scalar!(
-            r#"SELECT DISTINCT dropped AS "dropped!" FROM todo_links
-                WHERE artifact_id = ? AND dropped IS NOT NULL AND dropped <> ?"#,
-            artifact_id,
-            GONE
+        let rows = sqlx::query!(
+            r#"SELECT m.id AS "id!", m.source,
+                      EXISTS (SELECT 1 FROM todo_links l WHERE l.moment_id = m.id)
+                        AS "linked!: bool"
+                 FROM moments m
+                WHERE m.artifact_id = ? AND m.kind = 'due' AND m.done_at IS NULL"#,
+            artifact_id
         )
         .fetch_all(&mut *tx)
         .await?;
-        if kept.is_empty() {
-            return Ok(false);
+        let set = Source::Set.as_str();
+        let going: Vec<_> = rows
+            .into_iter()
+            .filter(|r| set_too || r.source != set || (r.linked && pressed == Some(r.id.as_str())))
+            .collect();
+        if going.is_empty() {
+            return Ok(0);
         }
-        for json in &kept {
+        let read = going.iter().any(|r| !r.linked && r.source != set);
+        let ids: Vec<(String, bool)> = going.into_iter().map(|r| (r.id, r.linked)).collect();
+        remove_on(&mut tx, artifact_id, &ids, read).await?;
+        tx.commit().await?;
+        Ok(ids.len() as u64)
+    }
+
+    /// `undo_removal`, where only the linked reminders matter.
+    pub async fn restore_dropped(&self, artifact_id: &str) -> Result<bool> {
+        Ok(self.undo_removal(artifact_id).await? != Restored::Nothing)
+    }
+
+    /// The undo of the last `remove_due` or `drop_linked` on a note: the same rows under the same
+    /// ids, and the note's refusal to be a reminder withdrawn. `artifact_id` may be the note's id
+    /// at the removal, which an open page still has. The caller re-arms Remind.
+    pub async fn undo_removal(&self, artifact_id: &str) -> Result<Restored> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // `DISTINCT`: two accounts may hold a link to the same moment.
+        let kept = sqlx::query!(
+            r#"SELECT DISTINCT l.dropped AS "dropped!", l.artifact_id, a.corpus_id
+                 FROM todo_links l JOIN artifacts a ON a.id = l.artifact_id
+                WHERE l.dropped IS NOT NULL AND l.dropped <> ?1
+                  AND (json_extract(l.dropped, '$.artifact_id') = ?2
+                       OR (l.artifact_id = ?2
+                           AND NOT EXISTS (SELECT 1 FROM todo_links o
+                                            WHERE o.dropped IS NOT NULL
+                                              AND json_extract(o.dropped, '$.artifact_id') = ?2)))"#,
+            GONE,
+            artifact_id
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut restored = Restored::Nothing;
+        for row in &kept {
             // As with `base`: the message could quote the label.
-            let mut m: Moment = serde_json::from_str(json)
+            let Kept { mut moment, reread } = serde_json::from_str(&row.dropped)
                 .map_err(|_| Error::Store("todo_links: unreadable moment".into()))?;
-            m.artifact_id = artifact_id.to_string();
-            super::moments::put_back_on(&mut tx, &m).await?;
+            moment.artifact_id.clone_from(&row.artifact_id);
+            super::moments::put_back_on(&mut tx, &moment).await?;
             sqlx::query!(
                 "UPDATE todo_links SET dropped = NULL WHERE moment_id = ?",
-                &m.id
+                &moment.id
             )
             .execute(&mut *tx)
             .await?;
-        }
-        if let Some(cid) = corpus {
-            let meta: String =
-                sqlx::query_scalar!("SELECT metadata FROM corpora WHERE id = ?", &cid)
-                    .fetch_one(&mut *tx)
-                    .await?;
-            if let Ok(mut meta) = serde_json::from_str::<serde_json::Value>(&meta)
-                && intent_refused(&meta, Intent::Remind)
-            {
-                allow_intent(&mut meta, Intent::Remind);
-                sqlx::query!(
-                    "UPDATE corpora SET metadata = ?, updated_at = ? WHERE id = ?",
-                    meta.to_string(),
-                    super::now(),
-                    &cid
-                )
-                .execute(&mut *tx)
-                .await?;
+            restored = match reread {
+                true => Restored::NotTheRead,
+                false => Restored::All,
+            };
+            if let Some(cid) = &row.corpus_id {
+                withdraw_refusal(&mut tx, cid).await?;
             }
         }
         tx.commit().await?;
-        Ok(true)
+        Ok(restored)
     }
 
     /// After a person's edit of the note, never a model's: only theirs is sent out. A new title
@@ -555,6 +636,18 @@ impl Store {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Whether a linked reminder hangs on this artifact now.
+    pub async fn carries_linked(&self, artifact_id: &str) -> Result<bool> {
+        let n: i64 = sqlx::query_scalar!(
+            "SELECT COUNT(*) FROM moments m JOIN todo_links l ON l.moment_id = m.id
+              WHERE m.artifact_id = ?",
+            artifact_id
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(n > 0)
     }
 
     /// See `move_linked_on`.
@@ -619,7 +712,7 @@ pub(crate) mod tests {
     use crate::core::test_support::test_core;
     use crate::jobs::test_support::drain;
     use crate::store::jobs::Stage;
-    use crate::store::moments::{Kind, NewMoment, Source};
+    use crate::store::moments::{Kind, NewMoment};
     use crate::web::test_support::{
         app_with_cookie, app_with_token, body_of, form, json_of, put_form,
     };
@@ -919,6 +1012,99 @@ pub(crate) mod tests {
             assert!(is_refused(&core, &cid).await);
             assert!(only_link(&core).await.dropped.unwrap().contains(&m.id));
         }
+    }
+
+    async fn asked_again(core: &Core, corpus_id: &str) -> bool {
+        core.store
+            .live_job(
+                Stage::SegmentWindow,
+                &crate::jobs::window::unit_target(corpus_id, 0),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_undo_brings_back_only_the_last_removal() {
+        let core = test_core().await;
+        let (cid, aid) = note(&core, "Water the plants").await;
+        let old = linked(&core, &aid, Source::Set, None).await;
+        core.clear_reminder(&aid).await.unwrap();
+        let new = linked(&core, &aid, Source::Set, None).await;
+        core.not_a_reminder(&new.id).await.unwrap().unwrap();
+        assert!(core.set_reminder(&aid, true).await.unwrap());
+        assert!(core.store.moment(&new.id).await.unwrap().is_some());
+        assert!(core.store.moment(&old.id).await.unwrap().is_none());
+        assert!(!asked_again(&core, &cid).await);
+        let links = core.store.todo_links(ACCOUNT).await.unwrap();
+        let old = links.iter().find(|l| l.moment_id == old.id).unwrap();
+        assert_eq!(old.dropped.as_deref(), Some("{}"), "still removed");
+    }
+
+    #[tokio::test]
+    async fn undoing_an_unlinked_removal_asks_the_model_and_not_an_older_one() {
+        let core = test_core().await;
+        let (cid, aid) = note(&core, "Water the plants").await;
+        let old = linked(&core, &aid, Source::Set, None).await;
+        core.clear_reminder(&aid).await.unwrap();
+        let new = remind(&core, &aid, Source::Classified, None).await;
+        core.not_a_reminder(&new.id).await.unwrap().unwrap();
+        assert!(core.set_reminder(&aid, true).await.unwrap());
+        assert!(core.store.moment(&old.id).await.unwrap().is_none());
+        assert!(asked_again(&core, &cid).await);
+        assert!(!is_refused(&core, &cid).await);
+    }
+
+    #[tokio::test]
+    async fn what_one_press_removed_comes_back_together() {
+        let core = test_core().await;
+        let (cid, aid) = note(&core, "Water the plants").await;
+        let a = linked(&core, &aid, Source::Classified, None).await;
+        let b = linked(&core, &aid, Source::Set, None).await;
+        core.not_a_reminder(&b.id).await.unwrap().unwrap();
+        assert!(core.store.open_due(0, i64::MAX).await.unwrap().is_empty());
+        // Nothing is left to remove, so this is no newer removal.
+        assert!(!core.clear_reminder(&aid).await.unwrap());
+        assert!(core.set_reminder(&aid, true).await.unwrap());
+        for m in [&a, &b] {
+            assert!(core.store.moment(&m.id).await.unwrap().is_some());
+        }
+        assert!(!asked_again(&core, &cid).await);
+    }
+
+    #[tokio::test]
+    async fn a_press_that_took_an_unlinked_reading_too_is_undone_by_both_ways() {
+        let core = test_core().await;
+        let (cid, aid) = note(&core, "Water the plants").await;
+        let kept = linked(&core, &aid, Source::Classified, None).await;
+        remind(&core, &aid, Source::Classified, None).await;
+        core.not_a_reminder(&kept.id).await.unwrap().unwrap();
+        assert!(core.set_reminder(&aid, true).await.unwrap());
+        let back = core.store.moment(&kept.id).await.unwrap().unwrap();
+        assert_eq!(json(&back), json(&kept));
+        assert!(asked_again(&core, &cid).await);
+    }
+
+    #[tokio::test]
+    async fn a_removal_can_be_undone_after_the_note_was_split() {
+        let core = test_core().await;
+        let (cid, aid) = note(&core, "Water the plants").await;
+        let m = linked(&core, &aid, Source::Set, None).await;
+        core.clear_reminder(&aid).await.unwrap();
+        let part = crate::store::artifacts::NewArtifact {
+            text: "Water the plants".into(),
+            ..Default::default()
+        };
+        let made = core
+            .store
+            .replace_with_siblings(&cid, &aid, 0, &[part])
+            .await
+            .unwrap();
+        // Under the id the open page still has.
+        assert!(core.set_reminder(&aid, true).await.unwrap());
+        let back = core.store.moment(&m.id).await.unwrap().unwrap();
+        assert_eq!(back.artifact_id, made[0].id);
+        assert!(!is_refused(&core, &cid).await);
     }
 
     #[tokio::test]

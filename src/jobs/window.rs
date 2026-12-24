@@ -828,6 +828,25 @@ async fn write_window(
                 .collect();
             old.retain(|id| !passages.contains(id));
         }
+        // Written before the old ones go, so a linked reminder has somewhere to go on to.
+        let rows = core.store.insert_artifacts(corpus_id, &new).await?;
+        let mut home = rows.first().map(|c| c.id.clone());
+        if home.is_none() {
+            let left = core.store.artifacts_for_corpus(corpus_id).await?;
+            home = left
+                .into_iter()
+                .find(|c| c.in_results() && !old.contains(&c.id))
+                .map(|c| c.id);
+        }
+        for id in std::mem::take(&mut old) {
+            if let Some(home) = &home {
+                core.store.move_linked(&id, home).await?;
+            } else if core.store.carries_linked(&id).await? {
+                // Nothing was written in its place: the artifact stays under its reminder.
+                continue;
+            }
+            old.push(id);
+        }
         if !old.is_empty() {
             core.vectors.delete_artifacts(&old).await?;
             for id in &old {
@@ -838,6 +857,7 @@ async fn write_window(
             // A passage one of the deleted artifacts was hiding is in results again.
             core.heal_dangling_supersessions().await?;
         }
+        return Ok(Written::New(rows));
     }
     core.store
         .insert_artifacts(corpus_id, &new)
@@ -1440,6 +1460,41 @@ mod tests {
             passages.iter().any(|c| c.text.contains("bravo line")),
             "the dropped artifact's lines are in no row a search returns"
         );
+    }
+
+    #[tokio::test]
+    async fn a_replacing_write_keeps_a_linked_reminder() {
+        use crate::store::todo_links::tests::{linked, only_link};
+        for proposed in [1, 0] {
+            let core = test_core().await;
+            let out = core
+                .ingest("alpha line\n\nbravo line", "web", None)
+                .await
+                .unwrap();
+            crate::jobs::synthesize::plan(&core, &out.id).await.unwrap();
+            run(&core, &unit_target(&out.id, 0)).await.unwrap();
+            let (first, _) = written_and_passages(&core, &out.id).await;
+            let set = crate::store::moments::Source::Set;
+            let m = linked(&core, &first[0].id, set, None).await;
+
+            let new = vec![
+                NewArtifact {
+                    text: "read again".into(),
+                    segment_idx: Some(0),
+                    ..Default::default()
+                };
+                proposed
+            ];
+            write_window(&core, &out.id, 0, new, true, false)
+                .await
+                .unwrap();
+            let rows = core.store.artifacts_for_corpus(&out.id).await.unwrap();
+            assert_eq!(rows.len(), 1, "the rest is replaced");
+            assert_eq!(rows[0].id == first[0].id, proposed == 0);
+            let after = core.store.moment(&m.id).await.unwrap();
+            assert_eq!(after.unwrap().artifact_id, rows[0].id);
+            assert_eq!(only_link(&core).await.artifact_id, rows[0].id);
+        }
     }
 
     #[tokio::test]

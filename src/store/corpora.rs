@@ -266,6 +266,23 @@ pub(crate) struct CorpusRow {
     pub metadata: String,
 }
 
+/// `query_as!` over `corpora`, given what follows its `FROM`. Names the columns: the macro reads by
+/// position, and a base that gained a column by `ALTER TABLE` has it at the end.
+macro_rules! corpus_rows {
+    ($($rest:tt)+) => {
+        sqlx::query_as!(
+            $crate::store::corpora::CorpusRow,
+            "SELECT corpora.id, corpora.raw_text, corpora.origin, corpora.title_hint,
+                    corpora.content_hash, corpora.status, corpora.created_at, corpora.updated_at,
+                    corpora.coverage, corpora.shingles, corpora.near_dupe_of,
+                    corpora.near_dupe_score, corpora.source_url, corpora.restored_at,
+                    corpora.retired_at, corpora.auto_reread_at, corpora.metadata
+               FROM corpora "
+                + $($rest)+
+        )
+    };
+}
+
 fn row_to_corpus(r: CorpusRow) -> Corpus {
     Corpus {
         id: r.id.unwrap_or_default(),
@@ -419,25 +436,17 @@ impl Store {
     }
 
     pub async fn get_corpus(&self, id: &str) -> Result<Corpus> {
-        let row = sqlx::query_as!(
-            crate::store::corpora::CorpusRow,
-            "SELECT * FROM corpora WHERE id = ?",
-            id
-        )
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(Error::NotFound)?;
+        let row = corpus_rows!("WHERE id = ?", id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(Error::NotFound)?;
         Ok(row_to_corpus(row))
     }
 
     pub async fn find_by_hash(&self, hash: &str) -> Result<Option<Corpus>> {
-        let row = sqlx::query_as!(
-            crate::store::corpora::CorpusRow,
-            "SELECT * FROM corpora WHERE content_hash = ?",
-            hash
-        )
-        .fetch_optional(&self.pool)
-        .await?;
+        let row = corpus_rows!("WHERE content_hash = ?", hash)
+            .fetch_optional(&self.pool)
+            .await?;
         Ok(row.map(row_to_corpus))
     }
 
@@ -665,9 +674,8 @@ impl Store {
     }
 
     pub async fn list_corpora(&self, limit: i64, offset: i64) -> Result<Vec<Corpus>> {
-        let rows = sqlx::query_as!(
-            crate::store::corpora::CorpusRow,
-            "SELECT * FROM corpora ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+        let rows = corpus_rows!(
+            "ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
             limit,
             offset
         )
@@ -720,13 +728,13 @@ impl Store {
     }
 
     pub async fn corpora_between(&self, from: i64, to: i64) -> Result<Vec<Corpus>> {
-        let rows = sqlx::query_as!(
-            crate::store::corpora::CorpusRow,
-            "SELECT * FROM corpora WHERE created_at >= ? AND created_at < ? ORDER BY created_at, id",
+        let rows = corpus_rows!(
+            "WHERE created_at >= ? AND created_at < ? ORDER BY created_at, id",
             from,
             to
-        ).fetch_all(&self.pool)
-            .await?;
+        )
+        .fetch_all(&self.pool)
+        .await?;
         Ok(rows.into_iter().map(row_to_corpus).collect())
     }
 
@@ -741,10 +749,8 @@ impl Store {
             Some((ts, id)) => (*ts, id.as_str()),
             None => (i64::MIN, ""),
         };
-        let rows = sqlx::query_as!(
-            crate::store::corpora::CorpusRow,
-            "SELECT * FROM corpora
-             WHERE created_at > ? OR (created_at = ? AND id > ?)
+        let rows = corpus_rows!(
+            "WHERE created_at > ? OR (created_at = ? AND id > ?)
              ORDER BY created_at ASC, id ASC LIMIT ?",
             ts,
             ts,
