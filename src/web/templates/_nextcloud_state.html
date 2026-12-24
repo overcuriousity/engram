@@ -4,6 +4,7 @@
   {% if !s.headline.is_empty() %}
   {% if s.kind == "success" %}<p>{{ crate::web::ui::status(s.kind, s.headline) }}</p>{% else %}<p>{{ s.headline }}</p>{% endif %}
   {% endif %}
+  {% if !s.waiting.is_empty() %}<p>{{ s.waiting }}</p>{% endif %}
   {% if let Some(p) = s.problem %}
   <div class="oc-notice oc-notice--warning">{{ crate::web::icons::icon("triangle-alert", 16) }}<span class="oc-notice__text">{{ p }}</span></div>
   {% endif %}

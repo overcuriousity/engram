@@ -27,6 +27,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const OPEN_TITLES: usize = 10;
 const REFUSED: &str = "The server refused the user name or password. Change it to go on.";
 
+const WORKING: &str = "Working on it. This can take a few minutes.";
+
 #[derive(Default)]
 struct Section {
     account: Option<Connected>,
@@ -101,6 +103,8 @@ enum Ask {
 struct Standing {
     kind: &'static str,
     headline: String,
+    /// What waits for Start while the rest goes on. Apart, as a status does not wrap.
+    waiting: String,
     groups: Vec<Titles>,
     problem: Option<String>,
     changed: bool,
@@ -217,11 +221,12 @@ fn unsynced_of(s: &Sync) -> Vec<String> {
             .iter()
             .map(|t| format!("\"{}\"", named(t.clone())))
             .collect();
-        let n = count(titles.len(), "repeating to-do", "repeating to-dos");
-        lines.push(format!("{n}: {}", titles.join(", ")));
+        let n = count(titles.len(), "to-do repeats", "to-dos repeat");
+        let titles = titles.join(", ");
+        lines.push(format!("{n} in a way engram cannot follow: {titles}"));
     }
     for (n, why) in [
-        (s.refused, "the server refused"),
+        (s.refused, "could not be written to the server"),
         (s.unreadable, "engram could not read"),
     ] {
         if n > 0 {
@@ -240,6 +245,7 @@ fn standing(s: Sync, now: i64, paused: bool, pending: bool) -> Standing {
     let mut out = Standing {
         kind: "none",
         headline: String::new(),
+        waiting: String::new(),
         groups: Vec::new(),
         problem: problem_of(&s, now),
         changed: false,
@@ -267,6 +273,24 @@ fn standing(s: Sync, now: i64, paused: bool, pending: bool) -> Standing {
                 out.kind = "success";
             }
             out.headline = synced.unwrap_or_else(|| "The first sync is under way.".into());
+            let waiting = s.shown.map(|s| s.added_here).unwrap_or_default();
+            if waiting.is_empty() {
+                return out;
+            }
+            if pending {
+                out.kind = "none";
+                out.headline = WORKING.into();
+                return out;
+            }
+            let n = count(waiting.len(), "repeating to-do", "repeating to-dos");
+            let wait = if waiting.len() == 1 { "waits" } else { "wait" };
+            out.waiting = format!("{n} {wait} for Start.");
+            out.groups.push(Titles {
+                text: format!("{n} for engram"),
+                titles: waiting.into_iter().map(named).collect(),
+                loss: false,
+            });
+            out.ask = Ask::Start;
             return out;
         }
         Phase::Stopped => {
@@ -283,7 +307,7 @@ fn standing(s: Sync, now: i64, paused: bool, pending: bool) -> Standing {
         return out;
     };
     if pending {
-        out.headline = "Working on it. This can take a few minutes.".into();
+        out.headline = WORKING.into();
         return out;
     }
 
@@ -780,7 +804,9 @@ async fn answered(
         s.changed = true;
         return Ok(nc.page());
     }
-    s.headline = "Working on it. This can take a few minutes.".into();
+    s.kind = "none";
+    s.headline = WORKING.into();
+    s.waiting.clear();
     s.ask = Ask::Nothing;
     s.groups.clear();
     s.problem = None;
@@ -1449,8 +1475,8 @@ mod tests {
         has(
             &said(s, false, false),
             &[
-                "2 repeating to-dos: &#34;Pay rent&#34;, &#34;(no title)&#34;",
-                "1 entry the server refused",
+                "2 to-dos repeat in a way engram cannot follow: &#34;Pay rent&#34;, &#34;(no title)&#34;",
+                "1 entry could not be written to the server",
                 "2 entries engram could not read",
                 "A list could not be searched; deletions made there wait.",
             ],
@@ -1461,6 +1487,34 @@ mod tests {
             &["Paused.", ">Resume<"],
             &[">Pause<"],
         );
+
+        let waiting = |n| {
+            let mut s = sync_in(Phase::Running);
+            s.last_ok = Some(10_000 - 125);
+            let mut found = Found::default();
+            found.added_here = titles(n, "Bins");
+            s.shown = Some(found);
+            s
+        };
+        has(
+            &said(waiting(2), false, false),
+            &[
+                "Synced 2 minutes ago",
+                "<p>2 repeating to-dos wait for Start.</p>",
+                "2 repeating to-dos for engram",
+                "Bins 2",
+                start,
+                r#"name="digest" value="d1""#,
+                "circle-check",
+            ],
+            &[delete, keep, "Nothing is written", "Not synced"],
+        );
+        let html = said(waiting(1), false, false);
+        has(&html, &["1 repeating to-do waits for Start."], &[]);
+        let html = said(waiting(2), false, true);
+        has(&html, &["Working on it"], &[start, "Bins", "circle-check"]);
+        let html = said(waiting(2), true, false);
+        has(&html, &["Paused."], &[start, "Bins"]);
     }
 
     #[test]
@@ -1633,6 +1687,16 @@ mod tests {
             rows.len()
         }
 
+        /// As after the update: a repeating to-do waits for Start.
+        async fn repeating_wait(&self, uid: &str, title: &str) {
+            let mut run = self.core.store.todo_run().await.unwrap();
+            run.series_ok = false;
+            self.core.store.save_todo_run(&run).await.unwrap();
+            put(&self.nc, uid, title, "RRULE:FREQ=WEEKLY\r\n");
+            self.look().await;
+            assert!(self.sync().await.shown.is_some());
+        }
+
         async fn held(&self) {
             for i in 0..7 {
                 self.nc.delete("tasks", &format!("u{i}"));
@@ -1782,6 +1846,45 @@ mod tests {
         assert!(form.contains(&format!("{URI}?back=true")), "{form}");
         assert_eq!(focused(&w.get("?back=true").await), "nc-change");
         assert_eq!(focused(&w.press("/start", &[]).await), "nc-state");
+    }
+
+    #[tokio::test]
+    async fn start_brings_in_the_repeating_todos_that_waited() {
+        let w = world().await;
+        w.running().await;
+        w.repeating_wait("r1", "Take out the bins").await;
+        let before = w.sync().await.digest;
+        let html = w.get("").await;
+        assert!(html.contains("1 repeating to-do for engram"), "{html}");
+        assert!(html.contains("Take out the bins"), "{html}");
+        let again = reread_uri(&html);
+        w.look().await;
+        let request = Request::builder()
+            .uri(format!("{URI}{again}"))
+            .header("cookie", &w.cookie);
+        let sent = w.app.clone().oneshot(request.body(Body::empty()).unwrap());
+        assert_eq!(sent.await.unwrap().status(), StatusCode::NO_CONTENT);
+
+        // One more, which only the answer finds.
+        put(&w.nc, "r2", "Water the plants", "RRULE:FREQ=DAILY\r\n");
+        let html = w.press("/start", &[]).await;
+        w.settled().await;
+        let html = w.get(&reread_uri(&html)).await;
+        assert!(html.contains("The list has changed."), "{html}");
+        assert!(html.contains("2 repeating to-dos for engram"), "{html}");
+        let (_, old) = w.post("/start", &[("digest", &before)]).await;
+        assert!(old.contains("The list has changed."), "{old}");
+        assert_eq!(w.open().await, 8);
+
+        let html = w.press("/start", &[]).await;
+        assert!(!html.contains("for Start."), "{html}");
+        w.settled().await;
+        let html = w.get(&reread_uri(&html)).await;
+        for not in ["The list has changed.", "nc-start", "for engram"] {
+            assert!(!html.contains(not), "{not}: {html}");
+        }
+        assert_eq!(w.open().await, 10);
+        assert_eq!(w.nc.count("PUT"), 0);
     }
 
     #[tokio::test]
@@ -2159,6 +2262,11 @@ mod tests {
         w.until(Phase::Running).await;
         w.look().await;
         pages.push(("running", page().await));
+        w.repeating_wait("r1", &"Take out the bins ".repeat(12))
+            .await;
+        let waiting = page().await;
+        assert!(waiting.contains("nc-start"), "{waiting}");
+        pages.push(("waiting", waiting));
         w.nc.delete("tasks", "u2");
         w.nc.remove_list("tasks");
         w.look().await;

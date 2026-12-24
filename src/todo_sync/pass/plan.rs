@@ -263,8 +263,10 @@ pub async fn plan(core: &Core, client: &Client, s: &Settings<'_>) -> Result<Plan
         core.store.replace_todo_seen(&p.account, &p.seen).await?;
     }
     let open = |l: &&Local| l.link.state == State::Linked && !l.link.base.done && !l.link.keep;
+    let is_unread = |e: &Found| matches!(e.content, Content::Unanswered);
     Ok(Plan {
         steps: p.steps,
+        is_partial: !remote.missing.is_empty() || remote.entries.iter().any(is_unread),
         unplaced: p.unplaced,
         linked_open: locals.iter().filter(open).count(),
         known_missing: remote.missing.clone(),
