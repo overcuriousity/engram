@@ -4,7 +4,7 @@
 use chrono::{Datelike, NaiveDate, NaiveDateTime, TimeDelta};
 use chrono_tz::Tz;
 
-use super::{Series, Side};
+use super::{MAX_DATES, Series, Side};
 use crate::core::moments::{
     DEFAULT_HOUR, adopt_rule, next_after_anchored, resolve_local, rule_count,
 };
@@ -50,9 +50,6 @@ const PRODID: &str = "-//engram//todo sync//EN";
 
 /// How the BOOX calendar signs. It writes an entry anew, without its rule and its start.
 const DROPS_RULES: &str = "-//com.onyx.mail//";
-
-/// Dates of a series looked at before giving up: 27 years of a daily one.
-const MAX_DATES: usize = 10_000;
 
 /// One content line: unfolded for reading, and as it stood in the file for writing back.
 struct Line {
@@ -2199,6 +2196,40 @@ mod tests {
                 "{ticked}"
             );
         }
+        // Onto the day of the next date, at an earlier hour: that day does not come up again.
+        for (rule, slot, to, want, after) in [
+            ("FREQ=WEEKLY;BYDAY=TU", (9, 8), (9, 15), (9, 15), (9, 22)),
+            ("FREQ=WEEKLY;BYDAY=TU", (9, 8), (9, 14), (9, 8), (9, 15)),
+            (
+                "FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR",
+                (9, 8),
+                (9, 9),
+                (9, 9),
+                (9, 10),
+            ),
+        ] {
+            let s = Series {
+                rule: rule.into(),
+                slot: nine(slot.0, slot.1),
+                left: Some(5),
+                lines: vec![],
+            };
+            let moved = s.moved_to(nine(to.0, to.1) - 3_600, BERLIN);
+            assert_eq!(moved.slot, nine(want.0, want.1), "{rule} {to:?}");
+            assert_eq!(next(&moved), nine(after.0, after.1), "{rule} {to:?}");
+            let passed = u32::from(want != slot);
+            assert_eq!(moved.left, Some(5 - passed), "{rule} {to:?}");
+        }
+        // A due nobody lives to see is not counted up to.
+        let far = at(BERLIN, (9999, 6, 1), (9, 0));
+        let s = Series {
+            rule: "FREQ=DAILY;BYDAY=MO".into(),
+            slot: nine(9, 7),
+            left: None,
+            lines: vec![],
+        };
+        assert_eq!(s.moved_to(far, BERLIN).slot, far);
+
         // The last one, though the moved date counts as one by itself in the entry.
         let ics = todo(&["DUE:20260907T070000Z", "RRULE:FREQ=WEEKLY;BYDAY=TU;COUNT=2"]);
         let to = at(Tz::UTC, (2026, 9, 15), (7, 0));

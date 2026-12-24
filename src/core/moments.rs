@@ -599,6 +599,19 @@ pub fn next_after_anchored(rule: &str, at: i64, tz: Tz, anchor: Option<i64>) -> 
     occurrence_after(&parse_rule(rule).ok()?, at, tz, anchor)
 }
 
+/// Every occurrence after `at`, as `next_after_anchored` steps from one to the next. A rule without
+/// an end has them up to the year 9999: the caller says when to stop.
+pub(crate) fn dates_after(
+    rule: &str,
+    at: i64,
+    tz: Tz,
+    anchor: Option<i64>,
+) -> impl Iterator<Item = i64> {
+    let rule = parse_rule(rule).ok();
+    let next = move |&at: &i64| occurrence_after(rule.as_ref()?, at, tz, anchor);
+    std::iter::successors(Some(at), next).skip(1)
+}
+
 /// A rule in the subset can still have no occurrence after `at`: every seventh day from a
 /// Wednesday, narrowed to Tuesdays. `UNTIL` is set aside, as a rule that has run out is sound.
 pub fn validate_rule_from(rule: &str, at: i64, tz: Tz) -> Result<(), String> {

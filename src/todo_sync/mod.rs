@@ -8,6 +8,11 @@ pub mod merge;
 pub mod pass;
 pub mod run;
 
+use crate::core::moments::dates_after;
+
+/// Dates of a series looked at before giving up: 27 years of a daily one.
+const MAX_DATES: usize = 10_000;
+
 /// What both sides are compared by. `due` is an instant; `all_day` says it stands for a whole day.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Side {
@@ -47,13 +52,27 @@ impl Series {
             moved.slot = due;
             return moved;
         }
-        let next =
-            |at| crate::core::moments::next_after_anchored(&self.rule, at, tz, Some(self.slot));
-        while moved.left != Some(1)
-            && let Some(at) = next(moved.slot).filter(|&at| at <= due)
-        {
-            moved.slot = at;
+        // By the day: moved onto the next date's, it takes that one's place whatever the hour.
+        let day = |at| {
+            Some(
+                chrono::DateTime::from_timestamp(at, 0)?
+                    .with_timezone(&tz)
+                    .date_naive(),
+            )
+        };
+        let left = self
+            .left
+            .map_or(MAX_DATES, |n| n.saturating_sub(1) as usize);
+        let next = dates_after(&self.rule, self.slot, tz, Some(self.slot));
+        let mut passed = 0;
+        for at in next.take(left).take_while(|&at| day(at) <= day(due)) {
+            passed += 1;
+            // Too far off to count: from here on it counts from the moved date.
+            moved.slot = if passed < MAX_DATES { at } else { due };
             moved.left = moved.left.map(|n| n.saturating_sub(1));
+            if passed == MAX_DATES {
+                break;
+            }
         }
         moved
     }
