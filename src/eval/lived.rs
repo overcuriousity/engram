@@ -15,7 +15,7 @@ pub struct Lived {
 impl Lived {
     fn rate(&self) -> Option<f64> {
         (self.observations > 0)
-            .then(|| (self.positives as f64 - self.negatives as f64) / self.observations as f64)
+            .then_some((self.positives as f64 - self.negatives as f64) / self.observations as f64)
     }
 }
 

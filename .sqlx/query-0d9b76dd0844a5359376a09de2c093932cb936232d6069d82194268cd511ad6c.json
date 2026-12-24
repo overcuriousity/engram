@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) FROM moments m\n              WHERE m.artifact_id = ?1 AND m.id <> ?2\n                AND NOT (?3 AND m.series_id IS NOT NULL\n                         AND m.series_id IS (SELECT o.series_id FROM moments o WHERE o.id = ?2))",
+  "describe": {
+    "columns": [
+      {
+        "name": "COUNT(*)",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "0d9b76dd0844a5359376a09de2c093932cb936232d6069d82194268cd511ad6c"
+}

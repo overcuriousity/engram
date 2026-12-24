@@ -590,7 +590,7 @@ pub fn next_review_min(
     let at = REVIEW_MINS
         .iter()
         .position(|r| (r - current).abs() < 1e-6)?;
-    let rate = |n: usize, d: usize| (d > 0).then(|| n as f64 / d as f64);
+    let rate = |n: usize, d: usize| (d > 0).then_some(n as f64 / d as f64);
     let noise = |a: usize, b: usize| 1.0 / a as f64 + 1.0 / b as f64;
     if let (Some(lw), Some(aw)) = (rate(low.undone, low.acted), rate(above.undone, above.acted))
         && lw - aw > noise(low.acted, above.acted)

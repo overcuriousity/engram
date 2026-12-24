@@ -70,8 +70,6 @@ dom_smoothie = "0.20.0"
 dom_query = "0.30.1"
 # HTML to markdown; `html2md` lost the ATX headings `src/infer/split.rs` splits on first.
 htmd = "0.8.1"
-# htmd's own version, not ours to bump: a second copy's `NodeData` is a different type.
-markup5ever_rcdom = "0.38"
 # Decoding fetched pages that are not UTF-8.
 encoding_rs = "0.8.35"
 # PDF to markdown, pinned exactly; `pdf-text` is the pure-Rust rung, `--features pdf-ml` adds the models.

@@ -68,6 +68,14 @@ fn put(nc: &FakeCalDav, list: &str, uid: &str, title: &str) {
     );
 }
 
+/// The same, due every week.
+fn put_weekly(nc: &FakeCalDav, uid: &str, title: &str) {
+    put(nc, "tasks", uid, title);
+    let ics = nc.get("tasks", uid).unwrap();
+    let ics = ics.replace("END:VTODO", "RRULE:FREQ=WEEKLY\r\nEND:VTODO");
+    nc.put("tasks", uid, &ics);
+}
+
 fn errands(of: std::ops::Range<usize>) -> Vec<String> {
     of.map(|i| format!("Errand {i}")).collect()
 }
@@ -180,6 +188,40 @@ impl World {
         let before = self.nc.requests();
         self.once().await;
         self.nc.requests() - before
+    }
+
+    /// As the update to the version that follows rules leaves a base.
+    async fn update(&self) {
+        let store = &self.core.store;
+        // runtime: takes the base back to the older schema.
+        sqlx::raw_sql("ALTER TABLE todo_sync DROP COLUMN series_ok")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        store.migrate().await.unwrap();
+    }
+
+    async fn agreed(&self) -> bool {
+        self.core.store.todo_run().await.unwrap().series_ok
+    }
+
+    /// Running, updated, and two to-dos that repeat wait.
+    async fn waiting(n: usize) -> World {
+        let w = running(n).await;
+        w.update().await;
+        put_weekly(&w.nc, "r1", "Take out the bins");
+        put_weekly(&w.nc, "r2", "Water the plants");
+        w.once().await;
+        assert_eq!(w.waits().await, ["Take out the bins", "Water the plants"]);
+        w
+    }
+
+    /// The repeating to-dos that wait while the rest goes on.
+    async fn waits(&self) -> Vec<String> {
+        let state = self.state().await;
+        assert_eq!(state.phase, Phase::Running);
+        assert_eq!(state.shown.is_some(), !state.digest.is_empty());
+        state.shown.map(|s| s.added_here).unwrap_or_default()
     }
 
     async fn state(&self) -> State {
@@ -836,7 +878,7 @@ async fn the_page_reads_what_is_not_synced() {
         "tasks",
         "r1",
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:r1\r\nSUMMARY:Pay rent\r\n\
-         DUE:20260901T070000Z\r\nRRULE:FREQ=MONTHLY\r\nEND:VTODO\r\nEND:VCALENDAR\r\n",
+         DUE:20260901T070000Z\r\nRRULE:FREQ=HOURLY\r\nEND:VTODO\r\nEND:VCALENDAR\r\n",
     );
     w.nc.put("tasks", "bad", "BEGIN:VTODO nonsense");
     let l = w.links().await.remove(0);
@@ -1395,7 +1437,7 @@ async fn keeping_sends_out_again_what_repeats_in_nextcloud() {
     let w = running(8).await;
     for i in 0..6 {
         let ics = w.nc.get("tasks", &format!("u{i}")).unwrap();
-        let ics = ics.replace("END:VTODO", "RRULE:FREQ=MONTHLY\r\nEND:VTODO");
+        let ics = ics.replace("END:VTODO", "RRULE:FREQ=HOURLY\r\nEND:VTODO");
         w.nc.put("tasks", &format!("u{i}"), &ics);
     }
     w.once().await;
@@ -1412,7 +1454,7 @@ async fn a_kept_to_do_that_no_longer_repeats_is_not_doubled() {
     let w = running(8).await;
     for i in 0..6 {
         let ics = w.nc.get("tasks", &format!("u{i}")).unwrap();
-        let ics = ics.replace("END:VTODO", "RRULE:FREQ=MONTHLY\r\nEND:VTODO");
+        let ics = ics.replace("END:VTODO", "RRULE:FREQ=HOURLY\r\nEND:VTODO");
         w.nc.put("tasks", &format!("u{i}"), &ics);
     }
     w.once().await;
@@ -1824,4 +1866,245 @@ async fn logs_and_problems_name_nothing_of_the_account_or_its_entries() {
         assert!(!log.contains(word), "{word} is in the log:\n{log}");
         assert!(!said.iter().any(|s| s.contains(word)), "{word}: {said:?}");
     }
+}
+
+/// The older version noted them as not synced, under the ETag they still have.
+#[tokio::test]
+async fn after_an_update_repeating_todos_wait_for_start() {
+    let w = running(1).await;
+    put_weekly(&w.nc, "r1", "Take out the bins");
+    let account = w.account().await;
+    let client = Client::new(&account).unwrap();
+    let etags = client.etags(&account.target).await.unwrap();
+    let href = w.nc.href("tasks", "r1").unwrap();
+    let old = crate::store::todo_links::Seen {
+        etag: etags.into_iter().find(|(h, _)| *h == href).unwrap().1,
+        href,
+        list: account.target.clone(),
+        why: Why::Repeats,
+        title: Some("Take out the bins".into()),
+    };
+    let store = &w.core.store;
+    store
+        .replace_todo_seen(&account.key(), &[old])
+        .await
+        .unwrap();
+    w.update().await;
+
+    w.once().await;
+    assert_eq!(w.waits().await, ["Take out the bins"]);
+    assert!(w.state().await.repeating.is_empty(), "engram can follow it");
+    let digest = w.state().await.digest;
+    for _ in 0..3 {
+        w.is_quiet("while it waits").await;
+        assert_eq!(w.state().await.digest, digest, "the same question");
+    }
+    assert_eq!((w.writes(), w.open().await), (0, 1));
+
+    w.answer(Answer::Start).await;
+    assert_eq!(open_in(&w.core).await, ["Errand 0", "Take out the bins"]);
+    assert!(w.waits().await.is_empty());
+    put_weekly(&w.nc, "r2", "Water the plants");
+    w.once().await;
+    assert_eq!(w.open().await, 3, "asked once and no more");
+    w.is_quiet("started").await;
+}
+
+#[tokio::test]
+async fn the_rest_goes_on_meanwhile() {
+    let w = World::waiting(3).await;
+    let kept = w.nc.get("tasks", "r1");
+    w.put("tasks", 7);
+    w.tick("u0");
+    w.nc.delete("tasks", "u1");
+    w.move_in_engram("u2").await;
+    remind(&w.core, "Pay rent").await;
+    w.once().await;
+    assert_eq!(open_in(&w.core).await, ["Errand 2", "Errand 7", "Pay rent"]);
+    assert!(
+        w.nc.get("tasks", "u2")
+            .unwrap()
+            .contains("20260901T080000Z")
+    );
+    assert_eq!(w.nc.uids("tasks").len(), 6);
+    assert_eq!(w.nc.get("tasks", "r1"), kept);
+    assert_eq!(w.waits().await.len(), 2);
+    assert_eq!(w.state().await.last_ok, Some(NOW));
+
+    // One that is gone there was never engram's to lose.
+    w.nc.delete("tasks", "r1");
+    w.once().await;
+    assert_eq!(w.waits().await, ["Water the plants"]);
+    assert_eq!(w.open().await, 3);
+}
+
+#[tokio::test]
+async fn a_new_connection_asks_once() {
+    for repeating in [true, false] {
+        let w = world().await;
+        w.put("tasks", 0);
+        if repeating {
+            put_weekly(&w.nc, "r1", "Take out the bins");
+        }
+        w.once().await;
+        assert_eq!(w.shown().await.added_here.len(), 1 + usize::from(repeating));
+        w.answer(Answer::Start).await;
+        assert!(w.waits().await.is_empty());
+        put_weekly(&w.nc, "r2", "Water the plants");
+        w.once().await;
+        assert!(w.waits().await.is_empty(), "repeating: {repeating}");
+        assert_eq!(w.open().await, 2 + usize::from(repeating));
+    }
+}
+
+#[tokio::test]
+async fn an_update_with_nothing_to_bring_in_never_asks() {
+    let w = running(1).await;
+    w.update().await;
+    // One entry that is listed and not returned may be a repeating one.
+    w.hide(false);
+    w.once().await;
+    assert!(!w.agreed().await, "not all was read");
+    w.unhide(false);
+    w.once().await;
+    assert!(w.waits().await.is_empty());
+    assert!(w.agreed().await);
+    put_weekly(&w.nc, "r1", "Take out the bins");
+    w.once().await;
+    assert_eq!((w.waits().await.len(), w.open().await), (0, 2));
+}
+
+#[tokio::test]
+async fn start_brings_in_only_the_repeating_todos_it_was_about() {
+    let w = World::waiting(1).await;
+    let digest = w.state().await.digest;
+    put_weekly(&w.nc, "r3", "Feed the cat");
+    w.answer_to(Answer::Start, "").await;
+    assert_eq!(w.waits().await.len(), 2, "of an older page");
+    // Unseen until the answer itself finds it.
+    w.put("tasks", 1);
+    w.answer_to(Answer::Start, &digest).await;
+    assert_eq!(w.waits().await.len(), 3, "shown again with the third");
+    assert_eq!(open_in(&w.core).await, errands(0..2), "the rest goes on");
+    // Those of another phase are no answer to this.
+    w.answer(Answer::DeleteThem).await;
+    w.answer(Answer::KeepAndRestore).await;
+    assert_eq!((w.waits().await.len(), w.open().await), (3, 2));
+    // One less is no news.
+    w.nc.delete("tasks", "r1");
+    w.answer(Answer::Start).await;
+    assert_eq!((w.waits().await.len(), w.open().await), (0, 4));
+    w.is_quiet("started").await;
+}
+
+/// What is asked for in between is answered by itself, and says nothing of repeating to-dos.
+#[tokio::test]
+async fn repeating_todos_still_wait_after_another_question() {
+    for a in [Answer::DeleteThem, Answer::KeepAndRestore] {
+        for phase in [Phase::Held, Phase::Review] {
+            let case = format!("{a:?} in {phase:?}");
+            let w = World::waiting(8).await;
+            w.delete(6, false).await;
+            if phase == Phase::Review {
+                let mut run = w.core.store.todo_run().await.unwrap();
+                run.phase = "review".into();
+                w.core.store.save_todo_run(&run).await.unwrap();
+            }
+            w.once().await;
+            assert_eq!(w.phase().await, phase, "{case}");
+            w.answer(a).await;
+            let left = if a == Answer::DeleteThem { 2 } else { 8 };
+            assert_eq!(w.open().await, left, "{case}");
+            assert_eq!(w.waits().await.len(), 2, "{case}");
+            w.answer(Answer::Start).await;
+            assert_eq!(w.open().await, left + 2, "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_question_outlasts_a_failure_a_pause_and_a_restore() {
+    let w = World::waiting(1).await;
+    let digest = w.state().await.digest;
+    let href = w.account().await.target;
+    w.nc.refuse(&href, 500);
+    w.once().await;
+    assert!(w.state().await.problem.is_some());
+    assert_eq!(w.state().await.digest, digest);
+    w.answer(Answer::Start).await;
+    assert_eq!((w.waits().await.len(), w.agreed().await), (2, false));
+    w.nc.accept(&href);
+
+    let mut account = w.account().await;
+    for paused in [true, false] {
+        account.paused = paused;
+        w.store_account(&account).await;
+        w.once().await;
+    }
+    assert_eq!(w.state().await.digest, digest);
+
+    // After a restore the whole list is shown, and its Start is about these too.
+    let mut run = w.core.store.todo_run().await.unwrap();
+    run.phase = "review".into();
+    w.core.store.save_todo_run(&run).await.unwrap();
+    w.once().await;
+    assert_eq!(w.shown().await.added_here.len(), 2);
+    w.answer(Answer::Start).await;
+    assert_eq!((w.waits().await.len(), w.open().await), (0, 3));
+}
+
+/// The only one is ticked on the BOOX calendar, which drops its rule, or deleted, before anybody
+/// answered.
+#[tokio::test]
+async fn a_question_that_lost_its_todos_is_no_consent() {
+    for ticked in [true, false] {
+        let w = running(1).await;
+        w.update().await;
+        put_weekly(&w.nc, "r1", "Take out the bins");
+        w.once().await;
+        assert_eq!(w.waits().await.len(), 1);
+        if ticked {
+            put(&w.nc, "tasks", "r1", "Take out the bins");
+            w.tick("r1");
+        } else {
+            w.nc.delete("tasks", "r1");
+        }
+        w.once().await;
+        w.once().await;
+        assert!(w.waits().await.is_empty(), "ticked: {ticked}");
+        assert!(!w.agreed().await, "ticked: {ticked}");
+        w.answer_to(Answer::Start, "").await;
+        assert!(!w.agreed().await, "there is nothing to say Start to");
+        // Clears what was shown, as a stored account does.
+        w.store_account(&w.account().await).await;
+        w.once().await;
+
+        put_weekly(&w.nc, "r2", "Water the plants");
+        w.once().await;
+        assert_eq!(w.waits().await, ["Water the plants"], "ticked: {ticked}");
+        assert_eq!(w.open().await, 1);
+        w.answer(Answer::Start).await;
+        assert_eq!((w.waits().await.len(), w.open().await), (0, 2));
+    }
+}
+
+/// Removed in engram, and given a rule there before the next pass.
+#[tokio::test]
+async fn a_removed_reminder_that_repeats_there_now_waits_too() {
+    let w = running(2).await;
+    w.update().await;
+    w.delete(1, true).await;
+    put_weekly(&w.nc, "u0", "Errand 0");
+    for _ in 0..2 {
+        w.once().await;
+        assert_eq!(w.waits().await, ["Errand 0"]);
+        assert_eq!(open_in(&w.core).await, ["Errand 1"]);
+        assert!(w.nc.get("tasks", "u0").is_some());
+    }
+    w.answer(Answer::Start).await;
+    assert_eq!(open_in(&w.core).await, errands(0..2));
+    assert!(w.waits().await.is_empty());
+    // One that comes back takes the series on in the pass after.
+    w.once().await;
+    w.is_quiet("started").await;
 }

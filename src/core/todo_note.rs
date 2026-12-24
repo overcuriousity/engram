@@ -40,6 +40,10 @@ impl Core {
         let text = text_of(&side.title, &side.description);
         let (title, _) = parts_of(&text);
         let now = self.clock.now();
+        let slot = link.series.as_ref().map(|s| s.slot);
+        let rule = link.series.as_ref().map(|s| s.rule.clone());
+        // A series has no date without a day, so the rule's stands in.
+        let due = side.due.or(slot);
         let link = self
             .store
             .insert_todo_note(
@@ -47,9 +51,11 @@ impl Core {
                     title: &title,
                     text: &text,
                     tz,
-                    due: side.due,
+                    due,
+                    rule: rule.as_deref(),
+                    slot: slot.filter(|slot| Some(*slot) != due),
                     // What is overdue on arrival is not news to the person who wrote it.
-                    notified_at: side.due.filter(|due| *due <= now).map(|_| now),
+                    notified_at: due.filter(|due| *due <= now).map(|_| now),
                 },
                 link,
             )
@@ -158,7 +164,7 @@ impl Core {
                 .store
                 .is_todo_note(&link.moment_id, artifact_id)
                 .await?
-            && self.store.count_moments_on(artifact_id).await? == 1)
+            && !self.store.has_moments_beside(link, artifact_id).await?)
     }
 
     /// All that is left to do for a to-do's note, whichever stage was asked for: nothing cuts,
@@ -197,6 +203,7 @@ mod tests {
     use crate::store::pairs::PairState;
     use crate::store::segments::SegmentState;
     use crate::store::todo_links::State;
+    use crate::store::todo_links::tests::only_link;
     use std::sync::Arc;
 
     const ACCOUNT: &str = "ada@https://cloud.example";
@@ -230,6 +237,7 @@ mod tests {
             dropped: None,
             refused: None,
             keep: false,
+            series: None,
         }
     }
 
@@ -584,6 +592,80 @@ mod tests {
         assert!(!core.remove_for_todo(&a).await.unwrap());
         assert!(note(&core, &b).await.in_results());
         assert!(moment(&core, &b).await.is_some());
+    }
+
+    async fn repeats(core: &Core, s: &Side, slot: i64) -> Link {
+        let mut l = unlinked("u1", s);
+        l.series = Some(crate::todo_sync::Series {
+            rule: "FREQ=WEEKLY".into(),
+            slot,
+            left: None,
+            lines: vec!["RRULE:FREQ=WEEKLY".into()],
+            ..Default::default()
+        });
+        core.note_from_todo(s, "Europe/Berlin", l).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_series_becomes_one_note_and_one_reminder() {
+        const WEEK: i64 = 7 * 86_400;
+        // As the rule has it, moved alone, and an entry with a start only.
+        for (due, at, slot) in [
+            (Some(LATER), LATER, None),
+            (Some(LATER + 60), LATER + 60, Some(LATER)),
+            (None, LATER, None),
+        ] {
+            let core = test_core().await;
+            let l = repeats(&core, &side("Water the plants", "", due), LATER).await;
+            drain(&core).await;
+            assert_eq!(only_link(&core).await, l);
+            assert_eq!(l.series.as_ref().unwrap().slot, LATER);
+            let c = corpus_of(&core, &l).await;
+            let notes = core.store.artifacts_for_corpus(&c.id).await.unwrap();
+            assert_eq!(notes.len(), 1);
+            let on_it = core.store.count_moments_on(&l.artifact_id).await.unwrap();
+            assert_eq!(on_it, 1);
+            let m = moment(&core, &l).await.unwrap();
+            assert_eq!(m.rule.as_deref(), Some("FREQ=WEEKLY"));
+            assert_eq!((m.at, m.slot, m.done_at), (Some(at), slot, None));
+            assert_eq!(m.series_id.as_ref(), Some(&m.id));
+
+            assert!(core.complete_moment(&m.id).await.unwrap());
+            let next = core.store.open_due_for_artifact(&l.artifact_id).await;
+            let next = next.unwrap().unwrap();
+            // Berlin's clocks do not change in that week.
+            assert_eq!(next.at, Some(LATER + WEEK), "counted from the rule's date");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_untouched_series_note_goes_to_trash_with_its_finished_dates() {
+        for added in [false, true] {
+            let core = test_core().await;
+            let s = side("Water the plants", "", Some(LATER));
+            let mut l = repeats(&core, &s, LATER).await;
+            drain(&core).await;
+            assert!(core.complete_moment(&l.moment_id).await.unwrap());
+            let next = core.store.open_due_for_artifact(&l.artifact_id).await;
+            l.moment_id = next.unwrap().unwrap().id;
+            core.store.save_todo_link(&l).await.unwrap();
+            if added {
+                let own = NewMoment {
+                    artifact_id: l.artifact_id.clone(),
+                    kind: Kind::Due,
+                    at: Some(LATER + 5),
+                    tz: "UTC".into(),
+                    rule: None,
+                    source: Source::Set,
+                    span: None,
+                    series_id: None,
+                };
+                core.store.insert_moment(&own).await.unwrap();
+            }
+            assert_eq!(core.remove_for_todo(&l).await.unwrap(), !added);
+            let trashed = note(&core, &l).await.status == ArtifactStatus::Trashed;
+            assert_eq!(trashed, !added, "a reminder of the person's own keeps it");
+        }
     }
 
     #[tokio::test]

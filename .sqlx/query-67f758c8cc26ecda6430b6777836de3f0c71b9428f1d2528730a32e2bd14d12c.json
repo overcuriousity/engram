@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) FROM moments o JOIN moments d ON d.series_id = o.series_id\n           JOIN todo_links l ON l.moment_id = o.id\n          WHERE d.id = ?1 AND o.kind = 'due' AND o.done_at IS NULL\n            AND COALESCE(o.slot, o.moved_from, o.at) > COALESCE(d.slot, d.at)\n            AND l.account = COALESCE(?2, l.account)",
+  "describe": {
+    "columns": [
+      {
+        "name": "COUNT(*)",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "67f758c8cc26ecda6430b6777836de3f0c71b9428f1d2528730a32e2bd14d12c"
+}

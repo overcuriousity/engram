@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM moments\n              WHERE id = ?1 AND source = 'armed' AND done_at IS NULL AND moved_at IS NULL\n                AND snoozed_until IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "09e126bdfbf1171287867386e79e87bf29ce12e4219959c67d09652570d69537"
+}

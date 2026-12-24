@@ -1,25 +1,30 @@
 use crate::error::{Error, Result};
 use htmd::element_handler::Handlers;
+use htmd::node::Node;
 use htmd::{Element, HtmlToMarkdown};
 use std::sync::LazyLock;
 
 /// Built once: the handler table is fixed and `HtmlToMarkdown` is `Send + Sync`.
 static CONVERTER: LazyLock<HtmlToMarkdown> = LazyLock::new(|| {
     HtmlToMarkdown::builder()
-        .add_handler(vec!["a"], |handlers: &dyn Handlers, el: Element| {
+        .add_handler(vec!["a"], |handlers: &dyn Handlers, el: &Element| {
             // An in-page link means nothing in a corpus: an empty anchor is nothing, an in-page one
             // is its text, and a heading's back-link (man7's `[top]`) is nothing too.
-            let href = el
-                .attrs
-                .iter()
-                .find(|a| a.name.local.as_ref() == "href")
-                .map(|a| a.value.as_ref());
-            let content = handlers.walk_children(el.node);
+            let href = el.node.attr("href");
+            let content = handlers.walk_children(el.node, el.context);
             if content.content.trim().is_empty() {
                 return None;
             }
-            if !href.is_some_and(|h| h.starts_with('#')) {
-                return handlers.fallback(el);
+            if !href.as_ref().is_some_and(|h| h.starts_with('#')) {
+                // A linked card is a heading and text in one link: htmd writes its line ends as
+                // `&#10;` and drops the heading's mark.
+                return match href {
+                    Some(href) if content.content.contains('\n') => {
+                        let text = content.content.trim();
+                        Some(format!("[{text}]({})", destination(&href)).into())
+                    }
+                    _ => handlers.fallback(el),
+                };
             }
             if is_back_link(el.node) {
                 return None;
@@ -28,89 +33,98 @@ static CONVERTER: LazyLock<HtmlToMarkdown> = LazyLock::new(|| {
         })
         .add_handler(
             vec!["b", "strong", "i", "em"],
-            |handlers: &dyn Handlers, el: Element| {
+            |handlers: &dyn Handlers, el: &Element| {
                 // A `<pre>` becomes a literal code block, where htmd's `**` for `<b>` would show as
                 // asterisks.
                 match has_ancestor(el.node, "pre") {
-                    true => Some(handlers.walk_children(el.node)),
+                    true => Some(handlers.walk_children(el.node, el.context)),
                     false => handlers.fallback(el),
                 }
             },
         )
-        .add_handler(vec!["img"], |_: &dyn Handlers, el: Element| {
+        .add_handler(vec!["img"], |_: &dyn Handlers, el: &Element| {
             // Wikipedia equations are images whose alt is the TeX; an empty alt is a spacer or
             // pixel and is dropped.
-            el.attrs
-                .iter()
-                .find(|a| a.name.local.as_ref() == "alt")
-                .map(|a| a.value.trim())
-                .filter(|alt| !alt.is_empty())
-                .map(|alt| escape_alt(alt).into())
+            let alt = el.node.attr("alt")?;
+            let alt = alt.trim();
+            (!alt.is_empty()).then(|| escape_alt(&show_kept(alt)).into())
         })
         .build()
 });
 
-/// `parent` is a `Cell` of a weak handle, so it is taken and put back rather than borrowed.
-fn parent_of(node: &std::rc::Rc<htmd::Node>) -> Option<std::rc::Rc<htmd::Node>> {
-    let parent = node.parent.take();
-    node.parent.set(parent.clone());
-    parent.and_then(|w| w.upgrade())
-}
-
-fn tag_of(node: &std::rc::Rc<htmd::Node>) -> Option<String> {
-    match &node.data {
-        markup5ever_rcdom::NodeData::Element { name, .. } => Some(name.local.to_string()),
-        _ => None,
+/// A link's address in angle brackets where a space or a parenthesis would end it.
+fn destination(href: &str) -> String {
+    match href.contains([' ', '(', ')', '<', '>']) {
+        true => format!("<{}>", href.replace('<', "%3C").replace('>', "%3E")),
+        false => href.to_owned(),
     }
 }
 
-fn has_ancestor(node: &std::rc::Rc<htmd::Node>, tag: &str) -> bool {
-    let mut cur = parent_of(node);
-    while let Some(n) = cur {
-        if tag_of(&n).as_deref() == Some(tag) {
-            return true;
-        }
-        cur = parent_of(&n);
+/// htmd puts a backslash before each of these, which spoils addresses, prices and the formulas a page
+/// writes between `$`. Each has a stand-in during the conversion: no characters, so no page has them.
+const KEPT: [(&str, &str); 3] = [("&amp;", "\u{FDD0}"), ("$", "\u{FDD1}"), ("~", "\u{FDD2}")];
+
+fn hide_kept(html: &str) -> String {
+    let [(amp, hidden), rest @ ..] = KEPT;
+    let mut parts = html.split(amp);
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        // An `&` that would read as an entity needs its backslash.
+        let len = part
+            .find(|c: char| c != '#' && !c.is_ascii_alphanumeric())
+            .unwrap_or(0);
+        let is_entity = len > 0 && part[len..].starts_with(';');
+        out.push_str(if is_entity { amp } else { hidden });
+        out.push_str(part);
     }
-    false
+    // Three of them open a code block, so a page with that keeps its backslashes.
+    let has_fence = out.contains("~~~");
+    let hides = |(char, _): &&(&str, &str)| *char != "~" || !has_fence;
+    rest.iter()
+        .filter(hides)
+        .fold(out, |s, (char, hidden)| s.replace(char, hidden))
+}
+
+fn show_kept(md: &str) -> String {
+    let [(_, amp), rest @ ..] = KEPT;
+    rest.iter().fold(md.replace(amp, "&"), |s, (char, hidden)| {
+        s.replace(hidden, char)
+    })
+}
+
+fn has_ancestor(node: &Node, tag: &str) -> bool {
+    std::iter::successors(node.parent(), Node::parent).any(|n| n.tag_name() == Some(tag))
 }
 
 /// Inside a heading, after its text, nothing after it, and written like one (`[top]`, `top`, an
 /// arrow); never numbered, since a bracketed number is a citation.
-fn is_back_link(node: &std::rc::Rc<htmd::Node>) -> bool {
-    use markup5ever_rcdom::NodeData;
-    let Some(parent) = parent_of(node) else {
+fn is_back_link(node: &Node) -> bool {
+    let Some(parent) = node.parent() else {
         return false;
     };
     let heading = matches!(
-        tag_of(&parent).as_deref(),
+        parent.tag_name(),
         Some("h1" | "h2" | "h3" | "h4" | "h5" | "h6")
     );
     if !heading {
         return false;
     }
-    fn has_text(node: &std::rc::Rc<htmd::Node>) -> bool {
-        match &node.data {
-            NodeData::Text { contents } => !contents.borrow().trim().is_empty(),
-            _ => node.children.borrow().iter().any(has_text),
+    fn has_text(node: &Node) -> bool {
+        match node.text() {
+            Some(text) => !text.trim().is_empty(),
+            None => node.children().iter().any(|c| has_text(&c)),
         }
     }
-    fn text_of(node: &std::rc::Rc<htmd::Node>) -> String {
-        match &node.data {
-            NodeData::Text { contents } => contents.borrow().to_string(),
-            _ => node.children.borrow().iter().map(text_of).collect(),
+    fn text_of(node: &Node) -> String {
+        match node.text() {
+            Some(text) => text.to_string(),
+            None => node.children().iter().map(|c| text_of(&c)).collect(),
         }
     }
-    let children = parent.children.borrow();
-    let after_text = children
-        .iter()
-        .skip_while(|c| !std::rc::Rc::ptr_eq(c, node))
-        .skip(1)
-        .any(has_text);
-    let before_text = children
-        .iter()
-        .take_while(|c| !std::rc::Rc::ptr_eq(c, node))
-        .any(has_text);
+    let after_text =
+        std::iter::successors(node.next_sibling(), Node::next_sibling).any(|c| has_text(&c));
+    let before_text =
+        std::iter::successors(node.prev_sibling(), Node::prev_sibling).any(|c| has_text(&c));
     // Text before it and none after it: a back-link ends a heading.
     if !before_text || after_text {
         return false;
@@ -288,9 +302,9 @@ pub fn html_to_document(
     };
 
     let converted = CONVERTER
-        .convert(&content)
+        .convert(&*hide_kept(&content))
         .map_err(|e| Error::Validation(format!("could not read the page: {e}")))?;
-    let markdown = setext_to_atx(&converted).trim().to_string();
+    let markdown = setext_to_atx(&show_kept(&converted)).trim().to_string();
 
     // An empty extraction is refused even for a selection, which is exempt from the floor.
     if markdown.is_empty() {
@@ -457,6 +471,46 @@ mod tests {
             "{:?}",
             doc.title
         );
+    }
+
+    #[test]
+    fn a_linked_card_keeps_its_heading_and_its_lines() {
+        let card = r#"<div><a href="/b?x=1&amp;y=(2)"><div><h3>Card</h3><p>Its text.</p></div></a></div>
+            <h2><a href="/c"><div>Whole</div></a></h2>"#;
+        let page = ARTICLE.replace("<h2>Read-only first</h2>", card);
+        let md = html_to_markdown(&page, None, 1).unwrap();
+        assert!(
+            md.contains("### Card\n\nIts text.](</b?x=1&y=(2)>)"),
+            "{md}"
+        );
+        assert!(md.contains("## [Whole](/c)"), "{md}");
+        assert!(!md.contains("&#10;"), "{md}");
+    }
+
+    #[test]
+    fn what_a_page_writes_with_these_signs_stays() {
+        let page = ARTICLE.replace(
+            "<h2>Read-only first</h2>",
+            r#"<p>R&amp;D, A &amp; B, <a href="https://x.test/?a=1&amp;b=2">both</a>, and the
+               price of $5, ~30 km, $E = mc^2$ and the source text &amp;lt;b&amp;gt; with <code>a \&amp; b &amp;&amp; c</code>.</p>"#,
+        );
+        let md = html_to_markdown(&page, None, 1).unwrap();
+        for want in [
+            "R&D, A & B, [both](https://x.test/?a=1&b=2)",
+            "$5, ~30 km, $E = mc^2$",
+            r"\&lt;b\&gt;",
+            r"`a \& b && c`",
+        ] {
+            assert!(md.contains(want), "{want}: {md}");
+        }
+    }
+
+    #[test]
+    fn a_line_of_tildes_opens_no_code_block() {
+        let page = ARTICLE.replace("<h2>Read-only first</h2>", "<p>~~~</p><p>about ~5</p>");
+        let md = html_to_markdown(&page, None, 1).unwrap();
+        assert!(md.contains(r"\~"), "{md}");
+        assert!(!md.lines().any(|l| l.starts_with("~~~")), "{md}");
     }
 
     #[test]

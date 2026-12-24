@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE moments SET label = (SELECT label FROM moments WHERE id = ?)\n          WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "656f6e71b4b228af20b9c309c4fb77ca3039f095dca5b598b3f7f642c3dbc142"
+}

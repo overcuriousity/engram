@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\" FROM moments\n                WHERE id = (SELECT n.id FROM moments n JOIN moments d ON d.series_id = n.series_id\n                             WHERE d.id = ?1 AND d.done_at IS NOT NULL AND n.kind = 'due'\n                               AND (n.created_at, n.id) > (d.created_at, d.id)\n                             ORDER BY n.created_at, n.id LIMIT 1)\n                  AND artifact_id = (SELECT artifact_id FROM moments WHERE id = ?1)\n                  AND label IS (SELECT label FROM moments WHERE id = ?1)\n                  AND source = 'armed' AND done_at IS NULL AND moved_at IS NULL\n                  AND snoozed_until IS NULL\n                  AND (notified_at IS NULL\n                       OR EXISTS (SELECT 1 FROM todo_links l JOIN moments r ON r.id = l.moment_id\n                                   WHERE r.series_id = moments.series_id\n                                     AND l.series IS NOT NULL AND l.dropped IS NULL))",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "moments",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "a03d4396f2c61391a6c2f339a71a18adb50335b7d7077e1e274fd3b603e573af"
+}

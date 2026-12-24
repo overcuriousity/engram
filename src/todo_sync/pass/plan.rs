@@ -1,11 +1,12 @@
 //! What a pass is going to do, read from both sides. Nothing is written but what the page lists as
-//! not synced.
+//! not synced, and which of its rows a series stands at in engram.
 
 use std::collections::{HashMap, HashSet};
 
 use chrono_tz::Tz;
 
 use super::local::{Local, unstored};
+use super::turn::{Act, Ask, Known, Theirs, Turn, judge, ours_at};
 use super::{Entry, Export, Import, Pair, Plan, Settings, Step, Twin, Unplaced, home_zone};
 use crate::core::Core;
 use crate::core::moments::default_zone_name;
@@ -15,7 +16,7 @@ use crate::store::todo_links::{Link, Seen, State, Why};
 use crate::todo_sync::client::Client;
 use crate::todo_sync::ical::{self, Change, Todo};
 use crate::todo_sync::merge::{Here, PairRules, There, Verdict, come_back, merge};
-use crate::todo_sync::{Side, TodoError};
+use crate::todo_sync::{Series, Side, TodoError};
 
 /// An entry of a ticked list.
 struct Found {
@@ -201,12 +202,16 @@ struct Planner<'a> {
     steps: Vec<Step>,
     unplaced: Vec<Unplaced>,
     seen: Vec<Seen>,
+    /// The series, by engram's name for them, that a to-do has taken over: no date of theirs goes
+    /// out by itself.
+    claimed: HashSet<String>,
 }
 
 pub async fn plan(core: &Core, client: &Client, s: &Settings<'_>) -> Result<Plan, TodoError> {
     let account = s.account.key();
     let tz = home_zone(core);
     let known = core.store.todo_seen(&account).await?;
+    core.store.follow_open_dates().await?;
     let mut locals = Vec::new();
     for link in core.store.todo_links(&account).await? {
         locals.push(Local::read(core, link).await?);
@@ -223,6 +228,7 @@ pub async fn plan(core: &Core, client: &Client, s: &Settings<'_>) -> Result<Plan
         steps: Vec::new(),
         unplaced: Vec::new(),
         seen: Vec::new(),
+        claimed: HashSet::new(),
     };
     for (local, at) in locals.iter().zip(&at) {
         let steps = p.steps.len();
@@ -257,8 +263,10 @@ pub async fn plan(core: &Core, client: &Client, s: &Settings<'_>) -> Result<Plan
         core.store.replace_todo_seen(&p.account, &p.seen).await?;
     }
     let open = |l: &&Local| l.link.state == State::Linked && !l.link.base.done && !l.link.keep;
+    let is_unread = |e: &Found| matches!(e.content, Content::Unanswered);
     Ok(Plan {
         steps: p.steps,
+        is_partial: !remote.missing.is_empty() || remote.entries.iter().any(is_unread),
         unplaced: p.unplaced,
         linked_open: locals.iter().filter(open).count(),
         known_missing: remote.missing.clone(),
@@ -378,7 +386,7 @@ fn adopt(
             .is_some_and(|s| s.why == Why::Twice);
         let ours = match (locals[i].link.state, locals[i].here(None)) {
             (State::Removed, _) if todo.repeats => false,
-            (State::Removed, Some(Here::Removed)) => !todo.side.done && !copy,
+            (State::Removed, Some(Here::Removed)) => !todo.is_closed() && !copy,
             (State::Removed, Some(Here::Hidden)) => !copy,
             _ => true,
         };
@@ -473,8 +481,35 @@ impl Planner<'_> {
                             side: link.base.clone(),
                             tz: None,
                             ics: None,
+                            series: link.series.clone(),
+                            closed_early: false,
+                            drops_rules: false,
+                            is_owed: link.refused.is_some()
+                                && link.series.as_ref().is_some_and(|s| s.owed),
+                            done_at: None,
                         };
                         (there_of(&known.side), Some(known))
+                    }
+                    Content::Todo(todo, ics)
+                        if todo.repeats
+                            && link
+                                .series
+                                .as_ref()
+                                .is_some_and(|s| ical::has_rule_of(ics, s)) =>
+                    {
+                        // Only its dates left the rule: nobody ended this pair.
+                        let now = self.core.clock.now();
+                        let known = link.series.as_ref();
+                        let refit = known.and_then(|s| ical::refit(ics, s, self.tz, now));
+                        let Some((new, todo)) = refit else {
+                            self.note_seen(e, Why::Repeats, Some(&todo.side.title));
+                            return Ok(());
+                        };
+                        let entry = Entry {
+                            is_owed: true,
+                            ..fetched(e, &todo, &new)
+                        };
+                        (there_of(&todo.side), Some(entry))
                     }
                     Content::Todo(todo, ics) => {
                         if todo.repeats {
@@ -555,13 +590,19 @@ impl Planner<'_> {
 
     /// `None` where Nextcloud would refuse the same again.
     fn judge(
-        &self,
+        &mut self,
         local: Local,
         mut link: Link,
         here: Here,
         there: There,
         entry: Option<Entry>,
     ) -> Option<Pair> {
+        let entry = match entry {
+            Some(e) if there != There::Repeats && (link.series.is_some() || e.series.is_some()) => {
+                return self.judge_series(local, link, here, e);
+            }
+            entry => entry,
+        };
         let rules = PairRules {
             made_there: link.made_there && (local.is_own() || local.moment.is_none()),
         };
@@ -602,7 +643,163 @@ impl Planner<'_> {
             repeats: there == There::Repeats,
             there: entry,
             local,
+            turn: None,
         })
+    }
+
+    /// `judge` for a to-do that repeats: the open date first, then the texts as for any pair.
+    /// `None` also where there is nothing to do or to note.
+    fn judge_series(&mut self, local: Local, link: Link, here: Here, entry: Entry) -> Option<Pair> {
+        let rules = PairRules {
+            made_there: link.made_there && (local.is_own() || local.moment.is_none()),
+        };
+        let stored = &local.link;
+        let is_known = stored.etag.as_ref() == Some(&entry.etag);
+        let is_closed = entry.side.done || entry.closed_early;
+        // What a person would call the same series, whatever date it is at.
+        let is_same_rule = match (&stored.series, &entry.series) {
+            (Some(old), Some(now)) => {
+                ical::is_same_rule(&old.rule, &now.rule)
+                    && ical::count_of(old) == ical::count_of(now)
+            }
+            (Some(_), None) => entry.drops_rules,
+            (None, _) => false,
+        };
+        let pair = |local, link, here, there, verdict, turn: Option<Turn>| Pair {
+            link,
+            verdict,
+            here,
+            repeats: false,
+            there: Some(there),
+            local,
+            turn: turn.map(Box::new),
+        };
+        let h = match &here {
+            Here::Hidden if entry.is_owed => return None,
+            Here::Hidden => {
+                // Compared once the note shows again; until then only its place is noted.
+                let is_same = is_same_rule && entry.series.is_some() && !entry.closed_early;
+                let is_noted = is_known && link == *stored;
+                return (is_same && entry.side == stored.base && !is_noted)
+                    .then(|| pair(local, link, here, entry, Verdict::Same, None));
+            }
+            // One date was ticked there and the rest removed here: both have ended.
+            Here::Removed if is_closed => {
+                return Some(pair(local, link, here, entry, Verdict::Forget, None));
+            }
+            Here::Removed => {
+                let is_back = stored.state == State::Removed;
+                let there = There::Open(entry.side.clone());
+                let verdict = match is_same_rule && !is_back {
+                    true => merge(&link.base, &here, &there, rules),
+                    false => come_back(&entry.side, rules),
+                };
+                let is_refused = is_known && link.refused.as_ref() == Some(&link.base);
+                if verdict == Verdict::RemoveThere && is_refused {
+                    return None;
+                }
+                return Some(pair(local, link, here, entry, verdict, None));
+            }
+            Here::Open(h) | Here::Done(h) => h,
+        };
+
+        let mut turn = self.turn_of(&local, &entry)?;
+        if entry.is_owed && !turn.asks() && turn.series.is_some() {
+            turn.ask = Ask::CatchUp;
+        }
+        // Without the date and the done mark, which the turn settles.
+        let texts = |s: &Side| Side {
+            title: s.title.clone(),
+            description: s.description.clone(),
+            ..Side::default()
+        };
+        let (base, h, t) = (texts(&link.base), texts(h), texts(&entry.side));
+        let merged = merge(&base, &Here::Open(h), &There::Open(t), rules);
+        let (to_here, to_there, text) = match merged {
+            Verdict::Write { here, there, base } => (here, there, base),
+            _ => (Change::default(), Change::default(), base),
+        };
+        let base = Side {
+            due: turn.due,
+            all_day: turn.all_day,
+            done: turn.over,
+            ..text
+        };
+        if let Some(series) = &mut turn.series {
+            series.row = match turn.act {
+                Act::TakeBack => local.last_finished().map(str::to_owned),
+                _ => Some(link.moment_id.clone()),
+            };
+        }
+        let is_sent = turn.asks() || to_there != Change::default();
+        let is_owed_here = turn.act != Act::Keep
+            || to_here != Change::default()
+            || (!turn.asks() && local.is_misplaced(turn.series.as_ref(), turn.due, local.home));
+        if is_sent && !is_owed_here && is_known && link.refused.as_ref() == Some(&base) {
+            let asked = stored.series.as_ref().and_then(|s| s.asked.as_ref());
+            let rule = turn.rule.as_ref().map(|r| r.clone().unwrap_or_default());
+            if rule.is_none() || rule.as_ref() == asked {
+                return None;
+            }
+        }
+        let mut link = link;
+        if !is_sent && !is_owed_here {
+            link.series.clone_from(&turn.series);
+            link.refused = None;
+            if is_known && base == link.base && link == *stored && stored.edited == 0 {
+                return None;
+            }
+        }
+        let verdict = Verdict::Write {
+            here: to_here,
+            there: to_there,
+            base,
+        };
+        Some(pair(local, link, here, entry, verdict, Some(turn)))
+    }
+
+    /// Where the series is to stand on both sides. `None` where that cannot be said: the pair waits.
+    fn turn_of(&mut self, local: &Local, entry: &Entry) -> Option<Turn> {
+        let link = &local.link;
+        let theirs = Theirs {
+            side: &entry.side,
+            series: entry.series.as_ref(),
+            closed_early: entry.closed_early,
+            drops_rules: entry.drops_rules,
+            done_at: entry.done_at,
+        };
+        let series = link.series.as_ref().or(entry.series.as_ref())?;
+        let ours = local.ours(series)?;
+        let is_new = link.series.is_none();
+        if is_new && let Some(m) = &local.moment {
+            self.claimed
+                .insert(m.series_id.clone().unwrap_or_else(|| m.id.clone()));
+            // Ticked here before it repeated: first the link takes the series on, and with it the
+            // date engram may have armed. The next pass finds that date ticked.
+            if m.done_at.is_some() && !link.base.done && !entry.side.done {
+                let mut series = series.clone();
+                // Its own rule is from before, and no change of this one.
+                series.asked = Some(m.rule.clone().unwrap_or_default());
+                return Some(Turn {
+                    series: Some(series.clone()),
+                    due: entry.side.due,
+                    all_day: entry.side.all_day,
+                    over: false,
+                    act: Act::Keep,
+                    ask: Ask::Nothing,
+                    rule: None,
+                    seen: series,
+                });
+            }
+        }
+        let known = Known {
+            series,
+            base: &link.base,
+            is_new,
+        };
+        let now = self.core.clock.now();
+        judge(&known, &ours, &theirs, now, self.tz)
+            .filter(|t| t.act != Act::Arm || !local.is_next_linked)
     }
 
     /// A link with no to-do: one never known to be written, or one whose to-do was deleted.
@@ -647,6 +844,7 @@ impl Planner<'_> {
                 here,
                 there: None,
                 repeats: false,
+                turn: None,
             }));
         }
     }
@@ -695,6 +893,7 @@ impl Planner<'_> {
             let n = n.map_or(0, |(_, n)| n + 1);
             link.uid = format!("engram-{}-{n}", link.moment_id);
         }
+        link.series = self.series_again(&local);
         link.state = State::New;
         link.list = list;
         link.href = String::new();
@@ -714,6 +913,23 @@ impl Planner<'_> {
         }));
     }
 
+    /// The series of a to-do that goes out anew, at engram's open date. `None` where it does not
+    /// repeat any more: what only engram repeats goes out one date at a time.
+    fn series_again(&self, local: &Local) -> Option<Series> {
+        let known = local.link.series.as_ref()?;
+        let ours = local.ours(known)?;
+        let row = ours.open.as_ref()?;
+        let rule = row.rule.as_ref()?;
+        let (mut at, _) = ours_at(known, local.link.base.due, &ours, self.tz)?;
+        if !ical::is_same_rule(rule, &at.rule) {
+            (at.rule, at.left) = ical::without_count(rule);
+            at.slot = row.date.unwrap_or(at.slot);
+        }
+        at.row = Some(local.link.moment_id.clone());
+        at.asked = None;
+        Some(at)
+    }
+
     /// Every open reminder no link names.
     async fn candidates(&self, locals: &[Local]) -> Result<Vec<Candidate>, TodoError> {
         let linked: HashSet<&str> = locals.iter().map(|l| l.link.moment_id.as_str()).collect();
@@ -721,7 +937,11 @@ impl Planner<'_> {
         // Of the finished ones, none.
         for row in self.core.store.calendar_rows(i64::MAX).await? {
             let m = row.moment;
-            if m.kind != Kind::Due || linked.contains(m.id.as_str()) {
+            let is_claimed = m
+                .series_id
+                .as_ref()
+                .is_some_and(|s| self.claimed.contains(s));
+            if m.kind != Kind::Due || linked.contains(m.id.as_str()) || is_claimed {
                 continue;
             }
             let uid = format!("engram-{}-0", m.id);
@@ -765,7 +985,7 @@ impl Planner<'_> {
             }
             // Its pair ended with it, and it may still be opened again.
             let ended = |l: &Local| l.link.uid == todo.uid && l.link.state == State::Removed;
-            if todo.side.done && locals.iter().any(ended) {
+            if todo.is_closed() && locals.iter().any(ended) {
                 self.note_seen(e, Why::Done, None);
                 continue;
             }
@@ -779,7 +999,7 @@ impl Planner<'_> {
                 None => None,
             };
             let named = same.is_some();
-            if !named && todo.side.done {
+            if !named && todo.is_closed() {
                 self.note_seen(e, Why::Done, None);
                 continue;
             }
@@ -791,7 +1011,7 @@ impl Planner<'_> {
             same = same.or_else(|| {
                 candidates
                     .iter()
-                    .position(|c| self.are_equal(&c.side, &todo.side))
+                    .position(|c| self.are_equal(&c.side, &todo.side) && is_like(&c.local, todo))
             });
             let entry = fetched(e, todo, ics);
             match same {
@@ -806,6 +1026,7 @@ impl Planner<'_> {
                     link.etag = Some(entry.etag);
                     link.state = State::Linked;
                     link.base = entry.side;
+                    link.series = entry.series;
                     let tz = entry
                         .tz
                         .unwrap_or_else(|| default_zone_name(&self.core.time.default_tz));
@@ -890,7 +1111,25 @@ fn fetched(e: &Found, todo: &Todo, ics: &str) -> Entry {
         side: todo.side.clone(),
         tz: todo.tz.clone(),
         ics: Some(ics.to_owned()),
+        series: todo.series.clone(),
+        closed_early: todo.closed_early,
+        drops_rules: todo.drops_rules,
+        is_owed: todo.is_behind,
+        done_at: todo.done_at,
     }
+}
+
+/// A to-do that repeats is only like a reminder that does so by the same rule. One that does not
+/// may be the open date of what engram repeats by itself.
+fn is_like(local: &Local, todo: &Todo) -> bool {
+    let Some(series) = &todo.series else {
+        return true;
+    };
+    let rule = local.moment.as_ref().and_then(|m| m.rule.as_deref());
+    let rule = rule.map(ical::without_count);
+    rule.is_some_and(|(rule, count)| {
+        ical::is_same_rule(&rule, &series.rule) && count == series.left
+    })
 }
 
 /// A repeating reminder cannot lose its date, so Nextcloud gets it back.

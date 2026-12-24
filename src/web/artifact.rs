@@ -1761,6 +1761,7 @@ mod tests {
             dropped: None,
             refused: None,
             keep: false,
+            series: None,
         };
         let l = core.note_from_todo(&side, "UTC", link).await.unwrap();
         let uri = format!("/ui/artifacts/{}", l.artifact_id);

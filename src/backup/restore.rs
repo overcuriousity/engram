@@ -1200,6 +1200,36 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_backup_brings_the_series_back() {
+        const SERIES: &str =
+            r#"{"rule":"FREQ=DAILY","slot":5,"left":4,"lines":["RRULE:FREQ=DAILY;COUNT=4"]}"#;
+        let base = backed_up_after(
+            r#"INSERT INTO todo_links (uid, account, moment_id, artifact_id, list, href, state,
+                                       made_there, base, series)
+                    VALUES ('u', 'ada', 'm', 'a', '/l/', '/l/u.ics', 'linked', 1, '{}',
+                            '{"rule":"FREQ=DAILY","slot":5,"left":4,"lines":["RRULE:FREQ=DAILY;COUNT=4"]}');
+               INSERT INTO todo_sync (id, phase, series_ok) VALUES (1, 'running', 1)"#,
+        )
+        .await;
+        wipe(&base);
+        let out = run(&base, &RestoreOpts::default()).await;
+        assert_eq!(out.exit_code(), 0, "{out}");
+        for i in 0..2 {
+            let mut db = SqliteConnectOptions::new()
+                .filename(base.db(i))
+                .connect()
+                .await
+                .unwrap();
+            let got = sqlx::query!("SELECT l.series, s.series_ok FROM todo_links l, todo_sync s")
+                .fetch_one(&mut db)
+                .await
+                .unwrap();
+            db.close().await.unwrap();
+            assert_eq!((got.series.as_deref(), got.series_ok), (Some(SERIES), 1));
+        }
+    }
+
+    #[tokio::test]
     async fn a_per_tenant_restore_leaves_the_other_tenants_sync_running() {
         let base = backed_up_after("INSERT INTO todo_sync (id, phase) VALUES (1, 'running')").await;
         let opts = RestoreOpts {

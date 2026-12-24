@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE moments\n                SET notified_at = ?1, slot = ?2, moved_from = ?2,\n                    moved_at = CASE WHEN ?2 IS NOT NULL THEN ?3 END\n              WHERE id = ?4",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "dc33e953921a6229a6c506c5d8ea6ac18a3d7d6876f5c586c30b4eba2afac985"
+}

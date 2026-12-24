@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) FROM moments m\n                  WHERE m.id = ?1\n                    AND NOT EXISTS (SELECT 1 FROM todo_links l\n                                      JOIN todo_links own ON own.account = l.account\n                                     WHERE l.moment_id = ?2 AND own.moment_id = ?1)",
+  "describe": {
+    "columns": [
+      {
+        "name": "COUNT(*)",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "22fe37add7b63115a99b8314748d8fffc8071d444250a2d24eefdd6a04be307b"
+}

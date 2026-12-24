@@ -300,12 +300,15 @@ pub fn default_zone_name(configured: &str) -> String {
     configured.to_string()
 }
 
-/// The RRULE subset: FREQ, INTERVAL, BYDAY, BYMONTHDAY, and UNTIL or COUNT.
+/// The RRULE subset: FREQ, INTERVAL, BYDAY (with ordinals under MONTHLY), BYMONTHDAY, and UNTIL or
+/// COUNT.
 #[derive(Debug)]
 struct Rule {
     freq: Freq,
     interval: u32,
     by_day: Vec<Weekday>,
+    /// `2TU` is the second Tuesday of the month, `-1FR` its last Friday.
+    by_ordinal: Vec<(i8, Weekday)>,
     by_month_day: Option<u32>,
     until: Option<Until>,
     count: Option<u32>,
@@ -335,11 +338,39 @@ enum Freq {
     Yearly,
 }
 
+fn weekday_of(code: &str) -> Option<Weekday> {
+    Some(match code {
+        "MO" => Weekday::Mon,
+        "TU" => Weekday::Tue,
+        "WE" => Weekday::Wed,
+        "TH" => Weekday::Thu,
+        "FR" => Weekday::Fri,
+        "SA" => Weekday::Sat,
+        "SU" => Weekday::Sun,
+        _ => return None,
+    })
+}
+
+/// `2TU` as its number and its day; no month has a sixth of any weekday.
+fn ordinal_of(day: &str) -> Option<(i8, Weekday)> {
+    let (n, code) = day.split_at_checked(day.len().checked_sub(2)?)?;
+    let n = n.parse::<i8>().ok()?;
+    ((1..=5).contains(&n) || (-5..=-1).contains(&n)).then_some((n, weekday_of(code)?))
+}
+
+fn is_ordinal(date: NaiveDate, n: i8, day: Weekday) -> bool {
+    let before = date.day0() / 7 + 1;
+    let after = (date.num_days_in_month() as u32 - date.day()) / 7 + 1;
+    let place = if n > 0 { before } else { after };
+    date.weekday() == day && place == n.unsigned_abs() as u32
+}
+
 fn parse_rule(rule: &str) -> Result<Rule, String> {
     let mut r = Rule {
         freq: Freq::Daily,
         interval: 1,
         by_day: vec![],
+        by_ordinal: vec![],
         by_month_day: None,
         until: None,
         count: None,
@@ -370,20 +401,18 @@ fn parse_rule(rule: &str) -> Result<Rule, String> {
             "BYDAY" => {
                 // Deduped, which also bounds it: `next_after` scans `BYDAY` once per day walked.
                 for d in v.split(',') {
-                    let day = match d {
-                        "MO" => Weekday::Mon,
-                        "TU" => Weekday::Tue,
-                        "WE" => Weekday::Wed,
-                        "TH" => Weekday::Thu,
-                        "FR" => Weekday::Fri,
-                        "SA" => Weekday::Sat,
-                        "SU" => Weekday::Sun,
-                        other => {
-                            return Err(format!("BYDAY={other}: weekday codes only, no ordinals"));
+                    if let Some(day) = weekday_of(d) {
+                        if !r.by_day.contains(&day) {
+                            r.by_day.push(day);
                         }
-                    };
-                    if !r.by_day.contains(&day) {
-                        r.by_day.push(day);
+                    } else if let Some(nth) = ordinal_of(d) {
+                        if !r.by_ordinal.contains(&nth) {
+                            r.by_ordinal.push(nth);
+                        }
+                    } else {
+                        return Err(format!(
+                            "BYDAY={d}: a weekday code, with 1 to 5 or -1 to -5 before it at most"
+                        ));
                     }
                 }
             }
@@ -424,7 +453,17 @@ fn parse_rule(rule: &str) -> Result<Rule, String> {
     if !has_freq {
         return Err("FREQ is required".into());
     }
-    // Refused rather than ignored: BYDAY under YEARLY needs the ordinals this subset refuses.
+    if !r.by_ordinal.is_empty() {
+        if r.freq != Freq::Monthly {
+            return Err("BYDAY with a number is only for FREQ=MONTHLY".into());
+        }
+        if r.by_month_day.is_some() {
+            return Err(
+                "BYDAY with a number and BYMONTHDAY together are outside the subset".into(),
+            );
+        }
+    }
+    // Refused rather than ignored: `next_after`'s Yearly arm never reads `by_day`.
     if !r.by_day.is_empty() && r.freq == Freq::Yearly {
         return Err("BYDAY under FREQ=YEARLY is outside the subset".into());
     }
@@ -438,6 +477,84 @@ fn parse_rule(rule: &str) -> Result<Rule, String> {
 
 pub fn validate_rule(rule: &str) -> Result<(), String> {
     parse_rule(rule).map(|_| ())
+}
+
+/// A rule as another program wrote it, in engram's own subset; `at` is the open date it belongs to.
+/// What says nothing here is dropped, the rest is refused with the reason. `COUNT` and `UNTIL` stay
+/// as written.
+pub fn adopt_rule(raw: &str, at: i64, tz: Tz) -> Result<String, String> {
+    let upper = raw.trim().to_ascii_uppercase();
+    let mut parts: Vec<(&str, String)> = vec![];
+    for part in upper.split(';').filter(|p| !p.is_empty()) {
+        let (k, v) = part
+            .split_once('=')
+            .ok_or_else(|| format!("not key=value: {part}"))?;
+        // Which of the two is meant is a guess, and a wrong one is a wrong date.
+        if value_of(&parts, k).is_some() {
+            return Err(format!("{k} is given twice"));
+        }
+        parts.push((k, v.to_string()));
+    }
+    let freq = value_of(&parts, "FREQ").map(str::to_string);
+    let freq = freq.as_deref();
+    if let Some(start) = value_of(&parts, "WKST").map(str::to_string) {
+        if weekday_of(&start).is_none() {
+            return Err(format!("WKST={start} is not a weekday"));
+        }
+        // The week's first day only matters where weeks are counted off.
+        let counts_weeks = freq == Some("WEEKLY")
+            && value_of(&parts, "INTERVAL").is_some_and(|n| n.parse() != Ok(1));
+        if start != "MO" && counts_weeks {
+            return Err(format!(
+                "WKST={start} with INTERVAL above 1 is outside the subset"
+            ));
+        }
+        parts.retain(|(k, _)| *k != "WKST");
+    }
+    if freq == Some("YEARLY")
+        && let Some(date) = tz.timestamp_opt(at, 0).single()
+    {
+        let names = |key, n| value_of(&parts, key).and_then(|v| v.parse().ok()) == Some(n);
+        let (is_month, is_day) = (
+            names("BYMONTH", date.month()),
+            names("BYMONTHDAY", date.day()),
+        );
+        // By RFC 5545 a day without a month is that day of every month.
+        if value_of(&parts, "BYMONTHDAY").is_some() && !is_month {
+            return Err("BYMONTHDAY under FREQ=YEARLY needs the BYMONTH of its date".into());
+        }
+        parts.retain(|(k, _)| match *k {
+            "BYMONTH" => !is_month,
+            "BYMONTHDAY" => !is_day,
+            _ => true,
+        });
+    }
+    // "The second of the month's Tuesdays" is `2TU`. Left standing otherwise, for the parser to
+    // refuse.
+    if freq == Some("MONTHLY")
+        && let Some(n) = value_of(&parts, "BYSETPOS").and_then(|n| n.parse::<i32>().ok())
+        && let Some(day) = value_of(&parts, "BYDAY").filter(|d| weekday_of(d).is_some())
+    {
+        let nth = format!("{n}{day}");
+        parts.retain(|(k, _)| *k != "BYSETPOS");
+        for (_, v) in parts.iter_mut().filter(|(k, _)| *k == "BYDAY") {
+            v.clone_from(&nth);
+        }
+    }
+    let rule = parts
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(";");
+    validate_rule_from(&rule, at, tz)?;
+    Ok(rule)
+}
+
+fn value_of<'a>(parts: &'a [(&str, String)], key: &str) -> Option<&'a str> {
+    parts
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v.as_str())
 }
 
 /// `None` for open-ended; enforced by `complete_moment` counting the rule's rows.
@@ -480,6 +597,19 @@ pub fn next_after(rule: &str, at: i64, tz: Tz) -> Option<i64> {
 /// time. See `Store::series_anchor`; `None` reads it off `at`.
 pub fn next_after_anchored(rule: &str, at: i64, tz: Tz, anchor: Option<i64>) -> Option<i64> {
     occurrence_after(&parse_rule(rule).ok()?, at, tz, anchor)
+}
+
+/// Every occurrence after `at`, as `next_after_anchored` steps from one to the next. A rule without
+/// an end has them up to the year 9999: the caller says when to stop.
+pub(crate) fn dates_after(
+    rule: &str,
+    at: i64,
+    tz: Tz,
+    anchor: Option<i64>,
+) -> impl Iterator<Item = i64> {
+    let rule = parse_rule(rule).ok();
+    let next = move |&at: &i64| occurrence_after(rule.as_ref()?, at, tz, anchor);
+    std::iter::successors(Some(at), next).skip(1)
 }
 
 /// A rule in the subset can still have no occurrence after `at`: every seventh day from a
@@ -526,13 +656,15 @@ fn occurrence_after(r: &Rule, at: i64, tz: Tz, anchor: Option<i64>) -> Option<i6
                     + (date.month() as i32 - origin.month() as i32);
                 // BYDAY without an ordinal names every such weekday; with BYMONTHDAY the two
                 // intersect.
-                let day = match (r.by_month_day, r.by_day.is_empty()) {
+                let any_day = r.by_day.is_empty() && r.by_ordinal.is_empty();
+                let day = match (r.by_month_day, any_day) {
                     (Some(dom), _) => date.day() == dom,
                     (None, false) => true,
                     (None, true) => date.day() == origin.day(),
                 };
-                day && (r.by_day.is_empty() || r.by_day.contains(&date.weekday()))
-                    && months % r.interval as i32 == 0
+                let named = r.by_day.contains(&date.weekday())
+                    || r.by_ordinal.iter().any(|(n, d)| is_ordinal(date, *n, *d));
+                day && (any_day || named) && months % r.interval as i32 == 0
             }
             // BYDAY is refused for YEARLY in `parse_rule`.
             Freq::Yearly => {
@@ -580,6 +712,50 @@ pub fn next_after_both(
     Some(next)
 }
 
+/// What `Core::complete_series` left behind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Completed {
+    /// The row of the series now open.
+    Open(String),
+    /// This call finished it, and no date was given to follow.
+    Last,
+    /// It was done before and nothing of the series is open. That is not the end of the series:
+    /// `complete_moment` arms nothing where another reminder on the note holds the next instant.
+    /// Not enough to complete the server's entry on.
+    Before,
+}
+
+impl Completed {
+    pub fn open(self) -> Option<String> {
+        match self {
+            Completed::Open(id) => Some(id),
+            Completed::Last | Completed::Before => None,
+        }
+    }
+}
+
+/// The row a completion of `m` puts on the band.
+fn successor_of(
+    m: &crate::store::moments::Moment,
+    at: i64,
+    rule: Option<String>,
+) -> crate::store::moments::NewMoment {
+    crate::store::moments::NewMoment {
+        artifact_id: m.artifact_id.clone(),
+        kind: crate::store::moments::Kind::Due,
+        at: Some(at),
+        tz: m.tz.clone(),
+        rule,
+        // Not the parent's `cue`: a re-read would take a `cue` row for its own and delete it. See
+        // `Source::Armed`.
+        source: crate::store::moments::Source::Armed,
+        span: m.span.clone(),
+        // A NULL series is a pre-migration row, which is the head; `None` would restart the
+        // `COUNT`.
+        series_id: m.series_id.clone().or_else(|| Some(m.id.clone())),
+    }
+}
+
 impl crate::core::Core {
     /// `None` for a row from before `series_id`; a store error only costs the unanchored reading.
     async fn series_anchor_of(&self, m: &crate::store::moments::Moment) -> Option<i64> {
@@ -612,26 +788,90 @@ impl crate::core::Core {
                 now,
             )
         {
-            next = Some(crate::store::moments::NewMoment {
-                artifact_id: m.artifact_id.clone(),
-                kind: crate::store::moments::Kind::Due,
-                at: Some(at),
-                tz: m.tz.clone(),
-                rule: m.rule.clone(),
-                // Not the parent's `cue`: a re-read would take a `cue` row for its own and delete
-                // it. See `Source::Armed`.
-                source: crate::store::moments::Source::Armed,
-                span: m.span.clone(),
-                // A NULL series is a pre-migration row, which is the head; `None` would restart
-                // the `COUNT`.
-                series_id: m.series_id.clone().or_else(|| Some(m.id.clone())),
-            });
+            next = Some(successor_of(&m, at, m.rule.clone()));
         }
-        if !self.store.complete_and_arm(id, now, next.as_ref()).await? {
+        let anchor = self.series_anchor_of(&m).await;
+        let is_date = |date: i64| {
+            let tz = zone(Some(&m.tz));
+            let day = |at| {
+                chrono::DateTime::from_timestamp(at, 0).map(|d| d.with_timezone(&tz).date_naive())
+            };
+            let (Some(rule), Some(at)) = (m.rule.as_deref(), m.slot.or(m.at)) else {
+                return false;
+            };
+            dates_after(rule, at, tz, anchor)
+                .map(day)
+                .take_while(|&d| d <= day(date))
+                .any(|d| d == day(date))
+        };
+        let next = next.as_ref();
+        if !self.store.complete_and_arm(id, now, next, is_date).await? {
             return Ok(false);
         }
-        // Warn and carry on: the completion has committed, and failing here would block the
-        // retirement for good.
+        self.after_a_completion(id, now).await;
+        Ok(true)
+    }
+
+    /// Done, with the next date given instead of reckoned. `None`: that was the last one. For a
+    /// series another program counts: `COUNT` is not counted by rows here, and a row already done
+    /// changes nothing.
+    pub async fn complete_series(
+        &self,
+        id: &str,
+        next: Option<i64>,
+        rule: &str,
+    ) -> crate::error::Result<Completed> {
+        let now = self.clock.now();
+        // Not `None`, which would say the series is over.
+        let m = self
+            .store
+            .moment(id)
+            .await?
+            .ok_or(crate::error::Error::NotFound)?;
+        let next = next.map(|at| successor_of(&m, at, Some(rule.to_string())));
+        let (claimed, open) = self
+            .store
+            .complete_and_arm_given(id, now, next.as_ref())
+            .await?;
+        if claimed {
+            self.after_a_completion(id, now).await;
+        }
+        Ok(match open {
+            Some(id) => Completed::Open(id),
+            None if claimed => Completed::Last,
+            None => Completed::Before,
+        })
+    }
+
+    /// The next date of a series whose last one is done and armed nothing, as `complete_series`
+    /// would have given it. `None` where that is no longer so.
+    pub async fn arm_series(
+        &self,
+        id: &str,
+        next: i64,
+        rule: &str,
+    ) -> crate::error::Result<Option<String>> {
+        let m = self
+            .store
+            .moment(id)
+            .await?
+            .ok_or(crate::error::Error::NotFound)?;
+        let next = successor_of(&m, next, Some(rule.to_string()));
+        let armed = self.store.arm_after(id, &next).await?;
+        // As a new reminder does: the note may have been retired with the last date.
+        if armed.is_some()
+            && let Some(cid) = self.store.corpus_of_moment(id).await?
+            && self.store.is_retired(&cid).await?
+        {
+            self.store.unretire_corpus(&cid).await?;
+        }
+        self.store.rearm_remind().await?;
+        Ok(armed)
+    }
+
+    /// Best-effort: the completion has committed.
+    async fn after_a_completion(&self, id: &str, now: i64) {
+        // Warn and carry on: failing here would block the retirement for good.
         if let Err(e) = self.store.rearm_remind().await {
             tracing::warn!(error = %e, moment_id = id, "could not re-arm Remind after a completion");
         }
@@ -640,10 +880,8 @@ impl crate::core::Core {
         if let Err(e) = self.retire_the_note_if_nothing_is_owed_on_it(id, now).await {
             tracing::warn!(error = %e, moment_id = id, "could not retire the note behind a completed reminder");
         }
-        Ok(true)
     }
 
-    /// Lifted out so `complete_moment` can run it best-effort.
     async fn retire_the_note_if_nothing_is_owed_on_it(
         &self,
         moment_id: &str,
@@ -658,31 +896,28 @@ impl crate::core::Core {
         Ok(())
     }
 
-    /// The exact inverse of `complete_moment`: the armed successor is deleted and the retired note
-    /// restored.
+    /// The exact inverse of `complete_moment` and `complete_series`: the armed successor is deleted
+    /// and the retired note restored.
     pub async fn uncomplete_moment(&self, id: &str) -> crate::error::Result<()> {
         let Some(m) = self.store.moment(id).await? else {
             return Ok(());
         };
         // While the row is still done, its `done_at` is the instant the successor was placed after.
-        if let (Some(rule), Some(at)) = (m.rule.as_deref(), m.slot.or(m.at))
-            && let Some(next) = next_after_both(
+        let reckoned = match (m.rule.as_deref(), m.slot.or(m.at)) {
+            (Some(rule), Some(at)) => next_after_both(
                 rule,
                 at,
                 zone(Some(&m.tz)),
                 self.series_anchor_of(&m).await,
                 m.done_at.unwrap_or(at),
-            )
-        {
-            self.store
-                .delete_armed_occurrence(&m.artifact_id, rule, next, m.label.as_deref())
-                .await?;
-        }
+            ),
+            _ => None,
+        };
         // Before the row is open again: a failure here leaves it done, to be pressed once more.
         if m.done_at.is_some() {
             self.show_the_note_again(&m.artifact_id).await?;
         }
-        self.store.undo_done(id).await?;
+        self.store.reopen(id, reckoned).await?;
         // Unconditional: a corpus that was never retired is already NULL here.
         if let Some(cid) = self.store.corpus_of_moment(id).await? {
             self.store.unretire_corpus(&cid).await?;
@@ -1901,5 +2136,397 @@ mod tests {
             .unwrap();
         let ts = resolve_local(dt, berlin()).unwrap();
         assert_eq!(local(ts), "2027-03-28 03:00");
+    }
+
+    fn at_nine(y: i32, m: u32, d: u32) -> i64 {
+        berlin()
+            .with_ymd_and_hms(y, m, d, 9, 0, 0)
+            .unwrap()
+            .timestamp()
+    }
+
+    fn dates(rule: &str, from: i64, n: usize) -> Vec<String> {
+        std::iter::successors(next_after(rule, from, berlin()), |at| {
+            next_after(rule, *at, berlin())
+        })
+        .take(n)
+        .map(local)
+        .collect()
+    }
+
+    #[test]
+    fn second_tuesday_and_last_friday() {
+        assert_eq!(
+            dates("FREQ=MONTHLY;BYDAY=2TU", at_nine(2026, 9, 8), 3),
+            ["2026-10-13 09:00", "2026-11-10 09:00", "2026-12-08 09:00"]
+        );
+        assert_eq!(
+            dates("FREQ=MONTHLY;BYDAY=-1FR", at_nine(2026, 9, 25), 3),
+            ["2026-10-30 09:00", "2026-11-27 09:00", "2026-12-25 09:00"]
+        );
+        assert_eq!(
+            dates(
+                "FREQ=MONTHLY;INTERVAL=2;BYDAY=1MO,3MO",
+                at_nine(2026, 9, 7),
+                3
+            ),
+            ["2026-09-21 09:00", "2026-11-02 09:00", "2026-11-16 09:00"]
+        );
+        assert_eq!(
+            dates("FREQ=MONTHLY;BYDAY=1MO,FR", at_nine(2026, 9, 25), 3),
+            ["2026-10-02 09:00", "2026-10-05 09:00", "2026-10-09 09:00"],
+            "a plain weekday beside an ordinal still names each one"
+        );
+        assert!(
+            validate_rule_from("FREQ=MONTHLY;BYDAY=2TU", at_nine(2026, 9, 8), berlin()).is_ok()
+        );
+    }
+
+    #[test]
+    fn a_fifth_monday_skips_months_without_one() {
+        assert_eq!(
+            dates("FREQ=MONTHLY;BYDAY=5MO", at_nine(2026, 8, 31), 2),
+            ["2026-11-30 09:00", "2027-03-29 09:00"]
+        );
+        assert_eq!(
+            dates("FREQ=MONTHLY;BYDAY=-5MO", at_nine(2026, 8, 3), 2),
+            ["2026-11-02 09:00", "2027-03-01 09:00"]
+        );
+    }
+
+    #[test]
+    fn ordinals_with_a_month_day_are_refused() {
+        for bad in [
+            "FREQ=MONTHLY;BYDAY=2TU;BYMONTHDAY=13",
+            "FREQ=MONTHLY;BYMONTHDAY=13;BYDAY=2TU",
+            "FREQ=MONTHLY;BYDAY=0TU",
+            "FREQ=MONTHLY;BYDAY=6TU",
+            "FREQ=MONTHLY;BYDAY=-6TU",
+            "FREQ=MONTHLY;BYDAY=2",
+            "FREQ=MONTHLY;BYDAY=-TU",
+            "FREQ=MONTHLY;BYDAY=2ü",
+            "FREQ=WEEKLY;BYDAY=2TU",
+            "FREQ=DAILY;BYDAY=2TU",
+            "FREQ=YEARLY;BYDAY=2TU",
+        ] {
+            assert!(validate_rule(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn what_other_programs_add_to_a_rule_is_dropped() {
+        // Tuesday 8 December 2026.
+        let at = at_nine(2026, 12, 8);
+        for (raw, ours) in [
+            ("FREQ=WEEKLY;WKST=MO", "FREQ=WEEKLY"),
+            ("freq=weekly;byday=tu;", "FREQ=WEEKLY;BYDAY=TU"),
+            ("FREQ=WEEKLY;WKST=SU;BYDAY=TU", "FREQ=WEEKLY;BYDAY=TU"),
+            ("FREQ=MONTHLY;INTERVAL=2;WKST=SU", "FREQ=MONTHLY;INTERVAL=2"),
+            ("FREQ=WEEKLY;INTERVAL=2;WKST=MO", "FREQ=WEEKLY;INTERVAL=2"),
+            ("FREQ=YEARLY;BYMONTH=12", "FREQ=YEARLY"),
+            ("FREQ=YEARLY;BYMONTHDAY=8;BYMONTH=12", "FREQ=YEARLY"),
+            ("FREQ=MONTHLY;BYDAY=TU;BYSETPOS=2", "FREQ=MONTHLY;BYDAY=2TU"),
+            (
+                "FREQ=MONTHLY;BYSETPOS=-1;BYDAY=FR",
+                "FREQ=MONTHLY;BYDAY=-1FR",
+            ),
+            (
+                "FREQ=DAILY;COUNT=5;UNTIL=20271231T000000Z",
+                "FREQ=DAILY;COUNT=5;UNTIL=20271231T000000Z",
+            ),
+        ] {
+            assert_eq!(adopt_rule(raw, at, berlin()).as_deref(), Ok(ours), "{raw}");
+        }
+        for bad in [
+            "FREQ=WEEKLY;INTERVAL=2;WKST=SU",
+            "FREQ=WEEKLY;WKST=XX",
+            "FREQ=YEARLY;BYMONTH=11",
+            // Every month's 8th, by RFC 5545.
+            "FREQ=YEARLY;BYMONTHDAY=8",
+            "FREQ=YEARLY;BYMONTHDAY=8;BYMONTH=11",
+            "FREQ=YEARLY;BYMONTH=6,12",
+            "FREQ=MONTHLY;BYMONTH=12",
+            "FREQ=MONTHLY;BYDAY=MO,TU;BYSETPOS=1",
+            "FREQ=MONTHLY;BYDAY=2TU;BYSETPOS=1",
+            "FREQ=MONTHLY;BYDAY=TU;BYSETPOS=6",
+            "FREQ=MONTHLY;BYDAY=TU;BYSETPOS=1,2",
+            "FREQ=MONTHLY;BYSETPOS=1",
+            "FREQ=MONTHLY;BYDAY=TU;BYDAY=WE;BYSETPOS=1",
+            "FREQ=WEEKLY;BYDAY=TU;BYSETPOS=1",
+            "FREQ=HOURLY",
+            "FREQ=DAILY;INTERVAL=7;BYDAY=WE",
+            "",
+        ] {
+            assert!(adopt_rule(bad, at, berlin()).is_err(), "{bad}");
+        }
+        // The month is the reader's: 00:30 in Berlin is still December in UTC.
+        let new_year = berlin()
+            .with_ymd_and_hms(2027, 1, 1, 0, 30, 0)
+            .unwrap()
+            .timestamp();
+        assert!(adopt_rule("FREQ=YEARLY;BYMONTH=1", new_year, berlin()).is_ok());
+    }
+
+    async fn open_ids(core: &crate::core::Core) -> Vec<String> {
+        let open = core.store.open_due(0, i64::MAX).await.unwrap();
+        open.into_iter().map(|r| r.moment.id).collect()
+    }
+
+    #[tokio::test]
+    async fn a_given_next_date_is_armed() {
+        let mut core = crate::core::test_support::test_core().await;
+        let id = daily_from(&core, "Take the tablets", berlin_at(1, 9, 0)).await;
+        core.store
+            .set_moment_label(&id, Some("Morning dose"))
+            .await
+            .unwrap();
+        core.clock = crate::core::context::Clock::Fixed(berlin_at(1, 9, 5));
+        // Two rows are there soon, and the rule counts to two: rows do not end this series.
+        let rule = "FREQ=WEEKLY;COUNT=2";
+        let second = core
+            .complete_series(&id, Some(berlin_at(4, 9, 0)), rule)
+            .await
+            .unwrap()
+            .open()
+            .expect("the next one is open");
+        let m = core.store.moment(&second).await.unwrap().unwrap();
+        assert_eq!(
+            m.at,
+            Some(berlin_at(4, 9, 0)),
+            "the given date, not the 2nd"
+        );
+        assert_eq!(m.rule.as_deref(), Some(rule));
+        assert_eq!(m.series_id.as_deref(), Some(id.as_str()));
+        assert_eq!(m.label.as_deref(), Some("Morning dose"));
+        let done = core.store.moment(&id).await.unwrap().unwrap();
+        assert_eq!(done.done_at, Some(berlin_at(1, 9, 5)));
+
+        let third = core
+            .complete_series(&second, Some(berlin_at(5, 9, 0)), rule)
+            .await
+            .unwrap()
+            .open()
+            .expect("not counted by rows");
+        assert_eq!(open_ids(&core).await, [third]);
+    }
+
+    #[tokio::test]
+    async fn a_given_date_is_armed_beside_another_reminder_at_that_instant() {
+        let mut core = crate::core::test_support::test_core().await;
+        let id = daily_from(&core, "Take the tablets", berlin_at(1, 9, 0)).await;
+        let aid = core.store.moment(&id).await.unwrap().unwrap().artifact_id;
+        let other = core
+            .store
+            .insert_moment(&crate::store::moments::NewMoment {
+                artifact_id: aid,
+                kind: crate::store::moments::Kind::Due,
+                at: Some(berlin_at(2, 9, 0)),
+                tz: "Europe/Berlin".into(),
+                rule: None,
+                source: crate::store::moments::Source::Set,
+                span: None,
+                series_id: None,
+            })
+            .await
+            .unwrap();
+        core.clock = crate::core::context::Clock::Fixed(berlin_at(1, 9, 5));
+        let next = core
+            .complete_series(&id, Some(berlin_at(2, 9, 0)), "FREQ=DAILY")
+            .await
+            .unwrap()
+            .open()
+            .expect("another reminder does not end the series");
+        assert_ne!(next, other);
+        assert_eq!(open_ids(&core).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_last_date_arms_nothing() {
+        let mut core = crate::core::test_support::test_core().await;
+        let id = daily_from(&core, "Take the tablets", berlin_at(1, 9, 0)).await;
+        core.clock = crate::core::context::Clock::Fixed(berlin_at(1, 9, 5));
+        assert_eq!(
+            core.complete_series(&id, None, "FREQ=DAILY").await.unwrap(),
+            Completed::Last
+        );
+        assert_eq!(
+            core.complete_series(&id, None, "FREQ=DAILY").await.unwrap(),
+            Completed::Before,
+            "who finished it, and why nothing follows, is not known here"
+        );
+        assert!(open_ids(&core).await.is_empty());
+        core.uncomplete_moment(&id).await.unwrap();
+        assert_eq!(open_ids(&core).await, [id]);
+        assert!(
+            core.complete_series("no-such-row", None, "FREQ=DAILY")
+                .await
+                .is_err(),
+            "a row that is not there is not a series at its end"
+        );
+    }
+
+    #[tokio::test]
+    async fn completed_twice_arms_once() {
+        let mut core = crate::core::test_support::test_core().await;
+        let id = daily_from(&core, "Take the tablets", berlin_at(1, 9, 0)).await;
+        core.clock = crate::core::context::Clock::Fixed(berlin_at(1, 9, 5));
+        let first = core
+            .complete_series(&id, Some(berlin_at(4, 9, 0)), "FREQ=DAILY")
+            .await
+            .unwrap();
+        for next in [Some(berlin_at(4, 9, 0)), Some(berlin_at(6, 9, 0)), None] {
+            let again = core.complete_series(&id, next, "FREQ=DAILY").await.unwrap();
+            assert_eq!(again, first);
+        }
+        assert_eq!(open_ids(&core).await, [first.open().unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn an_undo_takes_the_given_date_back() {
+        let mut core = crate::core::test_support::test_core().await;
+        let id = daily_from(&core, "Take the tablets", berlin_at(1, 9, 0)).await;
+        core.clock = crate::core::context::Clock::Fixed(berlin_at(1, 9, 5));
+        let rule = "FREQ=WEEKLY";
+        let second = core
+            .complete_series(&id, Some(berlin_at(4, 9, 0)), rule)
+            .await
+            .unwrap()
+            .open()
+            .unwrap();
+        core.uncomplete_moment(&id).await.unwrap();
+        assert_eq!(open_ids(&core).await, [id.as_str()]);
+        assert!(core.store.moment(&second).await.unwrap().is_none());
+
+        // Of two finished ones, each undo takes back only what that one armed.
+        let second = core
+            .complete_series(&id, Some(berlin_at(4, 9, 0)), rule)
+            .await
+            .unwrap()
+            .open()
+            .unwrap();
+        let third = core
+            .complete_series(&second, Some(berlin_at(6, 9, 0)), rule)
+            .await
+            .unwrap()
+            .open()
+            .unwrap();
+        core.uncomplete_moment(&id).await.unwrap();
+        assert_eq!(open_ids(&core).await, [id.as_str(), third.as_str()]);
+        core.uncomplete_moment(&second).await.unwrap();
+        assert_eq!(open_ids(&core).await, [id.as_str(), second.as_str()]);
+        // Pressed again on an open row, it takes nothing.
+        core.uncomplete_moment(&id).await.unwrap();
+        assert_eq!(open_ids(&core).await, [id.as_str(), second.as_str()]);
+    }
+
+    #[tokio::test]
+    async fn a_late_undo_leaves_what_a_later_completion_armed() {
+        let mut core = crate::core::test_support::test_core().await;
+        let rule = "FREQ=DAILY";
+        let first = daily_from(&core, "Take the tablets", berlin_at(1, 9, 0)).await;
+        // Ticked on day 3: reckoned from then, the first one's successor would be day 3 as well.
+        core.clock = crate::core::context::Clock::Fixed(berlin_at(3, 8, 0));
+        let second = core
+            .complete_series(&first, Some(berlin_at(2, 9, 0)), rule)
+            .await
+            .unwrap()
+            .open()
+            .unwrap();
+        let third = core
+            .complete_series(&second, Some(berlin_at(3, 9, 0)), rule)
+            .await
+            .unwrap()
+            .open()
+            .unwrap();
+        core.uncomplete_moment(&first).await.unwrap();
+        assert_eq!(open_ids(&core).await, [first.as_str(), third.as_str()]);
+        core.uncomplete_moment(&second).await.unwrap();
+        assert_eq!(open_ids(&core).await, [first.as_str(), second.as_str()]);
+    }
+
+    #[tokio::test]
+    async fn an_undo_takes_back_a_next_date_moved_with_its_series() {
+        // To 15:00 for good, and away and back again.
+        for hours in [&[15][..], &[15, 9]] {
+            let mut core = crate::core::test_support::test_core().await;
+            let id = daily_from(&core, "Take the tablets", berlin_at(1, 9, 0)).await;
+            complete_at(&mut core, &id, berlin_at(1, 9, 5)).await;
+            let next = open_ids(&core).await.remove(0);
+            for &h in hours {
+                core.store
+                    .move_moment(&next, berlin_at(2, h, 0), "Europe/Berlin")
+                    .await
+                    .unwrap();
+            }
+            core.uncomplete_moment(&id).await.unwrap();
+            assert_eq!(open_ids(&core).await, [id], "{hours:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_undo_takes_back_what_was_armed_beside_an_earlier_next_date() {
+        // The earlier one was pushed, so it stays at the first undo; or it was finished meanwhile.
+        for is_finished in [false, true] {
+            let mut core = crate::core::test_support::test_core().await;
+            let first = daily_from(&core, "Take the tablets", berlin_at(1, 9, 0)).await;
+            complete_at(&mut core, &first, berlin_at(1, 9, 5)).await;
+            let second = open_ids(&core).await.remove(0);
+            core.store
+                .mark_notified(std::slice::from_ref(&second), berlin_at(2, 9, 0))
+                .await
+                .unwrap();
+            let mut left = vec![first.clone(), second.clone()];
+            if is_finished {
+                complete_at(&mut core, &second, berlin_at(2, 9, 5)).await;
+                left[1] = open_ids(&core).await.remove(0);
+            }
+            core.uncomplete_moment(&first).await.unwrap();
+            assert_eq!(open_ids(&core).await, left);
+            // A day later than what stands: a third one is armed beside it.
+            let late = if is_finished { 3 } else { 2 };
+            complete_at(&mut core, &first, berlin_at(late, 10, 0)).await;
+            assert_eq!(open_ids(&core).await.len(), 2);
+            core.uncomplete_moment(&first).await.unwrap();
+            assert_eq!(open_ids(&core).await, left);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_open_row_at_the_given_date_takes_the_new_rule() {
+        let mut core = crate::core::test_support::test_core().await;
+        let id = daily_from(&core, "Take the tablets", berlin_at(1, 9, 0)).await;
+        core.clock = crate::core::context::Clock::Fixed(berlin_at(1, 9, 5));
+        let give = |rule| core.complete_series(&id, Some(berlin_at(4, 9, 0)), rule);
+        let next = give("FREQ=DAILY").await.unwrap().open().unwrap();
+        // Named since, so the undo leaves it standing.
+        core.store
+            .set_moment_label(&next, Some("Half a dose"))
+            .await
+            .unwrap();
+        core.uncomplete_moment(&id).await.unwrap();
+        let again = give("FREQ=WEEKLY").await.unwrap();
+        assert_eq!(again, Completed::Open(next.clone()));
+        let m = core.store.moment(&next).await.unwrap().unwrap();
+        assert_eq!(m.rule.as_deref(), Some("FREQ=WEEKLY"));
+        assert_eq!(m.label.as_deref(), Some("Half a dose"));
+    }
+
+    #[tokio::test]
+    async fn an_undo_spares_a_given_date_someone_has_touched() {
+        let mut core = crate::core::test_support::test_core().await;
+        let id = daily_from(&core, "Take the tablets", berlin_at(1, 9, 0)).await;
+        core.clock = crate::core::context::Clock::Fixed(berlin_at(1, 9, 5));
+        let next = core
+            .complete_series(&id, Some(berlin_at(4, 9, 0)), "FREQ=WEEKLY")
+            .await
+            .unwrap()
+            .open()
+            .unwrap();
+        core.store
+            .move_one(&next, berlin_at(4, 15, 0), "Europe/Berlin")
+            .await
+            .unwrap();
+        core.uncomplete_moment(&id).await.unwrap();
+        assert_eq!(open_ids(&core).await, [id, next]);
     }
 }

@@ -4,14 +4,16 @@
 mod apply;
 mod local;
 mod plan;
+mod series;
 #[cfg(test)]
 mod tests;
+mod turn;
 
 use chrono_tz::Tz;
 
 use super::ical::Change;
 use super::merge::{Here, Verdict};
-use super::{Account, Side};
+use super::{Account, Series, Side};
 use crate::core::Core;
 use crate::core::moments::{default_zone_name, zone};
 use crate::store::todo_links::Link;
@@ -19,6 +21,7 @@ use crate::store::todo_links::Link;
 pub use apply::apply;
 use local::Local;
 pub use plan::plan;
+use turn::{Act, Ask, Turn};
 
 pub struct Settings<'a> {
     pub account: &'a Account,
@@ -38,7 +41,9 @@ pub struct Plan {
     /// Open pairs whose to-do was not where it was, and nobody can say where it is. Nothing is
     /// done for them; a caller counts them with the removals, which they may turn out to be.
     pub unplaced: Vec<Unplaced>,
-    /// The same, and still known once a person has said to go on.
+    /// Something in the ticked lists was not read, so there may be more than is planned.
+    pub is_partial: bool,
+    /// The missing lists, and still known once a person has said to go on.
     known_missing: Vec<String>,
 }
 
@@ -103,8 +108,11 @@ pub struct Pair {
     local: Local,
     here: Here,
     there: Option<Entry>,
-    /// It has a rule now, so it is no longer this pair's.
+    /// It has a rule engram cannot follow now, so it is no longer this pair's.
     repeats: bool,
+    /// Where the to-do repeats: its open date, which the verdict says nothing of. Not set where the
+    /// pair ends, or comes back.
+    turn: Option<Box<Turn>>,
 }
 
 /// A to-do as a pass found it.
@@ -115,6 +123,15 @@ struct Entry {
     tz: Option<String>,
     /// `None` where its ETag was the known one, so that nothing was fetched.
     ics: Option<String>,
+    /// These three as in `Todo`.
+    series: Option<Series>,
+    closed_early: bool,
+    drops_rules: bool,
+    /// The entry on the server is behind what is read from it: dates ticked by exceptions, or a rule
+    /// left behind by its date.
+    is_owed: bool,
+    /// As in `Todo`.
+    done_at: Option<i64>,
 }
 
 impl Pair {
@@ -131,8 +148,33 @@ impl Pair {
         self.here == Here::Removed && matches!(self.verdict, Verdict::Write { .. })
     }
 
+    /// The to-do itself repeats, so the pair is a series and not a single date.
+    pub fn is_series(&self) -> bool {
+        self.link.series.is_some() || self.turn.is_some()
+    }
+
+    /// Whether the open date is written on this side: ticked, moved, or its rule.
+    fn turns(&self, in_engram: bool) -> bool {
+        self.turn.as_ref().is_some_and(|t| match in_engram {
+            // Once the entry is written, engram's row follows what it says then.
+            true => {
+                let is_there = matches!(t.ask, Ask::Nothing | Ask::CatchUp);
+                t.act != Act::Keep || (is_there && self.is_misplaced(t))
+            }
+            false => t.asks(),
+        })
+    }
+
+    fn is_misplaced(&self, t: &Turn) -> bool {
+        let tz = self.local.home;
+        self.local.is_misplaced(t.series.as_ref(), t.due, tz)
+    }
+
     /// Whether something is written on this side that both keep.
     fn changes(&self, in_engram: bool) -> bool {
+        if self.turns(in_engram) {
+            return true;
+        }
         match &self.verdict {
             Verdict::Write { here, .. } if in_engram => {
                 *here != Change::default() && !self.comes_back()
@@ -159,6 +201,27 @@ impl Pair {
     }
 }
 
+impl Import {
+    /// The to-do repeats, and comes in as one repeating reminder.
+    pub fn is_series(&self) -> bool {
+        self.link.series.is_some()
+    }
+}
+
+impl Step {
+    fn new_series(&self) -> Option<(&str, &str)> {
+        match self {
+            Step::ImportNew(i) if i.is_series() => Some((&i.link.uid, &i.link.base.title)),
+            Step::Link(p) | Step::Pair(p) if p.comes_back() => {
+                let there = p.there.as_ref()?;
+                there.series.as_ref()?;
+                Some((&p.link.uid, &there.side.title))
+            }
+            _ => None,
+        }
+    }
+}
+
 impl Plan {
     fn pairs(&self) -> impl Iterator<Item = &Pair> {
         self.steps.iter().filter_map(|s| match s {
@@ -177,6 +240,19 @@ impl Plan {
             Step::Link(_) | Step::Pair(_) | Step::Found(_) => None,
         };
         self.steps.iter().filter_map(one).collect()
+    }
+
+    /// The repeating to-dos that would come in, a removed reminder that comes back as one included:
+    /// the name each has in `additions`, and its title.
+    pub fn new_series(&self) -> Vec<(String, String)> {
+        let new = self.steps.iter().filter_map(Step::new_series);
+        new.map(|(uid, title)| (format!("here {uid}"), title.to_owned()))
+            .collect()
+    }
+
+    /// Leaves those out. Nothing is noted of them, so the next plan has them again.
+    pub fn hold_new_series(&mut self) {
+        self.steps.retain(|s| s.new_series().is_none());
     }
 
     /// The titles of what engram gains, a removed reminder that changed in Nextcloud included.

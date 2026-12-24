@@ -256,10 +256,42 @@ the same title and time on both sides is linked, not doubled.
 - A repeating reminder of engram goes out one occurrence at a time. Moving that entry on
   the server moves this occurrence only; deleting it while open ends the series.
 
+**Repeating to-dos.** A to-do that repeats on the server becomes one note with one repeating
+reminder, which stands at the open date.
+
+- Ticking a date, on either side, moves the to-do on to the next one: engram writes the new date
+  into the same entry and lowers its count, if it has one. The server therefore keeps no list of
+  ticked dates; engram does. Where an app ticks a date as an exception to the series, as Thunderbird
+  does, that exception stays in the entry, and unticking it there later does not reopen the date.
+  Ticked in engram, the next date lies ahead of now, and dates missed in between are passed over.
+- An app that completes the whole entry while dates remain has ticked one date: engram opens it
+  again at the next. To end a series before its last date, delete the to-do or the reminder.
+  After its last date it is done on both sides. Where another app than the BOOX calendar takes the
+  rule off an open to-do, the open date stays as a single one.
+- Title and description belong to the whole series. A new time moves the open date; the later ones
+  move along where the rule only counts from it ("every week"), and stay where it names them
+  ("every Tuesday"). Another app that ticks a date moved this way may show it again.
+- The BOOX calendar drops the rule when a to-do is ticked or edited there. engram puts it back in
+  its next pass; until then the to-do does not repeat in other apps. It also overwrites the entry
+  with its own copy, however old: where that stands at a date already done, engram keeps the open
+  date and takes over only the title and description. To reopen a date, use Undo in engram.
+- A due time written in UTC repeats by UTC, so its local time shifts by an hour with the clocks.
+  One with a time zone, or with none, keeps its local time.
+- engram follows daily, weekly, monthly and yearly rules, with an interval, weekdays, one day of
+  the month, "second Tuesday" or "last Friday" of a month, and an end by date or count. It cannot
+  follow hourly rules, several days of the month or its last day, yearly rules by weekday, or
+  dates added singly (`RDATE`). Such to-dos stay untouched, and the page names them.
+- An account connected before engram synced repeating to-dos is asked once more if there are any:
+  the page lists those that would come in, and they wait for **Start** while everything else keeps
+  syncing.
+
 **Not synced.** Appointments, in either direction, and the dates engram reads out of notes.
-Repeating to-dos made on the server: the page names them. A to-do moved to a list that is not
-ticked, or whose list you untick, stays on both sides and is not updated until the list is ticked
-again.
+To-dos that repeat in a way engram cannot follow; one that gets such a rule later loses
+its reminder in engram, as if it had been deleted on the server. Where only its date was moved, to
+one its rule does not fit, the rule goes along ("every 30 September" becomes "every 1 October"), or
+else both sides stay as they are, and the page names the to-do, until it fits again. A to-do moved
+to a list that is not ticked, or whose list you untick, stays on both sides and is not updated until
+the list is ticked again.
 
 **When it stops and asks.** If one pass would delete more than 5 entries and more than half of
 the linked open ones on one side, or a ticked list with such entries is gone, nothing is deleted

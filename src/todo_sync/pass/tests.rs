@@ -1,3 +1,6 @@
+mod series;
+mod series_races;
+
 use super::*;
 use crate::core::context::Clock;
 use crate::core::test_support::{seed_artifact, test_core};
@@ -583,11 +586,11 @@ async fn moving_one_there_moves_only_that_one() {
 const RENT: &[&str] = &[
     "SUMMARY:Pay rent",
     "DUE:20260901T070000Z",
-    "RRULE:FREQ=MONTHLY",
+    "RRULE:FREQ=MONTHLY;BYSETPOS=1;BYDAY=MO,TU",
 ];
 
 #[tokio::test]
-async fn a_repeating_todo_is_listed_and_untouched() {
+async fn an_unsupported_rule_is_listed_and_left_alone() {
     let w = world().await;
     w.put("r1", RENT);
     let before = w.nc.get("tasks", "r1");
@@ -606,10 +609,10 @@ async fn a_repeating_todo_is_listed_and_untouched() {
 }
 
 #[tokio::test]
-async fn a_rule_added_later_ends_the_pair() {
+async fn an_unsupported_rule_added_later_ends_the_pair() {
     let w = world().await;
     let l = w.arrived().await;
-    w.put("u1", &[PLANTS, &["RRULE:FREQ=DAILY"]].concat());
+    w.put("u1", &[PLANTS, &["RRULE:FREQ=HOURLY"]].concat());
     let before = w.nc.get("tasks", "u1");
     w.pass().await;
     assert!(w.open().await.is_empty());
@@ -1836,7 +1839,7 @@ async fn what_is_there_again_since_the_plan_is_not_removed_here() {
     // The rule is off again.
     let w = world().await;
     w.arrived().await;
-    w.put("u1", &[PLANTS, &["RRULE:FREQ=DAILY"]].concat());
+    w.put("u1", &[PLANTS, &["RRULE:FREQ=HOURLY"]].concat());
     let plan = w.plan().await.unwrap();
     w.put("u1", PLANTS);
     assert_eq!(w.apply(plan).await.unwrap(), Outcome::default());
@@ -1954,7 +1957,7 @@ async fn one_that_repeats_since_its_note_was_hidden_is_not_written_to() {
     let w = world().await;
     let l = w.arrived().await;
     w.core.deprecate(&l.artifact_id).await.unwrap();
-    w.put("u1", &[PLANTS, &["RRULE:FREQ=DAILY"]].concat());
+    w.put("u1", &[PLANTS, &["RRULE:FREQ=HOURLY"]].concat());
     let before = w.nc.get("tasks", "u1");
     w.is_quiet("hidden").await;
     w.core.reactivate(&l.artifact_id).await.unwrap();

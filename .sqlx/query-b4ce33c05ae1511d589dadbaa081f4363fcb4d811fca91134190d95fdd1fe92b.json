@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT l.series, s.series_ok FROM todo_links l, todo_sync s",
+  "describe": {
+    "columns": [
+      {
+        "name": "series",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_links",
+            "name": "series"
+          }
+        }
+      },
+      {
+        "name": "series_ok",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "todo_sync",
+            "name": "series_ok"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      true,
+      false
+    ]
+  },
+  "hash": "b4ce33c05ae1511d589dadbaa081f4363fcb4d811fca91134190d95fdd1fe92b"
+}
