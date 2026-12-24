@@ -15,8 +15,16 @@ static CONVERTER: LazyLock<HtmlToMarkdown> = LazyLock::new(|| {
             if content.content.trim().is_empty() {
                 return None;
             }
-            if !href.is_some_and(|h| h.starts_with('#')) {
-                return handlers.fallback(el);
+            if !href.as_ref().is_some_and(|h| h.starts_with('#')) {
+                // A linked card is a heading and text in one link: htmd writes its line ends as
+                // `&#10;` and drops the heading's mark.
+                return match href {
+                    Some(href) if content.content.contains('\n') => {
+                        let text = content.content.trim();
+                        Some(format!("[{text}]({})", destination(&href)).into())
+                    }
+                    _ => handlers.fallback(el),
+                };
             }
             if is_back_link(el.node) {
                 return None;
@@ -39,10 +47,50 @@ static CONVERTER: LazyLock<HtmlToMarkdown> = LazyLock::new(|| {
             // pixel and is dropped.
             let alt = el.node.attr("alt")?;
             let alt = alt.trim();
-            (!alt.is_empty()).then(|| escape_alt(alt).into())
+            (!alt.is_empty()).then(|| escape_alt(&show_kept(alt)).into())
         })
         .build()
 });
+
+/// A link's address in angle brackets where a space or a parenthesis would end it.
+fn destination(href: &str) -> String {
+    match href.contains([' ', '(', ')', '<', '>']) {
+        true => format!("<{}>", href.replace('<', "%3C").replace('>', "%3E")),
+        false => href.to_owned(),
+    }
+}
+
+/// htmd puts a backslash before each of these, which spoils addresses, prices and the formulas a page
+/// writes between `$`. Each has a stand-in during the conversion: no characters, so no page has them.
+const KEPT: [(&str, &str); 3] = [("&amp;", "\u{FDD0}"), ("$", "\u{FDD1}"), ("~", "\u{FDD2}")];
+
+fn hide_kept(html: &str) -> String {
+    let [(amp, hidden), rest @ ..] = KEPT;
+    let mut parts = html.split(amp);
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        // An `&` that would read as an entity needs its backslash.
+        let len = part
+            .find(|c: char| c != '#' && !c.is_ascii_alphanumeric())
+            .unwrap_or(0);
+        let is_entity = len > 0 && part[len..].starts_with(';');
+        out.push_str(if is_entity { amp } else { hidden });
+        out.push_str(part);
+    }
+    // Three of them open a code block, so a page with that keeps its backslashes.
+    let has_fence = out.contains("~~~");
+    let hides = |(char, _): &&(&str, &str)| *char != "~" || !has_fence;
+    rest.iter()
+        .filter(hides)
+        .fold(out, |s, (char, hidden)| s.replace(char, hidden))
+}
+
+fn show_kept(md: &str) -> String {
+    let [(_, amp), rest @ ..] = KEPT;
+    rest.iter().fold(md.replace(amp, "&"), |s, (char, hidden)| {
+        s.replace(hidden, char)
+    })
+}
 
 fn has_ancestor(node: &Node, tag: &str) -> bool {
     std::iter::successors(node.parent(), Node::parent).any(|n| n.tag_name() == Some(tag))
@@ -254,9 +302,9 @@ pub fn html_to_document(
     };
 
     let converted = CONVERTER
-        .convert(&content)
+        .convert(&*hide_kept(&content))
         .map_err(|e| Error::Validation(format!("could not read the page: {e}")))?;
-    let markdown = setext_to_atx(&converted).trim().to_string();
+    let markdown = setext_to_atx(&show_kept(&converted)).trim().to_string();
 
     // An empty extraction is refused even for a selection, which is exempt from the floor.
     if markdown.is_empty() {
@@ -423,6 +471,46 @@ mod tests {
             "{:?}",
             doc.title
         );
+    }
+
+    #[test]
+    fn a_linked_card_keeps_its_heading_and_its_lines() {
+        let card = r#"<div><a href="/b?x=1&amp;y=(2)"><div><h3>Card</h3><p>Its text.</p></div></a></div>
+            <h2><a href="/c"><div>Whole</div></a></h2>"#;
+        let page = ARTICLE.replace("<h2>Read-only first</h2>", card);
+        let md = html_to_markdown(&page, None, 1).unwrap();
+        assert!(
+            md.contains("### Card\n\nIts text.](</b?x=1&y=(2)>)"),
+            "{md}"
+        );
+        assert!(md.contains("## [Whole](/c)"), "{md}");
+        assert!(!md.contains("&#10;"), "{md}");
+    }
+
+    #[test]
+    fn what_a_page_writes_with_these_signs_stays() {
+        let page = ARTICLE.replace(
+            "<h2>Read-only first</h2>",
+            r#"<p>R&amp;D, A &amp; B, <a href="https://x.test/?a=1&amp;b=2">both</a>, and the
+               price of $5, ~30 km, $E = mc^2$ and the source text &amp;lt;b&amp;gt; with <code>a \&amp; b &amp;&amp; c</code>.</p>"#,
+        );
+        let md = html_to_markdown(&page, None, 1).unwrap();
+        for want in [
+            "R&D, A & B, [both](https://x.test/?a=1&b=2)",
+            "$5, ~30 km, $E = mc^2$",
+            r"\&lt;b\&gt;",
+            r"`a \& b && c`",
+        ] {
+            assert!(md.contains(want), "{want}: {md}");
+        }
+    }
+
+    #[test]
+    fn a_line_of_tildes_opens_no_code_block() {
+        let page = ARTICLE.replace("<h2>Read-only first</h2>", "<p>~~~</p><p>about ~5</p>");
+        let md = html_to_markdown(&page, None, 1).unwrap();
+        assert!(md.contains(r"\~"), "{md}");
+        assert!(!md.lines().any(|l| l.starts_with("~~~")), "{md}");
     }
 
     #[test]
