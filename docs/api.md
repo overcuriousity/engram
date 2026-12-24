@@ -216,6 +216,59 @@ refusal is a `401` with `WWW-Authenticate: Basic`, never the login page.
   are `403`.
 - `GET /dav/engram.ics` is the same calendar as one file, for apps that only subscribe.
 
+## Nextcloud reminders
+
+Apart from `/dav/`, engram can itself connect to Nextcloud as a CalDAV client and keep its
+reminders and Nextcloud's to-dos the same. Each person sets this up in Settings → Nextcloud
+reminders: server address, user name and an app password, then the lists that take part and the
+list new reminders go to. Nothing is written until **Start**, after a list of what would be added
+where. It has no `/api/v1` endpoints. It is built for Nextcloud; other CalDAV servers have not
+been tried.
+
+Use either this or engram's `/dav/` calendar on a device, not both: with both, every reminder
+shows there twice.
+
+**What syncs.** The open to-dos of the ticked lists, and every open reminder of yours in engram,
+including those engram read out of a note. Title, description, due time, done and deletion go
+both ways, about once a minute. The first sync leaves to-dos that are already done; an entry with
+the same title and time on both sides is linked, not doubled.
+
+- A to-do becomes a note: the first line is the title, the rest the description. It is
+  searchable, so its text reaches the models engram is configured with. No date is read out of
+  it. engram's upkeep does not rewrite or merge it, and may hide it only once it is done.
+- A reminder on a note written in engram goes out with the note's title, its opening as the
+  description and, where `server.public_url` is set, a link to it. A title changed in Nextcloud
+  becomes the reminder's title; a description changed there is not taken over.
+- A to-do with a day and no time is due at 09:00 in engram. A snooze moves the due time in
+  Nextcloud.
+- The same thing changed on both sides between two passes: Nextcloud wins, except that done
+  beats open.
+- Ticking completes the reminder in both, and reopening brings it back. Deleting a finished
+  entry on one side leaves the other alone.
+- Deleting an open to-do in Nextcloud removes the reminder; a note made from it goes to Trash,
+  unless you edited it or it carries another date or reminder. Removing the reminder or its note
+  in engram deletes the to-do. Nothing engram does by itself deletes in Nextcloud.
+- Entries engram creates carry an alarm at the due time, so a calendar app can ring. engram still
+  pushes as for any reminder.
+- A repeating reminder of engram goes out one occurrence at a time. Moving that entry in
+  Nextcloud moves this occurrence only; deleting it while open ends the series.
+
+**Not synced.** Appointments, in either direction, and the dates engram reads out of notes.
+Repeating to-dos made in Nextcloud: the page names them. A to-do moved to a list that is not
+ticked, or whose list you untick, stays on both sides and is not updated until the list is ticked
+again.
+
+**When it stops and asks.** If one pass would delete more than 5 entries and more than half of
+the linked open ones on one side, or a ticked list with such entries is gone, nothing is deleted
+until you answer **Delete them** or **Keep and restore**. Each pass is judged by itself: the same
+deletions spread over several minutes can go through. After `engram --restore` the sync waits,
+shows what differs and goes on only after your answer; a data directory put back any other way is
+not recognised as restored.
+
+**Pause, Remove.** Both leave all entries where they are. Connecting the same server and user
+again continues without doubles. Remove can be undone for ten minutes. Ticking a further list
+shows the preview again.
+
 ## What does not cross
 
 API token management, the browser-extension offer and instance configuration
