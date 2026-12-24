@@ -35,7 +35,7 @@ pub(super) fn spawn_every(
                 erase.tick().await;
                 let control = tenants.control();
                 if let Err(e) = control.purge_removed_nextcloud(crate::store::now()).await {
-                    tracing::warn!(error = %e, "could not erase the removed Nextcloud accounts");
+                    tracing::warn!(error = %e, "could not erase the removed CalDAV accounts");
                 }
             }
         };
@@ -64,7 +64,7 @@ pub(super) async fn every_account(tenants: &Tenants) {
     let subjects = match control.nextcloud_subjects().await {
         Ok(subjects) => subjects,
         Err(e) => {
-            tracing::warn!(error = %e, "could not list the users with a Nextcloud account");
+            tracing::warn!(error = %e, "could not list the users with a CalDAV account");
             return;
         }
     };

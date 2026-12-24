@@ -10,7 +10,7 @@
 </div>
 <div class="oc-stack" id="nc-state" tabindex="-1"{% if s.once_more %} autofocus{% endif %} hx-get="/ui/settings/nextcloud?{% if let Some(seen) = s.seen %}seen={{ seen }}&#38;{% endif %}state={{ s.mark }}" hx-trigger="{% if s.once_more %}load delay:2s, {% endif %}sse:todos, sse:resync" hx-target="this" hx-select="#nc-state" hx-select-oob="#nc-live:innerHTML">
   {% if s.held_back %}
-  <p>A list could not be searched; deletions from Nextcloud wait.</p>
+  <p>A list could not be searched; deletions made there wait.</p>
   {% endif %}
   {% for g in s.groups %}
   {% if g.loss %}

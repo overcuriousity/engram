@@ -117,7 +117,7 @@ impl Core {
                     &id,
                     Kind::Supersede,
                     UndoneBy::Evidence,
-                    "what replaced it was rewritten in Nextcloud",
+                    "what replaced it was rewritten on the server",
                 )
                 .await?;
         }
@@ -524,7 +524,7 @@ mod tests {
         assert!(moment(&core, &l).await.is_some());
         assert!(
             core.store.todo_links(ACCOUNT).await.unwrap()[0].edited == 0,
-            "Nextcloud's edit is not a person's in engram"
+            "the server's edit is not a person's in engram"
         );
     }
 

@@ -516,9 +516,9 @@ impl<'a> Sync<'a> {
     /// What a person has to put right although the sync works.
     fn advice(&self, missing_lists: usize) -> Option<String> {
         let advice = if missing_lists > 0 {
-            "A ticked list is no longer in Nextcloud. Choose the lists again."
+            "A ticked list is no longer on the server. Choose the lists again."
         } else if !self.account.lists.contains(&self.account.target) {
-            "The list for new reminders is not ticked, so none are sent to Nextcloud."
+            "The list for new reminders is not ticked, so none are sent to the server."
         } else {
             return None;
         };

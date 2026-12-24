@@ -76,7 +76,7 @@ pub async fn apply(
             written = out.written,
             refused = out.refused,
             skipped = out.skipped,
-            "synced reminders with Nextcloud"
+            "synced reminders with the server"
         );
     }
     Ok(out)

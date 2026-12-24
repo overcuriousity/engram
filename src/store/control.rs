@@ -425,7 +425,7 @@ impl Control {
         // serde's own words can quote the value, and the value holds the password.
         raw.map(|r| {
             serde_json::from_str(&r)
-                .map_err(|_| Error::Store("the stored Nextcloud account cannot be read".into()))
+                .map_err(|_| Error::Store("the stored CalDAV account cannot be read".into()))
         })
         .transpose()
     }

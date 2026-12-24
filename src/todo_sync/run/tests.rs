@@ -387,7 +387,7 @@ async fn a_missing_list_with_nothing_in_it_only_says_so() {
     w.once().await;
     let state = w.state().await;
     assert_eq!((state.phase, w.open().await), (Phase::Running, 2));
-    assert!(state.problem.unwrap().contains("no longer in Nextcloud"));
+    assert!(state.problem.unwrap().contains("no longer on the server"));
 }
 
 #[tokio::test]
@@ -581,7 +581,7 @@ async fn a_failed_answer_changes_nothing() {
         assert_eq!((state.phase, w.open().await), (Phase::Held, 8));
         assert_eq!(
             state.problem.as_deref(),
-            Some("Nextcloud answered with status 503.")
+            Some("The server answered with status 503.")
         );
         assert_eq!(state.shown.unwrap().removed_here.len(), 6, "still asked");
     }
@@ -603,7 +603,7 @@ async fn a_refused_password_stops_until_changed() {
     assert_eq!((state.phase, state.next_try), (Phase::Stopped, None));
     assert_eq!(state.last_ok, Some(NOW));
     let problem = state.problem.unwrap();
-    assert_eq!(problem, "Nextcloud refused the user name or password.");
+    assert_eq!(problem, "The server refused the user name or password.");
 
     let requests = w.nc.requests();
     w.core.clock = Clock::Fixed(NOW + 86_400);
