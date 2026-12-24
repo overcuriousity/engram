@@ -470,21 +470,20 @@ impl Applier<'_> {
         {
             core.restore_artifact(&note.id).await?;
         }
-        let mut link = link.clone();
-        if local.moment.is_none()
-            && let Some(id) = core.store.restore_removed(&link.moment_id).await?
-        {
-            link.moment_id = id;
+        if local.moment.is_none() {
+            core.store.restore_removed(&link.moment_id).await?;
         }
         let back = Local::read(core, link.clone()).await?;
         if back.moment.is_none() {
             let tz =
                 w.tz.map_or_else(|| self.tz.name().to_string(), str::to_string);
+            let mut link = link.clone();
             link.dropped = None;
             let fresh = core.note_from_todo(w.base, &tz, link).await?;
             return Ok(Some(fresh));
         }
         core.store.rearm_remind().await?;
+        let mut link = link.clone();
         self.write_here(&back, &mut link, w).await?;
         // The row says so no longer.
         link.dropped = None;

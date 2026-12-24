@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM moments\n          WHERE id = (SELECT n.id FROM moments n JOIN moments d ON d.series_id = n.series_id\n                       WHERE d.id = ?1 AND n.kind = 'due'\n                         AND (n.created_at, n.id) > (d.created_at, d.id)\n                       ORDER BY n.created_at, n.id LIMIT 1)\n            AND artifact_id = (SELECT artifact_id FROM moments WHERE id = ?1)\n            AND label IS (SELECT label FROM moments WHERE id = ?1)\n            AND source = 'armed' AND done_at IS NULL AND moved_at IS NULL\n            AND notified_at IS NULL AND snoozed_until IS NULL\n            AND NOT EXISTS (SELECT 1 FROM todo_links l JOIN todo_links own ON own.account = l.account\n                             WHERE l.moment_id = moments.id AND l.series IS NOT NULL\n                               AND own.moment_id = ?1)\n          RETURNING id AS \"id!\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "moments",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "494d2e7f748c5efc312c0826ae287e9c5813f71b2d2fae87e447bfdf0123f40d"
+}

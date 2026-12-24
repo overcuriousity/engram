@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE todo_links SET moment_id = ?1\n          WHERE moment_id = ?2 AND series IS NOT NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "ca81dcedd703c44348bfe434493cfd3d294af774997eb75f3d97f5c5e06860e9"
+}

@@ -792,9 +792,12 @@ async fn adopt_into_own_series_on(conn: &mut sqlx::SqliteConnection, id: &str) -
 }
 
 /// `source = 'armed'` and untouched only: a row this completion did not create, or with a
-/// history or a name of its own, is not the undo's to delete. `label` is the finished row's.
+/// history or a name of its own, is not the undo's to delete. Nor is one linked to a repeating
+/// to-do where `reopened` has a to-do of its own: that link could not move to it, and both dates
+/// stay open. `label` is the finished row's.
 async fn delete_armed_occurrence(
     conn: &mut sqlx::SqliteConnection,
+    reopened: &str,
     artifact_id: &str,
     rule: &str,
     at: i64,
@@ -805,11 +808,15 @@ async fn delete_armed_occurrence(
           WHERE artifact_id = ? AND kind = 'due' AND rule = ? AND at = ?
             AND source = 'armed' AND label IS ?
             AND done_at IS NULL AND notified_at IS NULL AND snoozed_until IS NULL
+            AND NOT EXISTS (SELECT 1 FROM todo_links l JOIN todo_links own ON own.account = l.account
+                             WHERE l.moment_id = moments.id AND l.series IS NOT NULL
+                               AND own.moment_id = ?)
           RETURNING id AS "id!""#,
         artifact_id,
         rule,
         at,
-        label
+        label,
+        reopened
     )
     .fetch_all(&mut *conn)
     .await?)
@@ -843,6 +850,9 @@ async fn delete_armed_successor(
             AND label IS (SELECT label FROM moments WHERE id = ?1)
             AND source = 'armed' AND done_at IS NULL AND moved_at IS NULL
             AND notified_at IS NULL AND snoozed_until IS NULL
+            AND NOT EXISTS (SELECT 1 FROM todo_links l JOIN todo_links own ON own.account = l.account
+                             WHERE l.moment_id = moments.id AND l.series IS NOT NULL
+                               AND own.moment_id = ?1)
           RETURNING id AS "id!""#,
         id
     )
@@ -1260,7 +1270,8 @@ impl Store {
                 None => vec![],
             }
         } else if let (Some(rule), Some(at)) = (m.rule.as_deref(), reckoned) {
-            delete_armed_occurrence(&mut tx, &m.artifact_id, rule, at, m.label.as_deref()).await?
+            delete_armed_occurrence(&mut tx, id, &m.artifact_id, rule, at, m.label.as_deref())
+                .await?
         } else {
             vec![]
         };
@@ -2000,7 +2011,7 @@ mod tests {
         let conn = async || s.pool.acquire().await.unwrap();
 
         assert!(
-            !delete_armed_occurrence(&mut *conn().await, &aid, rule, 2_000, None)
+            !delete_armed_occurrence(&mut *conn().await, "", &aid, rule, 2_000, None)
                 .await
                 .unwrap()
                 .is_empty()
@@ -2011,7 +2022,7 @@ mod tests {
             "a row no completion created is not the undo's to take"
         );
         assert!(
-            delete_armed_occurrence(&mut *conn().await, &aid, rule, 2_000, None)
+            delete_armed_occurrence(&mut *conn().await, "", &aid, rule, 2_000, None)
                 .await
                 .unwrap()
                 .is_empty(),
