@@ -206,10 +206,25 @@ pub async fn run(core: &Core) -> Result<Outcome> {
     }
 
     // Group first, then decide: resolving pairwise leaves A pointing at a hidden B.
-    let filed = core
+    let mut filed = Vec::new();
+    for p in core
         .store
         .pairs_by_state(crate::store::pairs::PairState::NearIdentical, 500)
-        .await?;
+        .await?
+    {
+        // Out before the clustering, or a to-do would tie two notes together that are not alike.
+        if core.store.names_a_todo_note(&p.a_id, &p.b_id).await? {
+            crate::jobs::dedupe::leave_both(
+                core,
+                &p,
+                crate::jobs::dedupe::TODO,
+                crate::store::pairs::DecidedBy::Model,
+            )
+            .await?;
+        } else {
+            filed.push(p);
+        }
+    }
     let mut clusters = Clusters::default();
     let mut in_a_cluster: HashSet<String> = HashSet::new();
     for p in &filed {

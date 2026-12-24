@@ -91,6 +91,10 @@ pub async fn run(core: &Core, pair_id: &str) -> Result<()> {
         return Ok(());
     };
     let ask = Ask { by, decision };
+    if by == DecidedBy::Model && core.store.names_a_todo_note(&p.a_id, &p.b_id).await? {
+        leave_both(core, &p, super::dedupe::TODO, by).await?;
+        return ask.refused(core).await;
+    }
     // Marked since the model asked: a merge would hide it behind a rewrite.
     if by == DecidedBy::Model && members.iter().any(|m| m.protected) {
         leave_both(core, &p, super::dedupe::PROTECTED, by).await?;

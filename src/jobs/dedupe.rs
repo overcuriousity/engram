@@ -65,6 +65,10 @@ pub(crate) const TAKEN_BACK_OLD: &str =
 /// The reason on a pair left because the base's pick would have hidden a note a person marked.
 pub(crate) const PROTECTED: &str = "protected";
 
+/// The reason on a pair with a to-do's note in it. Nextcloud can put other text on that note at any
+/// time, so it stands for no other note, and no other for it. A person may still pick.
+pub(crate) const TODO: &str = "a to-do's note takes part in no replacement; both stay as they are";
+
 /// Whether carrying out `pick` would hide a note marked "keep as written".
 async fn hides_a_protected(core: &Core, pair: &ArtifactPair, pick: &str) -> Result<bool> {
     let hidden: &[&String] = match pick {
@@ -258,6 +262,9 @@ pub async fn run(core: &Core, pair_id: &str) -> Result<()> {
     if p.state != PairState::Pending || p.synthesis_asked {
         return Ok(());
     }
+    if core.store.names_a_todo_note(&p.a_id, &p.b_id).await? {
+        return leave_both(core, &p, TODO, DecidedBy::Model).await;
+    }
     let Some(Members {
         members,
         root_map,
@@ -327,6 +334,10 @@ pub(crate) async fn carry_out(
     decision_id: &str,
 ) -> Result<Vec<String>> {
     let by = DecidedBy::Model;
+    if core.store.names_a_todo_note(&pair.a_id, &pair.b_id).await? {
+        leave_both(core, pair, TODO, by).await?;
+        return Ok(vec![]);
+    }
     if hides_a_protected(core, pair, pick).await? {
         leave_both(core, pair, PROTECTED, by).await?;
         return Ok(vec![]);

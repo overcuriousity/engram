@@ -71,7 +71,8 @@ impl Core {
     /// The to-do's text over the note's and over its kept original. The caller stores the link's
     /// new `note_text`, which is `text_of` the same parts. Where the note already says this, only
     /// the original follows, so that is also how a person's edit in engram is settled. Nothing
-    /// happens to a note the to-do did not make, or once its reminder has moved to another note.
+    /// happens to a note the to-do did not make or that is in Trash, or once its reminder has moved
+    /// to another note.
     pub async fn rewrite_todo_note(
         &self,
         link: &Link,
@@ -80,6 +81,7 @@ impl Core {
     ) -> Result<()> {
         let text = text_of(title, description);
         let (title, _) = parts_of(&text);
+        self.free_what_it_stood_for(link, &text).await?;
         if let Some(artifact_id) = self
             .store
             .rewrite_todo_note(&link.uid, &link.moment_id, &title, &text)
@@ -92,15 +94,50 @@ impl Core {
         Ok(())
     }
 
+    /// A person may have hidden another note behind this one. Under a new text it no longer says
+    /// what that note said. Before the rewrite, so a failure here is met again by the next one.
+    async fn free_what_it_stood_for(&self, link: &Link, text: &str) -> Result<()> {
+        use crate::store::actions::{Kind, UndoneBy};
+        let Some(m) = self.store.moment(&link.moment_id).await? else {
+            return Ok(());
+        };
+        let note = self.store.get_artifact(&m.artifact_id).await?;
+        if note.text == text
+            || note.status == ArtifactStatus::Trashed
+            || !self.store.is_todo_note(&m.id, &note.id).await?
+        {
+            return Ok(());
+        }
+        for id in self.store.artifacts_superseded_by(&note.id).await? {
+            // What a person put in Trash since stays there.
+            if self.store.get_artifact(&id).await?.status == ArtifactStatus::Trashed {
+                continue;
+            }
+            self.unsupersede(&id).await?;
+            self.store
+                .undo_action_on(
+                    &id,
+                    Kind::Supersede,
+                    UndoneBy::Evidence,
+                    "what replaced it was rewritten in Nextcloud",
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
     /// The to-do of an open reminder was deleted in Nextcloud. Its note goes to Trash, the reminder
     /// still on it, where nobody added anything to it; else the reminder alone goes. True when the
-    /// note went to Trash.
+    /// note went to Trash or is there already, so a pass may ask again.
     pub async fn remove_for_todo(&self, link: &Link) -> Result<bool> {
         let Some(m) = self.store.moment(&link.moment_id).await? else {
             return Ok(false);
         };
         if m.done_at.is_some() {
             return Ok(false);
+        }
+        if self.store.get_artifact(&m.artifact_id).await?.status == ArtifactStatus::Trashed {
+            return Ok(true);
         }
         let trashed = link.made_there && self.is_untouched(link, &m.artifact_id).await?;
         if trashed {
@@ -117,8 +154,7 @@ impl Core {
         let Some(synced) = link.note_text.as_deref() else {
             return Ok(false);
         };
-        Ok(note.status != ArtifactStatus::Trashed
-            && note.text == synced
+        Ok(note.text == synced
             && note.title.as_deref() == Some(parts_of(synced).0.as_str())
             && self
                 .store
@@ -167,7 +203,8 @@ mod tests {
 
     const ACCOUNT: &str = "ada@https://cloud.example";
     const NOW: i64 = 1_787_320_320;
-    const LATER: i64 = NOW + 30 * 86_400;
+    /// Ahead of the real clock too, which most of these run on.
+    const LATER: i64 = 4_000_000_000;
 
     fn side(title: &str, description: &str, due: Option<i64>) -> Side {
         Side {
@@ -705,5 +742,200 @@ mod tests {
         assert!(core.store.open_due(NOW, i64::MAX).await.unwrap().is_empty());
         let done = core.store.moment(&first).await.unwrap().unwrap();
         assert!(done.done_at.is_some());
+    }
+
+    /// A person's note that says what the to-do says, and the pair of the two.
+    async fn beside_an_equal_note(core: &Core) -> (Link, String, i64) {
+        let l = arrives(core, "u1", &side("Water the plants", "", Some(LATER))).await;
+        drain(core).await;
+        let ordinary = crate::jobs::consolidate::tests::seed_rows(
+            core,
+            "my own list",
+            &[(Some("Water the plants"), "Water the plants", [1.0, 0.0])],
+        )
+        .await
+        .remove(0);
+        // Newest wins, so each of the two is once the one to be kept.
+        let pair = crate::jobs::dedupe::tests::queue_pair(core, &l.artifact_id, &ordinary).await;
+        (l, ordinary, pair)
+    }
+
+    async fn made_at(core: &Core, id: &str, at: i64) {
+        sqlx::query!("UPDATE artifacts SET created_at = ? WHERE id = ?", at, id)
+            .execute(&core.store.pool)
+            .await
+            .unwrap();
+    }
+
+    async fn both_visible(core: &Core, l: &Link, ordinary: &str) {
+        assert!(note(core, l).await.in_results());
+        assert!(
+            core.store
+                .get_artifact(ordinary)
+                .await
+                .unwrap()
+                .in_results()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_sweep_hides_no_note_behind_an_equal_todo_nor_the_reverse() {
+        for todo_is_newer in [true, false] {
+            let core = test_core().await;
+            let (l, ordinary, pair) = beside_an_equal_note(&core).await;
+            made_at(&core, &l.artifact_id, 100 + i64::from(todo_is_newer)).await;
+            made_at(&core, &ordinary, 101 - i64::from(todo_is_newer)).await;
+            core.store
+                .set_pair_state(
+                    pair,
+                    PairState::NearIdentical,
+                    None,
+                    crate::store::pairs::DecidedBy::Model,
+                )
+                .await
+                .unwrap();
+            crate::jobs::consolidate::run(&core).await.unwrap();
+            both_visible(&core, &l, &ordinary).await;
+            assert_eq!(
+                core.store.get_pair(pair).await.unwrap().state,
+                PairState::NoConflict,
+                "settled, not met again by every sweep"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_todo_ties_no_two_notes_into_one_cluster() {
+        let core = test_core().await;
+        let (l, ordinary, _) = beside_an_equal_note(&core).await;
+        let other = crate::jobs::consolidate::tests::seed_rows(
+            &core,
+            "another list",
+            &[(None, "Water the plants, but the big ones", [1.0, 0.0])],
+        )
+        .await
+        .remove(0);
+        crate::jobs::dedupe::tests::queue_pair(&core, &l.artifact_id, &other).await;
+        sqlx::query!("UPDATE artifact_pairs SET state = 'near_identical'")
+            .execute(&core.store.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            core.store
+                .pairs_by_state(PairState::NearIdentical, 10)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        crate::jobs::consolidate::run(&core).await.unwrap();
+        both_visible(&core, &l, &ordinary).await;
+        assert!(core.store.get_artifact(&other).await.unwrap().in_results());
+    }
+
+    #[tokio::test]
+    async fn no_model_is_asked_whether_a_todo_repeats_a_note() {
+        for pick in ["a_replaces_b", "b_replaces_a", "duplicate", "vacuous"] {
+            let mut core = test_core().await;
+            let (l, ordinary, pair) = beside_an_equal_note(&core).await;
+            let decider = crate::jobs::dedupe::tests::deciding(&mut core, pick, 0.99);
+            // The mark is a person's to take off; the origin is not.
+            core.store
+                .set_protected(&l.artifact_id, false)
+                .await
+                .unwrap();
+            crate::jobs::dedupe::run(&core, &pair.to_string())
+                .await
+                .unwrap();
+            assert_eq!(decider.calls(), 0);
+            let settled = core.store.get_pair(pair).await.unwrap();
+            assert_eq!(settled.state, PairState::NoConflict);
+
+            // A decision made before this rule, on its way to being applied.
+            crate::jobs::dedupe::carry_out(&core, &settled, pick, "d")
+                .await
+                .unwrap();
+            both_visible(&core, &l, &ordinary).await;
+            assert!(!core.store.get_pair(pair).await.unwrap().synthesis_asked);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rewrite_frees_what_a_person_hid_behind_the_todo() {
+        let core = test_core().await;
+        let (l, ordinary, _) = beside_an_equal_note(&core).await;
+        core.supersede(&ordinary, &l.artifact_id).await.unwrap();
+
+        core.rewrite_todo_note(&l, "Water the plants", "")
+            .await
+            .unwrap();
+        assert!(
+            !core
+                .store
+                .get_artifact(&ordinary)
+                .await
+                .unwrap()
+                .in_results(),
+            "the same text still stands for it"
+        );
+        core.rewrite_todo_note(&l, "Feed the cat", "")
+            .await
+            .unwrap();
+        both_visible(&core, &l, &ordinary).await;
+        assert_eq!(note(&core, &l).await.text, "Feed the cat");
+    }
+
+    #[tokio::test]
+    async fn a_removal_can_be_repeated() {
+        let core = test_core().await;
+        let l = arrives(&core, "u1", &side("Water the plants", "", Some(LATER))).await;
+        assert!(core.remove_for_todo(&l).await.unwrap());
+        assert!(core.remove_for_todo(&l).await.unwrap());
+        assert!(!is_refused(&core, &l).await);
+        core.restore_artifact(&l.artifact_id).await.unwrap();
+        let open = core.store.open_due(NOW, i64::MAX).await.unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].moment.id, l.moment_id);
+    }
+
+    #[tokio::test]
+    async fn a_rewrite_leaves_a_note_in_trash_alone() {
+        let core = test_core().await;
+        let l = arrives(&core, "u1", &side("Water the plants", "", Some(LATER))).await;
+        drain(&core).await;
+        core.trash_artifact(&l.artifact_id).await.unwrap();
+        core.rewrite_todo_note(&l, "Feed the cat", "")
+            .await
+            .unwrap();
+        assert_eq!(note(&core, &l).await.text, "Water the plants");
+        assert_eq!(corpus_of(&core, &l).await.raw_text, "Water the plants");
+        assert!(
+            !core
+                .store
+                .live_job(Stage::Embed, &l.artifact_id)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restore_from_trash_arms_the_push_again() {
+        use crate::jobs::remind::REMIND_TARGET;
+        let core = test_core().await;
+        core.store
+            .control
+            .set_notify(
+                &core.store.subject,
+                &serde_json::json!({"gotify": {"url": "https://push.example/message", "token": "t"}}),
+            )
+            .await
+            .unwrap();
+        let armed = || core.store.live_job(Stage::Remind, REMIND_TARGET);
+        let l = arrives(&core, "u1", &side("Water the plants", "", Some(LATER))).await;
+        assert!(armed().await.unwrap());
+        core.remove_for_todo(&l).await.unwrap();
+        assert!(!armed().await.unwrap());
+        core.restore_artifact(&l.artifact_id).await.unwrap();
+        assert!(armed().await.unwrap());
     }
 }

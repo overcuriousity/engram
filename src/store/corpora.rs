@@ -916,6 +916,19 @@ impl Store {
         Ok(n > 0)
     }
 
+    pub async fn names_a_todo_note(&self, a_id: &str, b_id: &str) -> Result<bool> {
+        let n: i64 = sqlx::query_scalar!(
+            "SELECT COUNT(*) FROM artifacts a JOIN corpora c ON c.id = a.corpus_id
+              WHERE a.id IN (?, ?) AND c.origin = ?",
+            a_id,
+            b_id,
+            ORIGIN_TODO
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(n > 0)
+    }
+
     /// Source, window and note together. The note's id where its own text or title changed and it
     /// needs a new vector. See `Core::rewrite_todo_note`.
     pub async fn rewrite_todo_note(
@@ -927,13 +940,14 @@ impl Store {
     ) -> Result<Option<String>> {
         let at = now();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        // As `is_todo_note`.
+        // As `is_todo_note`; what is in Trash comes back as it went in.
         let Some(note) = sqlx::query!(
             r#"SELECT a.id AS "id!", a.text, a.title, c.id AS "corpus_id!"
                  FROM moments m
                  JOIN artifacts a ON a.id = m.artifact_id
                  JOIN corpora c ON c.id = a.corpus_id
-                WHERE m.id = ? AND c.origin = ? AND COALESCE(m.origin_corpus_id, c.id) = c.id"#,
+                WHERE m.id = ? AND c.origin = ? AND COALESCE(m.origin_corpus_id, c.id) = c.id
+                  AND a.status <> 'trashed'"#,
             moment_id,
             ORIGIN_TODO
         )
