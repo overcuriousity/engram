@@ -69,6 +69,21 @@ pub(crate) struct SegmentRow {
     pub last_error: Option<String>,
 }
 
+/// `query_as!` over `segments`, given what follows its `FROM`. Names the columns: the macro reads by
+/// position, and a base that gained a column by `ALTER TABLE` has it at the end.
+macro_rules! segment_rows {
+    ($($rest:tt)+) => {
+        sqlx::query_as!(
+            $crate::store::segments::SegmentRow,
+            "SELECT segments.corpus_id, segments.idx, segments.start_line, segments.end_line,
+                    segments.text, segments.carry_lines, segments.state, segments.keep_artifacts,
+                    segments.no_promote, segments.attempts, segments.last_error
+               FROM segments "
+                + $($rest)+
+        )
+    };
+}
+
 fn row_to_segment(r: SegmentRow) -> Segment {
     Segment {
         corpus_id: r.corpus_id,
@@ -144,13 +159,9 @@ impl Store {
     }
 
     pub async fn segments_for_corpus(&self, corpus_id: &str) -> Result<Vec<Segment>> {
-        let rows = sqlx::query_as!(
-            crate::store::segments::SegmentRow,
-            "SELECT * FROM segments WHERE corpus_id = ? ORDER BY idx",
-            corpus_id
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = segment_rows!("WHERE corpus_id = ? ORDER BY idx", corpus_id)
+            .fetch_all(&self.pool)
+            .await?;
         Ok(rows.into_iter().map(row_to_segment).collect())
     }
 
