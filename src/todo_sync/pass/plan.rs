@@ -225,7 +225,17 @@ pub async fn plan(core: &Core, client: &Client, s: &Settings<'_>) -> Result<Plan
         seen: Vec::new(),
     };
     for (local, at) in locals.iter().zip(&at) {
+        let steps = p.steps.len();
         p.linked(&mut remote, local, *at).await?;
+        let is_found = at.is_some_and(|n| match &remote.entries[n].content {
+            Content::Unanswered => false,
+            Content::Todo(todo, _) => !todo.repeats,
+            Content::Known | Content::Unreadable(_) => true,
+        });
+        // Any other step of the pair clears the mark itself.
+        if local.link.keep && is_found && p.steps.len() == steps {
+            p.steps.push(Step::Found(local.link.clone()));
+        }
     }
     let mut candidates = p.candidates(&locals).await?;
     p.unlinked(&remote, &locals, &known, &mut candidates)
@@ -503,7 +513,10 @@ impl Planner<'_> {
             _ => here,
         };
         let twin = match there {
-            There::Repeats => Twin::Nowhere,
+            There::Repeats => Twin::Repeats {
+                list: now.list.clone(),
+                href: now.href.clone(),
+            },
             _ => Twin::Everywhere,
         };
         let pair = self.judge(local.clone(), now, here, there, entry);

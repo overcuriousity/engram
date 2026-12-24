@@ -469,9 +469,11 @@ impl Store {
         save_on(&mut conn, l, l.edited).await
     }
 
-    pub async fn keep_todo_link(&self, account: &str, uid: &str) -> Result<()> {
+    /// `Link::keep` alone.
+    pub async fn keep_todo_link(&self, account: &str, uid: &str, keep: bool) -> Result<()> {
         sqlx::query!(
-            "UPDATE todo_links SET keep = 1 WHERE account = ? AND uid = ?",
+            "UPDATE todo_links SET keep = ? WHERE account = ? AND uid = ?",
+            keep,
             account,
             uid
         )

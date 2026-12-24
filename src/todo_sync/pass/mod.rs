@@ -64,6 +64,8 @@ pub enum Step {
     Link(Pair),
     /// A linked pair, and one that comes back after it was set aside.
     Pair(Pair),
+    /// The to-do of a kept pair is there, and there is nothing else to do for it now.
+    Found(Link),
 }
 
 pub struct Import {
@@ -82,11 +84,15 @@ pub struct Export {
 }
 
 /// Where a to-do under the UID it had has to be ruled out before a reminder goes out.
-#[derive(Clone, Copy, PartialEq)]
 enum Twin {
     Nowhere,
     Ticked,
     Everywhere,
+    /// It is known to be there, and no longer the pair's while it repeats.
+    Repeats {
+        list: String,
+        href: String,
+    },
 }
 
 pub struct Pair {
@@ -157,7 +163,7 @@ impl Plan {
     fn pairs(&self) -> impl Iterator<Item = &Pair> {
         self.steps.iter().filter_map(|s| match s {
             Step::Link(p) | Step::Pair(p) => Some(p),
-            Step::ImportNew(_) | Step::ExportNew(_) => None,
+            Step::ImportNew(_) | Step::ExportNew(_) | Step::Found(_) => None,
         })
     }
 
@@ -168,7 +174,7 @@ impl Plan {
             // Its UID may be another one next time.
             Step::ExportNew(e) => Some(format!("there {}", e.link.moment_id)),
             Step::Link(p) | Step::Pair(p) if p.comes_back() => Some(format!("here {}", p.link.uid)),
-            Step::Link(_) | Step::Pair(_) => None,
+            Step::Link(_) | Step::Pair(_) | Step::Found(_) => None,
         };
         self.steps.iter().filter_map(one).collect()
     }
