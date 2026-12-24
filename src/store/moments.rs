@@ -1067,7 +1067,12 @@ impl Store {
             .fetch_optional(&mut *tx)
             .await?;
             open = Some(match there {
-                Some(there) => there,
+                Some(there) => {
+                    sqlx::query!("UPDATE moments SET rule = ? WHERE id = ?", n.rule, there)
+                        .execute(&mut *tx)
+                        .await?;
+                    there
+                }
                 None => arm_on(&mut tx, id, n).await?,
             });
         }
@@ -1208,8 +1213,20 @@ impl Store {
         Ok(!gone.is_empty())
     }
 
-    /// `delete_armed_occurrence` where the date was given, so no rule finds it: the row written next
-    /// in the series, on the same terms. Where that one is done, a later row is not this undo's.
+    /// Whether a row was written after this one in its series. False without a series.
+    pub async fn has_later_in_series(&self, id: &str) -> Result<bool> {
+        let n: i64 = sqlx::query_scalar!(
+            "SELECT COUNT(*) FROM moments n JOIN moments d ON d.series_id = n.series_id
+              WHERE d.id = ? AND n.kind = 'due' AND (n.created_at, n.id) > (d.created_at, d.id)",
+            id
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(n > 0)
+    }
+
+    /// `delete_armed_occurrence` for a row with a series: the row written next in it, whatever date
+    /// it was given, on the same terms. Where that one is done, a later row is not this undo's.
     pub async fn delete_armed_successor(&self, id: &str) -> Result<bool> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let gone: Option<String> = sqlx::query_scalar!(
