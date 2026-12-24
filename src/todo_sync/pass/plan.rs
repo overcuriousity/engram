@@ -484,25 +484,25 @@ impl Planner<'_> {
                             series: link.series.clone(),
                             closed_early: false,
                             drops_rules: false,
-                            is_refit: false,
+                            is_owed: link.refused.is_some()
+                                && link.series.as_ref().is_some_and(|s| s.owed),
+                            done_at: None,
                         };
                         (there_of(&known.side), Some(known))
                     }
                     Content::Todo(todo, ics)
                         if todo.repeats
                             && let Some(known) = &link.series
-                            && ical::has_rule_of(ics, known, self.tz) =>
+                            && ical::has_rule_of(ics, known) =>
                     {
                         // Only its dates left the rule: nobody ended this pair.
-                        let new = ical::refit(ics, known, self.tz, self.core.clock.now());
-                        let Some((new, todo)) =
-                            new.and_then(|n| ical::read(&n, self.tz).map(|t| (n, t)))
-                        else {
+                        let now = self.core.clock.now();
+                        let Some((new, todo)) = ical::refit(ics, known, self.tz, now) else {
                             self.note_seen(e, Why::Repeats, Some(&todo.side.title));
                             return Ok(());
                         };
                         let entry = Entry {
-                            is_refit: true,
+                            is_owed: true,
                             ..fetched(e, &todo, &new)
                         };
                         (there_of(&todo.side), Some(entry))
@@ -671,7 +671,7 @@ impl Planner<'_> {
             turn: turn.map(Box::new),
         };
         let h = match &here {
-            Here::Hidden if entry.is_refit => return None,
+            Here::Hidden if entry.is_owed => return None,
             Here::Hidden => {
                 // Compared once the note shows again; until then only its place is noted.
                 let is_same = is_same_rule && entry.series.is_some() && !entry.closed_early;
@@ -700,8 +700,8 @@ impl Planner<'_> {
         };
 
         let mut turn = self.turn_of(&local, &entry)?;
-        if entry.is_refit && !turn.asks() && turn.series.is_some() {
-            turn.ask = Ask::Refit;
+        if entry.is_owed && !turn.asks() && turn.series.is_some() {
+            turn.ask = Ask::CatchUp;
         }
         // Without the date and the done mark, which the turn settles.
         let texts = |s: &Side| Side {
@@ -762,6 +762,7 @@ impl Planner<'_> {
             series: entry.series.as_ref(),
             closed_early: entry.closed_early,
             drops_rules: entry.drops_rules,
+            done_at: entry.done_at,
         };
         let series = link.series.as_ref().or(entry.series.as_ref())?;
         let ours = local.ours(series)?;
@@ -1109,7 +1110,8 @@ fn fetched(e: &Found, todo: &Todo, ics: &str) -> Entry {
         series: todo.series.clone(),
         closed_early: todo.closed_early,
         drops_rules: todo.drops_rules,
-        is_refit: false,
+        is_owed: todo.is_behind,
+        done_at: todo.done_at,
     }
 }
 

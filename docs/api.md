@@ -261,8 +261,9 @@ reminder, which stands at the open date.
 
 - Ticking a date, on either side, moves the to-do on to the next one: engram writes the new date
   into the same entry and lowers its count, if it has one. The server therefore keeps no list of
-  ticked dates; engram does. Ticked in engram, the next date lies ahead of now, and dates missed
-  in between are passed over.
+  ticked dates; engram does. Where an app ticks a date as an exception to the series, as Thunderbird
+  does, that exception stays in the entry, and unticking it there later does not reopen the date.
+  Ticked in engram, the next date lies ahead of now, and dates missed in between are passed over.
 - An app that completes the whole entry while dates remain has ticked one date: engram opens it
   again at the next. To end a series before its last date, delete the to-do or the reminder.
   After its last date it is done on both sides. Where another app than the BOOX calendar takes the

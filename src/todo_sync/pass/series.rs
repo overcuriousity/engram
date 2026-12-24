@@ -29,8 +29,7 @@ fn compose(
     // One the server would not take before is fetched as it is there.
     if was.repeats {
         let fits = known.and_then(|k| ical::refit(ics, k, tz, now));
-        new = fits.ok_or(Refusal::Unreadable)?;
-        was = ical::read(&new, tz).ok_or(Refusal::Unreadable)?;
+        (new, was) = fits.ok_or(Refusal::Unreadable)?;
     }
     let restore = known.filter(|_| was.series.is_none());
     let left = turn.series.as_ref().and_then(|s| s.left);
@@ -49,7 +48,11 @@ fn compose(
         ical::set_rule(ics, rule.as_deref(), left, tz, now)
     };
     match ask {
-        Ask::Nothing | Ask::Refit => {}
+        Ask::Nothing => {}
+        Ask::CatchUp => {
+            let open = was.series.as_ref().filter(|_| !turn.over);
+            new = ical::advance(&new, open.map(|s| s.slot), left, None, tz, now)?;
+        }
         Ask::Bring => {
             let at = turn.due.ok_or(Refusal::Unfollowable)?;
             new = ical::bring_to(&new, at, tz, now)?;
@@ -100,7 +103,7 @@ fn as_written(turn: Turn, read: &Todo) -> Turn {
     if let (Some(at), Some(now)) = (&mut t.series, &read.series) {
         at.rule.clone_from(&now.rule);
         at.lines.clone_from(&now.lines);
-        (at.asked, at.sent) = (None, None);
+        (at.asked, at.sent, at.owed) = (None, None, false);
         // The date has a VTODO of its own where its due is not the rule's.
         if !t.over && (is_later || is_new_rule || Some(now.slot) != read.side.due) {
             (at.slot, at.left) = (now.slot, now.left);
@@ -202,7 +205,9 @@ impl Applier<'_> {
             link.note_text = Some(base.description.clone());
         }
 
-        let is_date_refused = is_refused && turn.asks();
+        // What the entry owes changes no date of engram's.
+        let is_owed_there = matches!(turn.ask, Ask::CatchUp | Ask::Bring);
+        let is_date_refused = is_refused && turn.asks() && !is_owed_there;
         let retitle =
             local.is_own() && !is_refused && local.note.as_ref().is_some_and(|n| n.is_renamed());
         let is_texted = here.title.is_some() || here.description.is_some() || retitle;
@@ -355,6 +360,13 @@ impl Applier<'_> {
             link.refused = Some(link.base.clone());
             let texts = without(&base, &there, &entry.side);
             (link.base.title, link.base.description) = (texts.title, texts.description);
+            match (&mut link.series, turn.ask) {
+                (Some(series), Ask::CatchUp) => series.owed = true,
+                (None, Ask::Bring) => {
+                    (link.base.due, link.base.all_day) = (entry.side.due, entry.side.all_day);
+                }
+                _ => {}
+            }
             link.etag = Some(entry.etag);
             store.save_todo_link(&link).await?;
             return Ok(Did::Refused);

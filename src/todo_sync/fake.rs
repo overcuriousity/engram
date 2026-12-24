@@ -35,6 +35,7 @@ struct State {
     log: Vec<String>,
     fail_next: Option<u16>,
     refused: BTreeMap<String, u16>,
+    unwritable: std::collections::BTreeSet<String>,
     withheld: Vec<String>,
     drop_answer: bool,
     before_write: Option<Hook>,
@@ -292,6 +293,12 @@ impl FakeCalDav {
 
     pub fn accept(&self, href: &str) {
         self.state().refused.remove(&decode(href));
+        self.state().unwritable.remove(&decode(href));
+    }
+
+    /// Only a write to it is refused, with a 403.
+    pub fn refuse_writes(&self, href: &str) {
+        self.state().unwritable.insert(decode(href));
     }
 
     /// The entry at `href` is listed, and missing from the answer when asked for.
@@ -396,6 +403,9 @@ impl FakeCalDav {
             return Answer::status(401).with("WWW-Authenticate", "Basic realm=\"x\"".into());
         }
         let path = decode(&r.path);
+        if r.method == "PUT" && state.unwritable.contains(&path) {
+            return Answer::status(403);
+        }
         if let Some(status) = state.refused.get(&path) {
             return Answer::status(*status);
         }

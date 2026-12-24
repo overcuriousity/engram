@@ -57,6 +57,7 @@ pub(super) struct Theirs<'a> {
     pub series: Option<&'a Series>,
     pub closed_early: bool,
     pub drops_rules: bool,
+    pub done_at: Option<i64>,
 }
 
 /// What engram's rows need, besides being placed at the open date.
@@ -83,8 +84,8 @@ pub(super) enum Ask {
     Move,
     /// The last date is done.
     Finish,
-    /// Its rule goes along with the date somebody moved there.
-    Refit,
+    /// The entry itself goes where it reads as being; see `Entry::is_owed`.
+    CatchUp,
     /// No series any more, it goes from the date it was left at to the open one.
     Bring,
 }
@@ -138,6 +139,7 @@ fn place(known: &Known, theirs: &Theirs, due: Option<i64>, tz: Tz) -> (Moved, Se
         row: old.row.clone(),
         asked: old.asked.clone(),
         sent: None,
+        owed: false,
         ..now.clone()
     };
     if known.is_new {
@@ -370,7 +372,10 @@ fn at_open_date(known: &Known, theirs: &Theirs, now: i64, tz: Tz) -> (Side, bool
     // Before its day, a tick is one of a date that has passed.
     let day =
         |at| chrono::DateTime::from_timestamp(at, 0).map(|d| d.with_timezone(&tz).date_naive());
-    if !known.base.done && side.due < Some(known.series.slot) && day(now) < day(open) {
+    if !known.base.done
+        && side.due < Some(known.series.slot)
+        && day(theirs.done_at.unwrap_or(now)) < day(open)
+    {
         side.done = false;
     }
     side.due = Some(open);
@@ -681,6 +686,7 @@ mod tests {
             row: Some("r".into()),
             asked: None,
             sent: None,
+            owed: false,
         }
     }
 
@@ -747,6 +753,7 @@ mod tests {
             series: left.map(|_| &now),
             closed_early: matches!(entry, Entry::Closed(..)),
             drops_rules: matches!(entry, Entry::Rewritten(..)),
+            done_at: None,
         };
         let known = Known {
             series: known,
@@ -775,6 +782,7 @@ mod tests {
                 series: Some(known.series),
                 closed_early,
                 drops_rules: false,
+                done_at: None,
             };
             assert_eq!(judge(&known, &ours, &theirs, NOW, BERLIN), None);
         }
@@ -1067,6 +1075,7 @@ mod tests {
                 series: Some(&now),
                 closed_early: false,
                 drops_rules: false,
+                done_at: None,
             };
             let t = judge(&known, &ours, &theirs, NOW, BERLIN).unwrap();
             assert_eq!(
@@ -1213,6 +1222,7 @@ mod tests {
                 series: Some(now),
                 closed_early: false,
                 drops_rules: false,
+                done_at: None,
             };
             super::judge(&known, ours, &theirs, NOW, BERLIN).unwrap()
         };

@@ -49,6 +49,9 @@ pub struct Series {
     /// after it, the next one would take the new date for one more move.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent: Option<Underway>,
+    /// The entry itself is not where it reads as being, and the server would not take that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]

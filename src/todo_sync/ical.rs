@@ -25,6 +25,10 @@ pub struct Todo {
     pub closed_early: bool,
     /// Written by a program known to drop rules.
     pub drops_rules: bool,
+    /// Exceptions ticked the date the entry itself is still at.
+    pub is_behind: bool,
+    /// When it was completed, where it says so.
+    pub done_at: Option<i64>,
 }
 
 impl Todo {
@@ -586,49 +590,50 @@ fn named_anew(rule: &str, start: NaiveDate) -> String {
     new
 }
 
-/// The rule of an entry with `named_anew` for the start it has, where either is the one `known`
-/// has: then only its dates were changed. Its end is no matter here.
-fn known_rule(c: &Component, lines: &[Line], known: &Series, default_tz: Tz) -> Option<String> {
-    let rule = &c.find(lines, "RRULE")?.value;
+/// Whether the entry still has the rule of `known`, so that only its dates can have been changed. Its
+/// end is no matter here.
+pub fn has_rule_of(ics: &str, known: &Series) -> bool {
     let bare = |rule: &str| with_part(&with_part(rule, "COUNT", None), "UNTIL", None);
-    let mut kept = known.lines.iter().cloned().map(Line::parse);
-    let old = bare(&kept.find(|l| l.name == "RRULE")?.value);
-    let first = c.find(lines, "DTSTART").or_else(|| c.find(lines, "DUE"));
-    let anew = first.and_then(|l| {
-        let start = when(l, default_tz)?;
-        let zone = clock(l).unwrap_or(default_tz);
-        let day = start.day.or_else(|| Some(local_in(start.at, zone)?.date()));
-        Some(named_anew(rule, day?))
-    });
-    let anew = anew.unwrap_or_else(|| rule.clone());
-    [rule, &anew]
-        .iter()
-        .any(|r| is_same_rule(&bare(r), &old))
-        .then_some(anew)
-}
-
-/// Whether the entry still has the rule of `known`, so that nobody gave it another one.
-pub fn has_rule_of(ics: &str, known: &Series, default_tz: Tz) -> bool {
     let lines = content_lines(ics);
     let todos = vtodos(&lines);
-    master(&todos, &lines).is_some_and(|c| known_rule(c, &lines, known, default_tz).is_some())
+    let rule = master(&todos, &lines).and_then(|c| c.find(&lines, "RRULE"));
+    let mut kept = known.lines.iter().cloned().map(Line::parse);
+    let old = kept.find(|l| l.name == "RRULE");
+    matches!((rule, old), (Some(now), Some(old)) if is_same_rule(&bare(&now.value), &bare(&old.value)))
 }
 
-/// An entry whose dates another app moved off the day its rule names, with the rule moved along.
-/// `None` where it would not be the series `known` even so.
-pub fn refit(ics: &str, known: &Series, default_tz: Tz, now: i64) -> Option<String> {
+/// An entry whose dates another app moved off the day its rule names, with the rule moved along, and
+/// as it reads then; its `lines` have the rule still on the server. `None` where that does not do.
+pub fn refit(ics: &str, known: &Series, default_tz: Tz, now: i64) -> Option<(String, Todo)> {
+    if !has_rule_of(ics, known) {
+        return None;
+    }
     let lines = content_lines(ics);
     let todos = vtodos(&lines);
     let c = master(&todos, &lines)?;
-    let rule = known_rule(c, &lines, known, default_tz)?;
-    let params = c.find(&lines, "RRULE")?.params.concat();
+    let rule = c.find(&lines, "RRULE")?;
+    let first = c
+        .find(&lines, "DTSTART")
+        .or_else(|| c.find(&lines, "DUE"))?;
+    let start = when(first, default_tz)?;
+    let zone = clock(first).unwrap_or(default_tz);
+    let day = start
+        .day
+        .or_else(|| Some(local_in(start.at, zone)?.date()))?;
     let (new, ()) = rewrite(ics, &lines, c, |e| {
-        e.set("RRULE", &params, &rule);
+        let value = named_anew(&rule.value, day);
+        e.set("RRULE", &rule.params.concat(), &value);
         e.stamp(now);
     });
     let bare = |rule: &str| with_part(rule, "UNTIL", None);
-    let series = read(&new, default_tz)?.series?;
-    is_same_rule(&bare(&series.rule), &bare(&known.rule)).then_some(new)
+    let mut todo = read(&new, default_tz)?;
+    let series = todo.series.as_mut()?;
+    let is_rule = |l: &String| Line::parse(l.clone()).name == "RRULE";
+    series.lines.clone_from(&known.lines);
+    for line in series.lines.iter_mut().filter(|l| is_rule(l)) {
+        *line = rule.raw.trim_end_matches(['\r', '\n']).to_owned();
+    }
+    is_same_rule(&bare(&series.rule), &bare(&known.rule)).then_some((new, todo))
 }
 
 /// The starts' rule as one for the dues. Where these fall on other days, only a rule that says the
@@ -676,6 +681,8 @@ struct Standing {
     /// The start of the open date, or of the last one where every date has passed.
     day: NaiveDate,
     is_over: bool,
+    /// Exceptions ticked or cancelled the date the entry itself is at.
+    is_behind: bool,
     /// Dates follow the open one.
     has_more: bool,
     /// What `EXDATE` names. Stepped over, never a sign that the dates before it have passed.
@@ -741,6 +748,8 @@ impl Standing {
             return None;
         }
         let day = last?;
+        let own = count.first.date();
+        let is_behind = passed.is_some() && !is_ahead(0, own);
         Some(Standing {
             alone: open.iter().find(|(d, _)| *d == day).map(|(_, i)| *i),
             count,
@@ -748,6 +757,7 @@ impl Standing {
             before,
             day,
             is_over: found.is_none(),
+            is_behind,
             has_more,
             left_out,
         })
@@ -922,6 +932,11 @@ pub fn read(ics: &str, default_tz: Tz) -> Option<Todo> {
         series: None,
         repeats: false,
         closed_early: false,
+        is_behind: false,
+        done_at: c
+            .find(&lines, "COMPLETED")
+            .and_then(|l| when(l, default_tz))
+            .map(|w| w.at),
         drops_rules: lines
             .iter()
             .any(|l| l.name == "PRODID" && l.value.trim().starts_with(DROPS_RULES)),
@@ -968,6 +983,7 @@ fn read_series(todo: &mut Todo, todos: &[Component], lines: &[Line], default_tz:
     let is_closed = side.done;
     side.done = s.is_over || (is_closed && !s.has_more);
     todo.closed_early = is_closed && !side.done;
+    todo.is_behind = s.is_behind && !(is_closed && s.is_over);
     let zone = s.count.named.filter(|_| !s.count.due_on_days);
     todo.tz = zone.map(|z| z.name().to_owned());
     todo.series = Some(Series {

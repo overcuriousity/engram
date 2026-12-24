@@ -247,7 +247,7 @@ impl Applier<'_> {
         let entry = self.client.fetch(list, &[href.to_owned()]).await?.pop();
         Ok(entry.is_some_and(|e| {
             ical::read(&e.ics, self.tz).is_some_and(|t| t.repeats)
-                && !known.is_some_and(|k| ical::has_rule_of(&e.ics, k, self.tz))
+                && !known.is_some_and(|k| ical::has_rule_of(&e.ics, k))
         }))
     }
 

@@ -127,8 +127,11 @@ struct Entry {
     series: Option<Series>,
     closed_early: bool,
     drops_rules: bool,
-    /// `ics` has the rule moved along with the date, which the server is still to be told.
-    is_refit: bool,
+    /// The entry on the server is behind what is read from it: dates ticked by exceptions, or a rule
+    /// left behind by its date.
+    is_owed: bool,
+    /// As in `Todo`.
+    done_at: Option<i64>,
 }
 
 impl Pair {
@@ -155,7 +158,7 @@ impl Pair {
         self.turn.as_ref().is_some_and(|t| match in_engram {
             // Once the entry is written, engram's row follows what it says then.
             true => {
-                let is_there = matches!(t.ask, Ask::Nothing | Ask::Refit);
+                let is_there = matches!(t.ask, Ask::Nothing | Ask::CatchUp);
                 t.act != Act::Keep || (is_there && self.is_misplaced(t))
             }
             false => t.asks(),
