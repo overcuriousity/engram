@@ -1,9 +1,6 @@
-//! A CalDAV client for the to-dos of one account: find the lists, read them, and write an entry
-//! only where it is still as it was read.
-//!
-//! Nothing leaves for another origin than the account's, and errors carry no address, name or
-//! entry. A gone entry deletes its reminder, so an answer that is not whole is an error and never
-//! a shorter list.
+//! A CalDAV client for one account's to-dos. It talks to that origin only, and its errors carry no
+//! address, name or entry. A gone entry deletes its reminder, so an answer that is not whole is an
+//! error and never a shorter list.
 
 use std::time::Duration;
 
