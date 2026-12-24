@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) FROM moments m\n               JOIN artifacts a ON a.id = m.artifact_id\n               JOIN corpora c ON c.id = a.corpus_id\n              WHERE m.id = ? AND a.id = ? AND c.origin = ?\n                AND COALESCE(m.origin_corpus_id, c.id) = c.id",
+  "describe": {
+    "columns": [
+      {
+        "name": "COUNT(*)",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "16ea6e1fb36da165d9cb26265d03bdcc4182898a3b8f0e104716fea8a445bd9c"
+}

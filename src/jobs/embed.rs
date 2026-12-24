@@ -311,8 +311,11 @@ pub async fn split_into_artifact_jobs(core: &Core, corpus_id: &str) -> Result<()
 /// Truncating would silently discard knowledge.
 async fn split_oversize(core: &Core, chunk: &Chunk, limit: usize, hard: bool) -> Result<()> {
     // A merge has no corpus to write siblings into, so cutting is skipped rather than refused
-    // forever.
-    let splittable = chunk.corpus_id.is_some();
+    // forever. A to-do's note stays one, as its reminder sits on it.
+    let splittable = match &chunk.corpus_id {
+        Some(corpus_id) => !core.is_todo_corpus(corpus_id).await?,
+        None => false,
+    };
     // Siblings inherit the title and template, so the text gets only what the envelope leaves.
     let title_cost = envelope_cost(core, chunk.title.as_deref());
     let budget = limit.saturating_sub(title_cost);
@@ -349,7 +352,7 @@ async fn split_oversize(core: &Core, chunk: &Chunk, limit: usize, hard: bool) ->
         Ok(v) => v,
         // Not gated on `budget`: a refusal we cannot act on is still a refusal.
         Err(e) if input_too_large(&e) => {
-            // No split can land for a merge; index what fits rather than leave it out of search.
+            // No split can land here; index what fits rather than leave it out of search.
             if !splittable {
                 return embed_head(core, chunk, limit).await;
             }
@@ -384,12 +387,16 @@ async fn split_oversize(core: &Core, chunk: &Chunk, limit: usize, hard: bool) ->
     }
 }
 
-/// For a merge, which has no corpus to split into: the dense vector is placed by the head, the
-/// sparse vector still encodes the whole text, and the stored text is untouched.
-async fn embed_head(core: &Core, chunk: &Chunk, limit: usize) -> Result<()> {
-    let title_cost = envelope_cost(core, chunk.title.as_deref());
-    let budget = limit.saturating_sub(title_cost);
-    let head = if budget > 0 {
+/// As much of the text's beginning as the limit leaves room for.
+fn head_of(core: &Core, chunk: &Chunk, limit: usize) -> Result<EmbedDoc> {
+    let mut title = chunk.title.clone();
+    let mut budget = limit.saturating_sub(envelope_cost(core, title.as_deref()));
+    // A to-do's title is as long as it was typed, and opens the text as well.
+    if budget == 0 && chunk.corpus_id.is_some() {
+        title = None;
+        budget = limit.saturating_sub(envelope_cost(core, None));
+    }
+    let text = if budget > 0 {
         split_by_lines(&chunk.text, budget, &core.counter)
             .into_iter()
             .next()
@@ -398,32 +405,44 @@ async fn embed_head(core: &Core, chunk: &Chunk, limit: usize) -> Result<()> {
         String::new()
     };
     // A title filling the limit is a broken title; reported, not worked around.
-    if head.trim().is_empty() {
+    if text.trim().is_empty() {
         return Err(Error::Validation(format!(
-            "cannot embed merged artifact {}: its title alone fills the {limit}-token limit",
+            "cannot embed artifact {}: its title alone fills the {limit}-token limit",
             chunk.id
         )));
     }
+    Ok(EmbedDoc { title, text })
+}
 
-    tracing::warn!(
-        artifact_id = %chunk.id,
-        kept = head.len(),
-        of = chunk.text.len(),
-        "merged artifact is too long to embed and has no corpus to split into; \
-         indexing its opening"
-    );
-
-    let input = EmbedDoc {
-        title: chunk.title.clone(),
-        text: head,
+/// For a merge, which has no corpus to split into, and a to-do's note, which stays one: the dense
+/// vector is placed by the head, the sparse vector still encodes the whole text, and the stored
+/// text is untouched.
+async fn embed_head(core: &Core, chunk: &Chunk, mut limit: usize) -> Result<()> {
+    let vectors = loop {
+        let input = head_of(core, chunk, limit)?;
+        tracing::warn!(
+            artifact_id = %chunk.id,
+            kept = input.text.len(),
+            of = chunk.text.len(),
+            "artifact is too long to embed and is not to be split; indexing its opening"
+        );
+        let permit = core.gate.background_light().await;
+        let embedded = core
+            .embedder
+            .embed_documents(std::slice::from_ref(&input))
+            .await;
+        permit.finished();
+        match embedded {
+            Ok(v) => break v,
+            // The server's ceiling is below the configured one; a retry would be told the same.
+            Err(e)
+                if input_too_large(&e) && limit / 2 >= crate::infer::budget::MIN_SEGMENT_TOKENS =>
+            {
+                limit /= 2;
+            }
+            Err(e) => return Err(e),
+        }
     };
-    let permit = core.gate.background_light().await;
-    let embedded = core
-        .embedder
-        .embed_documents(std::slice::from_ref(&input))
-        .await;
-    permit.finished();
-    let vectors = embedded?;
 
     let origins = origins_for(core, std::slice::from_ref(chunk)).await?;
     upsert_with_current_lifecycle(
@@ -437,7 +456,11 @@ async fn embed_head(core: &Core, chunk: &Chunk, limit: usize) -> Result<()> {
     )
     .await?;
     // Also finishes the merge; its roots stay in search until this lands.
-    mark_indexed(core, chunk).await
+    mark_indexed(core, chunk).await?;
+    match &chunk.corpus_id {
+        Some(corpus_id) => settle_corpus(core, corpus_id).await,
+        None => Ok(()),
+    }
 }
 
 /// Returns one part when no boundary helps.

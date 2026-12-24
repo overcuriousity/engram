@@ -175,6 +175,9 @@ pub fn split_passages(
 /// segment that already owns rows is left alone.
 pub async fn capture_verbatim(core: &Core, corpus_id: &str) -> Result<()> {
     let src = core.store.get_corpus(corpus_id).await?;
+    if src.origin == crate::core::todo_note::ORIGIN_TODO {
+        return core.index_todo_note(corpus_id).await;
+    }
     let lang = crate::infer::lang::of_corpus(&src.metadata);
     // Measured against the prompt this corpus will be synthesized with; with no room left there is
     // no size to cut to.

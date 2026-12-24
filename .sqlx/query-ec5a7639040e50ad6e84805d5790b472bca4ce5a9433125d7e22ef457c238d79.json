@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT a.corpus_id FROM moments m JOIN artifacts a ON a.id = m.artifact_id\n              WHERE m.id = ? AND m.done_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "name": "corpus_id",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "artifacts",
+            "name": "corpus_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "ec5a7639040e50ad6e84805d5790b472bca4ce5a9433125d7e22ef457c238d79"
+}

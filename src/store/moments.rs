@@ -1,5 +1,6 @@
 //! A time attached to an artifact. See the schema comment and the spec's §3.
 
+use crate::core::todo_note::ORIGIN_TODO;
 use crate::error::Result;
 use crate::store::todo_links::{follow_moments, mark_moment_gone};
 use crate::store::{Store, new_id};
@@ -282,17 +283,30 @@ impl Store {
     }
 
     /// `cue` and `classified` are readings, `set` a person, `extracted` a passing date.
-    /// `move_moment` leaves `source` alone, so a moved reminder still counts as read.
+    /// `move_moment` leaves `source` alone, so a moved reminder still counts as read. A note made
+    /// from a to-do is nothing but its reminder.
     pub async fn corpus_was_read_as_reminder(&self, corpus_id: &str) -> Result<bool> {
         let n: i64 = sqlx::query_scalar!(
-            "SELECT COUNT(*) FROM moments m JOIN artifacts a ON a.id = m.artifact_id \
-             WHERE COALESCE(m.origin_corpus_id, a.corpus_id) = ? \
-               AND m.source IN ('cue', 'classified')",
-            corpus_id
+            r#"SELECT (SELECT COUNT(*) FROM moments m JOIN artifacts a ON a.id = m.artifact_id
+                      WHERE COALESCE(m.origin_corpus_id, a.corpus_id) = ?1
+                        AND m.source IN ('cue', 'classified'))
+                  + (SELECT COUNT(*) FROM corpora WHERE id = ?1 AND origin = ?2) AS "n!: i64""#,
+            corpus_id,
+            ORIGIN_TODO
         )
         .fetch_one(&self.pool)
         .await?;
         Ok(n > 0)
+    }
+
+    /// Open and done, of every kind.
+    pub async fn count_moments_on(&self, artifact_id: &str) -> Result<i64> {
+        Ok(sqlx::query_scalar!(
+            "SELECT COUNT(*) FROM moments WHERE artifact_id = ?",
+            artifact_id
+        )
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     /// Fills `series_id` (own id for a head with a rule) and `origin_corpus_id`, which
@@ -354,7 +368,10 @@ pub(super) async fn put_back_on(conn: &mut sqlx::SqliteConnection, m: &Moment) -
 }
 
 /// On a connection, so `complete_and_arm` writes the successor inside its own transaction.
-async fn insert_moment_on(conn: &mut sqlx::SqliteConnection, m: &NewMoment) -> Result<String> {
+pub(super) async fn insert_moment_on(
+    conn: &mut sqlx::SqliteConnection,
+    m: &NewMoment,
+) -> Result<String> {
     {
         let id = new_id();
         let series: Option<String> = match (&m.series_id, &m.rule) {

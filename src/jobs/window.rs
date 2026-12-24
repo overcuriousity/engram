@@ -36,6 +36,12 @@ pub async fn run(core: &Core, target: &str) -> Result<()> {
     if w.state == SegmentState::Done {
         return Ok(());
     }
+    if core.is_todo_corpus(corpus_id).await? {
+        core.store
+            .set_segment_state(corpus_id, idx, SegmentState::Done, None)
+            .await?;
+        return core.index_todo_note(corpus_id).await;
+    }
     // No synthesizer: retrying finds the same absence. Marked `verbatim`, or reconcile re-arms it
     // forever.
     let Some(synth) = core.synthesizer.clone() else {

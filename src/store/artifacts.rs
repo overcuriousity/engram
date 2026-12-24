@@ -614,7 +614,7 @@ impl Store {
     }
 }
 
-async fn insert_into(
+pub(super) async fn insert_into(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     corpus_id: &str,
     chunks: &[NewArtifact],

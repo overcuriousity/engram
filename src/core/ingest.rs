@@ -1,4 +1,5 @@
 use super::Core;
+use crate::core::todo_note::ORIGIN_TODO;
 use crate::error::{Error, Result};
 use crate::store::artifacts::ArtifactStatus;
 use crate::store::corpora::{
@@ -1397,6 +1398,10 @@ impl Core {
         self.store
             .clear_lifecycle_dirty(std::slice::from_ref(&id.to_string()))
             .await?;
+        // A reminder on it is owed again.
+        if let Err(e) = self.store.rearm_remind().await {
+            tracing::warn!(error = %e, "could not re-arm Remind after a restore from trash");
+        }
         tracing::info!(artifact_id = id, "restored an artifact from trash");
         Ok(())
     }
@@ -1726,6 +1731,11 @@ impl Core {
 
     pub async fn reprocess(&self, id: &str, stage: Stage) -> Result<()> {
         let src = self.store.get_corpus(id).await?;
+        // A to-do's note is its source word for word: there is only its vector to make again.
+        let stage = match stage {
+            Stage::Synthesize if src.origin == ORIGIN_TODO => Stage::Embed,
+            other => other,
+        };
         match stage {
             Stage::Synthesize => {
                 // An image whose read has not landed has no `raw_text` to re-segment.
@@ -1887,7 +1897,7 @@ impl Core {
         }
         // A capture still being read has lines merely not written yet.
         let s = self.store.get_corpus(cid).await?;
-        if !coverage_final(&s.status) {
+        if !coverage_final(&s.status) || s.origin == ORIGIN_TODO {
             return Ok(false);
         }
         // The same cut the page renders; placeholders and span-less artifacts render nothing red.

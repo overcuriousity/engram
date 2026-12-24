@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT COUNT(*) FROM moments m JOIN artifacts a ON a.id = m.artifact_id WHERE COALESCE(m.origin_corpus_id, a.corpus_id) = ? AND m.source IN ('cue', 'classified')",
+  "query": "SELECT COUNT(*) FROM moments WHERE artifact_id = ?",
   "describe": {
     "columns": [
       {
@@ -17,5 +17,5 @@
       false
     ]
   },
-  "hash": "42af8552fc69c99d45a45e3a74124ee8a2aa1b4d4f7334e87c7a67526e2e51b0"
+  "hash": "761075a610606a75e27d123efaa3b8b0157b8b063fe02b0848d62cd46c027688"
 }

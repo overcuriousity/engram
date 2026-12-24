@@ -1,7 +1,7 @@
 //! Which reminder belongs to which Nextcloud to-do, and what a person removed since the last
 //! pass. Without a link none of this changes a thing.
 
-use crate::core::moments::{Intent, allow_intent, intent_refused};
+use crate::core::moments::{Intent, allow_intent, intent_refused, refuse_intent};
 use crate::error::{Error, Result};
 use crate::store::Store;
 use crate::store::moments::Moment;
@@ -204,6 +204,45 @@ pub(super) async fn mark_corpus_gone(
     Ok(())
 }
 
+/// An upsert, except that `dropped` stands while the link names the same moment: a person may
+/// have removed the reminder after the pass read the link. `restore_dropped` clears it, and so
+/// does a link given another moment.
+pub(super) async fn save_on(conn: &mut sqlx::SqliteConnection, l: &Link) -> Result<()> {
+    let base = serde_json::to_string(&l.base)
+        .map_err(|_| Error::Internal("todo_links: base not written".into()))?;
+    sqlx::query!(
+        "INSERT INTO todo_links (uid, account, moment_id, artifact_id, list, href, etag, state,
+                                 made_there, base, note_text, edited, dropped, refused)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (account, uid) DO UPDATE SET
+           dropped = CASE WHEN moment_id = excluded.moment_id
+                          THEN COALESCE(dropped, excluded.dropped)
+                          ELSE excluded.dropped END,
+           moment_id = excluded.moment_id, artifact_id = excluded.artifact_id,
+           list = excluded.list, href = excluded.href, etag = excluded.etag,
+           state = excluded.state, made_there = excluded.made_there, base = excluded.base,
+           note_text = excluded.note_text, edited = excluded.edited,
+           refused = excluded.refused",
+        &l.uid,
+        &l.account,
+        &l.moment_id,
+        &l.artifact_id,
+        &l.list,
+        &l.href,
+        &l.etag,
+        l.state.as_str(),
+        l.made_there,
+        base,
+        &l.note_text,
+        l.edited,
+        &l.dropped,
+        l.refused
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 impl Store {
     pub async fn todo_links(&self, account: &str) -> Result<Vec<Link>> {
         sqlx::query!(
@@ -238,43 +277,10 @@ impl Store {
         .collect()
     }
 
-    /// An upsert, except that `dropped` stands while the link names the same moment: a person may
-    /// have removed the reminder after the pass read the link. `restore_dropped` clears it, and so
-    /// does a link given another moment.
+    /// See `save_on`.
     pub async fn save_todo_link(&self, l: &Link) -> Result<()> {
-        let base = serde_json::to_string(&l.base)
-            .map_err(|_| Error::Internal("todo_links: base not written".into()))?;
-        sqlx::query!(
-            "INSERT INTO todo_links (uid, account, moment_id, artifact_id, list, href, etag, state,
-                                     made_there, base, note_text, edited, dropped, refused)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT (account, uid) DO UPDATE SET
-               dropped = CASE WHEN moment_id = excluded.moment_id
-                              THEN COALESCE(dropped, excluded.dropped)
-                              ELSE excluded.dropped END,
-               moment_id = excluded.moment_id, artifact_id = excluded.artifact_id,
-               list = excluded.list, href = excluded.href, etag = excluded.etag,
-               state = excluded.state, made_there = excluded.made_there, base = excluded.base,
-               note_text = excluded.note_text, edited = excluded.edited,
-               refused = excluded.refused",
-            &l.uid,
-            &l.account,
-            &l.moment_id,
-            &l.artifact_id,
-            &l.list,
-            &l.href,
-            &l.etag,
-            l.state.as_str(),
-            l.made_there,
-            base,
-            &l.note_text,
-            l.edited,
-            &l.dropped,
-            l.refused
-        )
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        let mut conn = self.pool.acquire().await?;
+        save_on(&mut conn, l).await
     }
 
     pub async fn delete_todo_link(&self, account: &str, uid: &str) -> Result<()> {
@@ -398,6 +404,56 @@ impl Store {
             .await?;
         tx.commit().await?;
         Ok(true)
+    }
+
+    /// The to-do of an open reminder is gone from Nextcloud: the reminder goes, and its note is not
+    /// read for one again. The link is marked like a removal, so a pass that stops here finds
+    /// both sides ended.
+    pub async fn end_linked_reminder(&self, l: &Link) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let corpus: Option<Option<String>> = sqlx::query_scalar!(
+            "SELECT a.corpus_id FROM moments m JOIN artifacts a ON a.id = m.artifact_id
+              WHERE m.id = ? AND m.done_at IS NULL",
+            &l.moment_id
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(corpus) = corpus else {
+            return Ok(());
+        };
+        sqlx::query!("DELETE FROM moments WHERE id = ?", &l.moment_id)
+            .execute(&mut *tx)
+            .await?;
+        // This link only: a to-do of another account is not this deletion's.
+        sqlx::query!(
+            "UPDATE todo_links SET dropped = ? WHERE account = ? AND uid = ?",
+            GONE,
+            &l.account,
+            &l.uid
+        )
+        .execute(&mut *tx)
+        .await?;
+        if let Some(cid) = corpus {
+            let meta: String =
+                sqlx::query_scalar!("SELECT metadata FROM corpora WHERE id = ?", &cid)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            let mut meta = serde_json::from_str::<serde_json::Value>(&meta)
+                .ok()
+                .filter(serde_json::Value::is_object)
+                .unwrap_or_else(|| serde_json::json!({}));
+            refuse_intent(&mut meta, Intent::Remind);
+            sqlx::query!(
+                "UPDATE corpora SET metadata = ?, updated_at = ? WHERE id = ?",
+                meta.to_string(),
+                super::now(),
+                &cid
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     /// `drop_linked` for the open reminders of one note; those a person set only on `set_too`.

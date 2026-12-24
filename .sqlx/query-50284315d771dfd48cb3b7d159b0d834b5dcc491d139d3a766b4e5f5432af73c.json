@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE artifacts\n                    SET text = ?, title = ?, embed_state = 'pending', embed_model = NULL,\n                        embed_rev = embed_rev + 1, updated_at = ?\n                  WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "50284315d771dfd48cb3b7d159b0d834b5dcc491d139d3a766b4e5f5432af73c"
+}

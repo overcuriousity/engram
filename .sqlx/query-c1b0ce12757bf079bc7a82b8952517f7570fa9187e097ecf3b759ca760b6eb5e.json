@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE corpora SET raw_text = ?, content_hash = ?, title_hint = ?, updated_at = ?\n              WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "c1b0ce12757bf079bc7a82b8952517f7570fa9187e097ecf3b759ca760b6eb5e"
+}

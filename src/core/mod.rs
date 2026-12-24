@@ -16,6 +16,7 @@ pub mod ranking;
 pub mod recommend;
 pub mod search;
 pub mod sitting;
+pub mod todo_note;
 pub mod trails;
 
 use crate::config::Config;
