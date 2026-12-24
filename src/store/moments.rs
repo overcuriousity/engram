@@ -2,7 +2,7 @@
 
 use crate::core::todo_note::ORIGIN_TODO;
 use crate::error::Result;
-use crate::store::todo_links::{follow_moments, mark_moment_gone, mark_trashed_gone};
+use crate::store::todo_links::{follow_moments, mark_trashed_gone, take_back_armed};
 use crate::store::{Store, new_id};
 use sqlx::Row;
 use std::collections::HashMap;
@@ -1133,12 +1133,12 @@ impl Store {
         label: Option<&str>,
     ) -> Result<bool> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let gone: Vec<String> = sqlx::query_scalar!(
+        let gone = sqlx::query!(
             r#"DELETE FROM moments
               WHERE artifact_id = ? AND kind = 'due' AND rule = ? AND at = ?
                 AND source = 'armed' AND label IS ?
                 AND done_at IS NULL AND notified_at IS NULL AND snoozed_until IS NULL
-              RETURNING id AS "id!""#,
+              RETURNING id AS "id!", series_id"#,
             artifact_id,
             rule,
             at,
@@ -1146,8 +1146,8 @@ impl Store {
         )
         .fetch_all(&mut *tx)
         .await?;
-        for id in &gone {
-            mark_moment_gone(&mut tx, id).await?;
+        for (id, series_id) in gone.iter().map(|r| (&r.id, &r.series_id)) {
+            take_back_armed(&mut tx, id, series_id.as_deref()).await?;
         }
         tx.commit().await?;
         Ok(!gone.is_empty())

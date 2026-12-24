@@ -191,6 +191,10 @@ pub struct NewTodoNote<'a> {
     pub text: &'a str,
     pub tz: &'a str,
     pub due: Option<i64>,
+    /// Of a to-do that repeats.
+    pub rule: Option<&'a str>,
+    /// The date by the rule, where `due` is another.
+    pub slot: Option<i64>,
     pub notified_at: Option<i64>,
 }
 
@@ -885,7 +889,7 @@ impl Store {
                 kind: Kind::Due,
                 at: n.due,
                 tz: n.tz.to_string(),
-                rule: None,
+                rule: n.rule.map(str::to_string),
                 source: Source::Set,
                 span: None,
                 series_id: None,
@@ -893,8 +897,14 @@ impl Store {
         )
         .await?;
         sqlx::query!(
-            "UPDATE moments SET notified_at = ? WHERE id = ?",
+            // A date moved alone, as `move_one` leaves it: the series counts on from `slot`.
+            "UPDATE moments
+                SET notified_at = ?1, slot = ?2, moved_from = ?2,
+                    moved_at = CASE WHEN ?2 IS NOT NULL THEN ?3 END
+              WHERE id = ?4",
             n.notified_at,
+            n.slot,
+            now(),
             &moment_id
         )
         .execute(&mut *tx)

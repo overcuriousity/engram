@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) FROM todo_links l\n              WHERE l.moment_id = ?1\n                 OR (l.series IS NOT NULL AND l.dropped IS NULL\n                     AND EXISTS (SELECT 1 FROM moments o JOIN moments d ON d.series_id = o.series_id\n                                  WHERE o.id = ?1 AND o.done_at IS NULL\n                                    AND d.id = l.moment_id AND d.done_at IS NOT NULL))",
+  "describe": {
+    "columns": [
+      {
+        "name": "COUNT(*)",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "981d59928e4d391d351736d4af26a697f8166ac6f9ce24052a173e31a2f6993a"
+}
