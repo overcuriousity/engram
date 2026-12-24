@@ -939,6 +939,11 @@ CREATE TABLE IF NOT EXISTS moments (
   -- row's current artifact can belong to a different note entirely -- which
   -- sank a note nobody had set a reminder on. Stamped once, never re-derived.
   origin_corpus_id TEXT,
+  -- A name given to this reminder in a calendar, shown instead of the note's.
+  label         TEXT,
+  -- The instant the series counts from, set when this one occurrence was moved
+  -- alone. NULL where the row sits on the series' own instant.
+  slot          INTEGER,
   created_at    INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_moments_open     ON moments(kind, done_at, at);
@@ -975,6 +980,8 @@ CREATE TABLE IF NOT EXISTS held_moments (
   moved_at      INTEGER,
   series_id     TEXT,
   origin_corpus_id TEXT,
+  label         TEXT,
+  slot          INTEGER,
   created_at    INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_held_moments_corpus ON held_moments(corpus_id);

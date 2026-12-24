@@ -196,6 +196,8 @@ mod tests {
                 moved_at: None,
                 series_id: None,
                 origin_corpus_id: None,
+                label: None,
+                slot: None,
                 created_at: 1_767_225_600,
             },
             title: "Pay rent".into(),

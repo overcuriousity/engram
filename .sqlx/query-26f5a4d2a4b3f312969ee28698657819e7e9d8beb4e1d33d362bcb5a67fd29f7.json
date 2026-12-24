@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT COUNT(*) FROM moments WHERE artifact_id = ? AND kind = ? AND at IS ?",
+  "query": "SELECT COUNT(*) FROM moments\n                  WHERE artifact_id = ? AND kind = ? AND at IS ? AND id <> ?",
   "describe": {
     "columns": [
       {
@@ -11,11 +11,11 @@
       }
     ],
     "parameters": {
-      "Right": 3
+      "Right": 4
     },
     "nullable": [
       false
     ]
   },
-  "hash": "dbfecf91ccb935ff9eaf8a6d77235d6a4f1e0bfeca57f6c8f8f232e21594ed96"
+  "hash": "26f5a4d2a4b3f312969ee28698657819e7e9d8beb4e1d33d362bcb5a67fd29f7"
 }

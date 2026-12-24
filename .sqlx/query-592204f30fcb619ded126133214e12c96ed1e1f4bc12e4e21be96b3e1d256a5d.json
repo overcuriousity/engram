@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE moments\n                SET moved_from = COALESCE(moved_from, at), moved_at = ?, at = ?, tz = ?,\n                    snoozed_until = NULL, notified_at = NULL, slot = NULL\n              WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "592204f30fcb619ded126133214e12c96ed1e1f4bc12e4e21be96b3e1d256a5d"
+}
