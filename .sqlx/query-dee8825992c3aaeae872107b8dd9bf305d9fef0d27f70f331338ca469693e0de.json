@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\" FROM moments\n                  WHERE series_id = (SELECT series_id FROM moments WHERE id = ?1)\n                    AND kind = 'due' AND done_at IS NULL AND id <> ?1\n                  ORDER BY created_at DESC, id DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "moments",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "dee8825992c3aaeae872107b8dd9bf305d9fef0d27f70f331338ca469693e0de"
+}
