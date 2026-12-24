@@ -102,6 +102,10 @@ pub struct State {
     pub refused: usize,
     /// Entries engram could not read.
     pub unreadable: usize,
+    /// A fingerprint of what is shown, handed back with an answer. Stand-in: empty.
+    pub digest: String,
+    /// Whether a list that cannot be searched holds back deletions. Stand-in: never.
+    pub held_back: bool,
 }
 
 /// `Shown` as stored, with the phase it was found in: a restored base has changed its own since.
@@ -253,6 +257,7 @@ pub async fn answer(
     account: &Account,
     public_url: Option<&str>,
     a: Answer,
+    _seen: &str,
 ) -> Result<()> {
     let _one = core.todo_lock.lock().await;
     let (run, phase) = stands(core, account).await?;
@@ -325,6 +330,8 @@ pub async fn state(core: &Core, account: &Account) -> Result<State> {
             .map(|s| s.title.unwrap_or_default())
             .collect(),
         refused: links.iter().filter(|l| l.refused.is_some()).count(),
+        digest: String::new(),
+        held_back: false,
     })
 }
 
