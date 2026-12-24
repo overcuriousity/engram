@@ -391,6 +391,7 @@ impl Edit<'_> {
         let (lines, todo) = (self.lines, self.todo);
         self.remove("DURATION");
         let Some(at) = due else {
+            self.remove_orphaned_alarms();
             return self.remove("DUE");
         };
         let old = due_of(todo, lines, default_tz);
@@ -409,10 +410,16 @@ impl Edit<'_> {
         self.set("DUE", &params, &value);
 
         // Start and due must be the same kind of value, and the start not the later one.
-        if let Some(start) = start {
+        if let (Some(start), Some(line)) = (start, start_line) {
             let distance = old.map_or(0, |o| o.at.saturating_sub(start.at).max(0));
+            // A floating start beside a due in UTC would be two kinds of time.
+            let floating = start.day.is_none()
+                && line.param("TZID").is_none()
+                && !line.value.trim().ends_with('Z');
             let moved = if start.at > at {
                 Some(at.saturating_sub(distance))
+            } else if floating {
+                Some(start.at)
             } else {
                 start.day.map(|day| {
                     let tz = zone.map_or(default_tz, |z| z.0);
@@ -445,8 +452,35 @@ impl Edit<'_> {
                 continue;
             };
             let head = format!("TRIGGER{}", trigger.params.concat());
-            let moved = fixed.and_utc().timestamp().saturating_add(shift);
+            let fixed = fixed.and_utc().timestamp();
+            // One set to the due time itself stays with it, whatever hour a day is given.
+            let moved = if fixed == old.at {
+                at
+            } else {
+                fixed.saturating_add(shift)
+            };
             self.out[i] = written(&head, &utc(moved), self.eol);
+        }
+    }
+
+    /// Alarms counted from a due that is going, or from nothing at all without a start.
+    fn remove_orphaned_alarms(&mut self) {
+        let lines = self.lines;
+        let has_start = self.todo.find(lines, "DTSTART").is_some();
+        for &i in &self.todo.triggers {
+            let trigger = &lines[i];
+            let relative = trigger.value.trim().starts_with(['P', '+', '-']);
+            let from_end = trigger
+                .param("RELATED")
+                .is_some_and(|r| r.eq_ignore_ascii_case("END"));
+            if !relative || (has_start && !from_end) {
+                continue;
+            }
+            let begin = lines[..i].iter().rposition(|l| l.is("BEGIN", "VALARM"));
+            let end = lines[i..].iter().position(|l| l.is("END", "VALARM"));
+            if let (Some(begin), Some(end)) = (begin, end) {
+                self.out[begin..=i + end].iter_mut().for_each(String::clear);
+            }
         }
     }
 
@@ -551,7 +585,11 @@ pub fn create(uid: &str, side: &Side, link: Option<&str>, tz: Tz, now: i64) -> S
         line("BEGIN", "VALARM");
         line("ACTION", "DISPLAY");
         line("DESCRIPTION", &escape(&side.title));
-        line("TRIGGER;RELATED=END", "PT0S");
+        // A day has no hour to count from: ring at the instant engram means by it.
+        match side.due {
+            Some(at) if side.all_day => line("TRIGGER;VALUE=DATE-TIME", &utc(at)),
+            _ => line("TRIGGER;RELATED=END", "PT0S"),
+        }
         line("END", "VALARM");
     }
     line("END", "VTODO");
@@ -747,20 +785,22 @@ mod tests {
             "END:VALARM",
             "END:VTODO",
         ]);
-        let change = Change {
-            title: Some("New".into()),
-            ..Change::default()
-        };
-        let stamp = utc(NOW);
-        let expected = before
-            .replace("SUMMARY:Old", "SUMMARY:New")
-            .replace("DTSTAMP:20260101T000000Z", &format!("DTSTAMP:{stamp}"))
-            .replace(
-                "LAST-MODIFIED:20260101T000000Z",
-                &format!("LAST-MODIFIED:{stamp}"),
-            )
-            .replace("SEQUENCE:4", "SEQUENCE:5");
-        assert_eq!(edit(&before, &change, BERLIN, NOW).unwrap(), expected);
+        for before in [before.replace("\r\n", "\n"), before] {
+            let change = Change {
+                title: Some("New".into()),
+                ..Change::default()
+            };
+            let stamp = utc(NOW);
+            let expected = before
+                .replace("SUMMARY:Old", "SUMMARY:New")
+                .replace("DTSTAMP:20260101T000000Z", &format!("DTSTAMP:{stamp}"))
+                .replace(
+                    "LAST-MODIFIED:20260101T000000Z",
+                    &format!("LAST-MODIFIED:{stamp}"),
+                )
+                .replace("SEQUENCE:4", "SEQUENCE:5");
+            assert_eq!(edit(&before, &change, BERLIN, NOW).unwrap(), expected);
+        }
     }
 
     #[test]
@@ -937,5 +977,71 @@ mod tests {
         // A due before the start takes the start along, at its old distance.
         let out = edit(&ics, &due_to(AT - 3_600), BERLIN, NOW).unwrap();
         assert!(has(&out, "DTSTART:20260901T053000Z"), "{out}");
+    }
+
+    #[test]
+    fn an_all_day_alarm_is_a_fixed_time_that_follows_the_due() {
+        let side = Side {
+            title: "s".into(),
+            due: Some(AT),
+            all_day: true,
+            ..Side::default()
+        };
+        let ics = create("u9", &side, None, BERLIN, NOW);
+        assert!(
+            has(&ics, "TRIGGER;VALUE=DATE-TIME:20260901T070000Z"),
+            "{ics}"
+        );
+        assert!(!ics.contains("RELATED"));
+        // An hour given on the same day, and another day altogether.
+        for (to, rings) in [
+            (AT + 6 * 3_600, "20260901T130000Z"),
+            (AT + 86_400, "20260902T070000Z"),
+        ] {
+            let out = edit(&ics, &due_to(to), BERLIN, NOW).unwrap();
+            assert!(
+                has(&out, &format!("TRIGGER;VALUE=DATE-TIME:{rings}")),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_floating_start_and_due_are_written_alike() {
+        let ics = todo(&["DTSTART:20260901T080000", "DUE:20260901T090000"]);
+        let out = edit(&ics, &due_to(AT + 3_600), BERLIN, NOW).unwrap();
+        assert!(has(&out, "DUE:20260901T080000Z"), "{out}");
+        assert!(has(&out, "DTSTART:20260901T060000Z"), "{out}");
+    }
+
+    #[test]
+    fn alarms_left_without_anything_to_point_at_go_with_the_due() {
+        let alarms = [
+            "BEGIN:VALARM",
+            "TRIGGER;RELATED=END:PT0S",
+            "END:VALARM",
+            "BEGIN:VALARM",
+            "TRIGGER:-PT5M",
+            "END:VALARM",
+            "BEGIN:VALARM",
+            "TRIGGER;VALUE=DATE-TIME:20260901T063000Z",
+            "END:VALARM",
+        ];
+        let none = Change {
+            due: Some(None),
+            ..Change::default()
+        };
+        for start in [None, Some("DTSTART:20260901T060000Z")] {
+            let mut props = vec!["DUE:20260901T070000Z"];
+            props.extend(start);
+            props.extend(alarms);
+            let out = edit(&todo(&props), &none, BERLIN, NOW).unwrap();
+            assert!(!out.contains("RELATED=END"), "{out}");
+            assert_eq!(has(&out, "TRIGGER:-PT5M"), start.is_some(), "{out}");
+            assert!(has(&out, "TRIGGER;VALUE=DATE-TIME:20260901T063000Z"));
+            let left = if start.is_some() { 2 } else { 1 };
+            assert_eq!(out.matches("BEGIN:VALARM").count(), left, "{out}");
+            assert_eq!(out.matches("END:VALARM").count(), left, "{out}");
+        }
     }
 }
