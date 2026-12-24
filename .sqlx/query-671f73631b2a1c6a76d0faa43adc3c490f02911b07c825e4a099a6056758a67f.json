@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COALESCE(h.slot, h.moved_from, h.at) AS \"date!: i64\"\n                     FROM moments d\n                     JOIN moments h ON h.artifact_id = d.artifact_id AND h.label IS d.label\n                     JOIN moments o ON o.series_id = h.id\n                     JOIN todo_links l ON l.moment_id = o.id\n                    WHERE d.id = ? AND o.kind = 'due' AND o.done_at IS NULL\n                      AND COALESCE(o.slot, o.at) > COALESCE(d.slot, d.at)\n                      AND l.series IS NOT NULL AND l.dropped IS NULL\n                      AND h.source = 'armed' AND h.series_id <> d.series_id\n                      AND (h.created_at, h.id) > (d.created_at, d.id)\n                      AND COALESCE(h.slot, h.moved_from, h.at) IS NOT NULL",
+  "describe": {
+    "columns": [
+      {
+        "name": "date!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "671f73631b2a1c6a76d0faa43adc3c490f02911b07c825e4a099a6056758a67f"
+}

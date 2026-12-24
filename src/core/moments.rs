@@ -790,7 +790,22 @@ impl crate::core::Core {
         {
             next = Some(successor_of(&m, at, m.rule.clone()));
         }
-        if !self.store.complete_and_arm(id, now, next.as_ref()).await? {
+        let anchor = self.series_anchor_of(&m).await;
+        let is_date = |date: i64| {
+            let tz = zone(Some(&m.tz));
+            let day = |at| {
+                chrono::DateTime::from_timestamp(at, 0).map(|d| d.with_timezone(&tz).date_naive())
+            };
+            let (Some(rule), Some(at)) = (m.rule.as_deref(), m.slot.or(m.at)) else {
+                return false;
+            };
+            dates_after(rule, at, tz, anchor)
+                .map(day)
+                .take_while(|&d| d <= day(date))
+                .any(|d| d == day(date))
+        };
+        let next = next.as_ref();
+        if !self.store.complete_and_arm(id, now, next, is_date).await? {
             return Ok(false);
         }
         self.after_a_completion(id, now).await;

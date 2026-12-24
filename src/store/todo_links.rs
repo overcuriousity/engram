@@ -1898,7 +1898,7 @@ pub(crate) mod tests {
     /// The one open date of the server is no reason to end a reminder of engram's own.
     #[tokio::test]
     async fn an_own_reminder_beside_a_series_goes_on() {
-        for restated in [false, true] {
+        for (restated, older) in [(false, false), (true, false), (true, true)] {
             let core = test_core().await;
             let (_, aid) = note(&core, "Water the plants").await;
             let first = in_series(&core, &aid).await;
@@ -1913,6 +1913,12 @@ pub(crate) mod tests {
                 assert!(core.store.restate_rule(&next.id, rule).await.unwrap());
             }
             let own = remind(&core, &aid, Source::Set, Some("FREQ=WEEKLY")).await;
+            if older {
+                sqlx::query!("UPDATE moments SET created_at = 0 WHERE id = ?", own.id)
+                    .execute(&core.store.pool)
+                    .await
+                    .unwrap();
+            }
             assert!(core.complete_moment(&own.id).await.unwrap());
             let rows = core.store.calendar_rows(i64::MAX).await.unwrap();
             let weekly = |r: &&crate::store::moments::DueRow| {
@@ -1921,7 +1927,7 @@ pub(crate) mod tests {
             assert_eq!(
                 rows.iter().filter(weekly).count(),
                 1,
-                "restated: {restated}"
+                "restated: {restated}, older: {older}"
             );
         }
     }

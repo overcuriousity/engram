@@ -1160,14 +1160,15 @@ impl Store {
             > 0)
     }
 
-    /// One transaction: the claim, the series adoption and the successor stand or fall
-    /// together. `next` is not written where another row already holds its instant, by `slot`
-    /// where it was moved alone. The label goes on to the successor.
+    /// One transaction: the claim, the series adoption and the successor. `next`, labelled alike, is
+    /// not written where another row holds its instant, by `slot` where it was moved alone.
+    /// `is_date`: whether the rule of `id` names the day of an instant.
     pub async fn complete_and_arm(
         &self,
         id: &str,
         at: i64,
         next: Option<&NewMoment>,
+        is_date: impl Fn(i64) -> bool,
     ) -> Result<bool> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if !claim_on(&mut tx, id, at).await? {
@@ -1185,29 +1186,37 @@ impl Store {
             .fetch_one(&mut *tx)
             .await?;
             // A to-do that repeats on a server has one open date there, so one that was put back
-            // beside a later one arms no third. That one may head a series of its own by now, given
-            // anew in the form after `d` had armed it.
+            // beside a later one arms no third.
             let later: i64 = sqlx::query_scalar!(
-                "SELECT COUNT(*) FROM moments d JOIN moments o
-                     ON o.series_id = d.series_id OR o.artifact_id = d.artifact_id
+                "SELECT COUNT(*) FROM moments d JOIN moments o ON o.series_id = d.series_id
                   WHERE d.id = ? AND o.kind = 'due' AND o.done_at IS NULL
                     AND COALESCE(o.slot, o.at) > COALESCE(d.slot, d.at)
-                    AND ((o.series_id = d.series_id
-                          AND EXISTS (SELECT 1 FROM todo_links l JOIN moments r ON r.id = l.moment_id
-                                       WHERE r.series_id = d.series_id AND l.series IS NOT NULL
-                                         AND l.dropped IS NULL))
-                         OR EXISTS (SELECT 1 FROM todo_links l JOIN moments h
-                                       ON h.id = o.series_id
-                                     WHERE l.moment_id = o.id AND l.series IS NOT NULL
-                                       AND l.dropped IS NULL AND h.source = 'armed'
-                                       AND h.series_id <> d.series_id
-                                       AND h.artifact_id = d.artifact_id AND h.label IS d.label
-                                       AND (h.created_at, h.id) > (d.created_at, d.id)))",
+                    AND EXISTS (SELECT 1 FROM todo_links l JOIN moments r ON r.id = l.moment_id
+                                 WHERE r.series_id = d.series_id AND l.series IS NOT NULL
+                                   AND l.dropped IS NULL)",
                 id
             )
             .fetch_one(&mut *tx)
             .await?;
-            if parked == 0 && later == 0 {
+            // Given anew in the form, that one heads a series of its own. It came from this row if it
+            // was armed after it and for a date of its rule; an own reminder beside it goes on.
+            let heads: Vec<i64> = sqlx::query_scalar!(
+                r#"SELECT COALESCE(h.slot, h.moved_from, h.at) AS "date!: i64"
+                     FROM moments d
+                     JOIN moments h ON h.artifact_id = d.artifact_id AND h.label IS d.label
+                     JOIN moments o ON o.series_id = h.id
+                     JOIN todo_links l ON l.moment_id = o.id
+                    WHERE d.id = ? AND o.kind = 'due' AND o.done_at IS NULL
+                      AND COALESCE(o.slot, o.at) > COALESCE(d.slot, d.at)
+                      AND l.series IS NOT NULL AND l.dropped IS NULL
+                      AND h.source = 'armed' AND h.series_id <> d.series_id
+                      AND (h.created_at, h.id) > (d.created_at, d.id)
+                      AND COALESCE(h.slot, h.moved_from, h.at) IS NOT NULL"#,
+                id
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+            if parked == 0 && later == 0 && !heads.into_iter().any(is_date) {
                 arm_on(&mut tx, id, n).await?;
             }
         }
