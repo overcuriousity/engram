@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE moments\n                SET rule = ?1, series_id = CASE WHEN ?1 IS NULL THEN NULL ELSE id END,\n                    moved_at = ?2, slot = NULL\n              WHERE id = ?3 AND kind = 'due' AND done_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "68a58bc9d4c5cc06a3147a47b7893c8112be10717789cc1cf2af36b5562346bf"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM moments\n              WHERE artifact_id = ? AND kind = 'due' AND source NOT IN ('set', 'armed')\n                AND done_at IS NULL AND notified_at IS NULL AND snoozed_until IS NULL\n                AND moved_at IS NULL AND label IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "19439c91cea3f14867ec8307f2ff18fc2363be4771da55421838dd706f542853"
+}

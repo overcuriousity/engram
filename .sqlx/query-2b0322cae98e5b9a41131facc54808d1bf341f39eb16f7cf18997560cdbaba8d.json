@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COALESCE(slot, at) FROM moments\n              WHERE series_id = ? AND at IS NOT NULL AND moved_at IS NOT NULL\n                AND (slot IS NULL OR slot IS NOT moved_from)\n              ORDER BY moved_at DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "COALESCE(slot, at)",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "2b0322cae98e5b9a41131facc54808d1bf341f39eb16f7cf18997560cdbaba8d"
+}

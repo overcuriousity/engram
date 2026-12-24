@@ -127,7 +127,7 @@ impl Store {
         let mut missing = missing_columns(&self.pool, SCHEMA).await?;
         // Columns safe to add in place: their default (or NULL) is true of every existing row.
         // Named one by one; any other missing column still refuses.
-        const ADDITIVE: [(&str, &str, &str); 39] = [
+        const ADDITIVE: [(&str, &str, &str); 43] = [
             (
                 "artifacts",
                 "trashed_at",
@@ -204,6 +204,27 @@ impl Store {
                 "moments",
                 "origin_corpus_id",
                 "ALTER TABLE moments ADD COLUMN origin_corpus_id TEXT",
+            ),
+            // NULL: no calendar had named a reminder or moved one occurrence alone.
+            (
+                "moments",
+                "label",
+                "ALTER TABLE moments ADD COLUMN label TEXT",
+            ),
+            (
+                "moments",
+                "slot",
+                "ALTER TABLE moments ADD COLUMN slot INTEGER",
+            ),
+            (
+                "held_moments",
+                "label",
+                "ALTER TABLE held_moments ADD COLUMN label TEXT",
+            ),
+            (
+                "held_moments",
+                "slot",
+                "ALTER TABLE held_moments ADD COLUMN slot INTEGER",
             ),
             (
                 "observations",
@@ -730,6 +751,37 @@ mod tests {
             .unwrap();
         // migrate runs on every connect.
         store.migrate().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_base_from_before_gains_the_columns() {
+        let store = Store::memory().await.unwrap();
+        // runtime: an older schema, written out by hand for this test.
+        sqlx::raw_sql(
+            "INSERT INTO corpora (id, raw_text, origin, content_hash, status, created_at, updated_at)
+                  VALUES ('c', 'hours', 'web', 'h', 'ready', 1, 1);
+             INSERT INTO artifacts (id, corpus_id, ordinal, text, created_at)
+                  VALUES ('a', 'c', 0, 'hours', 1);
+             INSERT INTO moments (id, artifact_id, kind, at, tz, source, created_at)
+                  VALUES ('m', 'a', 'due', 5, 'UTC', 'set', 1);
+             ALTER TABLE moments DROP COLUMN label;
+             ALTER TABLE moments DROP COLUMN slot;
+             ALTER TABLE held_moments DROP COLUMN label;
+             ALTER TABLE held_moments DROP COLUMN slot;",
+        )
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+        store.migrate().await.unwrap();
+        let m = store.moment("m").await.unwrap().unwrap();
+        assert_eq!(
+            (m.at, m.label, m.slot, m.created_at),
+            (Some(5), None, None, 1)
+        );
+        let open = store.open_due_for_artifact("a").await.unwrap().unwrap();
+        assert_eq!((open.label, open.created_at), (None, 1));
+        assert_eq!(store.forget_derived_rows("c").await.unwrap(), 1);
     }
 
     #[tokio::test]

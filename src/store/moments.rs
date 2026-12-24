@@ -84,6 +84,12 @@ pub struct Moment {
     pub series_id: Option<String>,
     /// The note as it stood when written. `None` on older rows, where the artifact answers.
     pub origin_corpus_id: Option<String>,
+    /// A name given in the calendar, shown instead of the note's; `DueRow::title` carries it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// The instant the series counts from when this one occurrence was moved alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slot: Option<i64>,
     pub created_at: i64,
 }
 
@@ -141,6 +147,8 @@ pub(crate) struct MomentRow {
     pub moved_at: Option<i64>,
     pub series_id: Option<String>,
     pub origin_corpus_id: Option<String>,
+    pub label: Option<String>,
+    pub slot: Option<i64>,
     pub created_at: i64,
 }
 
@@ -162,6 +170,8 @@ fn moment_of(r: MomentRow) -> Moment {
         moved_at: r.moved_at,
         series_id: r.series_id,
         origin_corpus_id: r.origin_corpus_id,
+        label: r.label,
+        slot: r.slot,
         created_at: r.created_at,
     }
 }
@@ -185,6 +195,8 @@ pub(crate) struct DueSql {
     pub moved_at: Option<i64>,
     pub series_id: Option<String>,
     pub origin_corpus_id: Option<String>,
+    pub label: Option<String>,
+    pub slot: Option<i64>,
     pub created_at: i64,
     pub title: Option<String>,
     pub text: String,
@@ -203,7 +215,8 @@ fn row_of(r: DueSql) -> Result<DueRow> {
     // Neither a passage's heading nor a note is a name for this text; see
     // `Provenance::names_its_own_text`.
     let named = crate::store::artifacts::Provenance::parse(&r.provenance).names_its_own_text();
-    let title = r.title.filter(|t| !t.is_empty() && named);
+    let label = r.label.clone().filter(|l| !l.is_empty());
+    let title = label.or_else(|| r.title.filter(|t| !t.is_empty() && named));
     let moment = moment_of(MomentRow {
         id: r.id,
         artifact_id: r.artifact_id,
@@ -221,6 +234,8 @@ fn row_of(r: DueSql) -> Result<DueRow> {
         moved_at: r.moved_at,
         series_id: r.series_id,
         origin_corpus_id: r.origin_corpus_id,
+        label: r.label,
+        slot: r.slot,
         created_at: r.created_at,
     });
     Ok(DueRow {
@@ -424,15 +439,15 @@ impl Store {
         let held = sqlx::query!(
             "INSERT INTO held_moments (id, corpus_id, kind, at, until, tz, rule, source, span,
                                        done_at, snoozed_until, notified_at, moved_from, moved_at,
-                                       series_id, origin_corpus_id, created_at)
+                                       series_id, origin_corpus_id, label, slot, created_at)
              SELECT m.id, a.corpus_id, m.kind, m.at, m.until, m.tz, m.rule, m.source, m.span,
                     m.done_at, m.snoozed_until, m.notified_at, m.moved_from, m.moved_at,
-                    m.series_id, m.origin_corpus_id, m.created_at
+                    m.series_id, m.origin_corpus_id, m.label, m.slot, m.created_at
                FROM moments m JOIN artifacts a ON a.id = m.artifact_id
               WHERE a.corpus_id = ? AND a.provenance != 'note'
                 AND (m.source IN ('set', 'armed') OR m.done_at IS NOT NULL
                      OR m.notified_at IS NOT NULL OR m.snoozed_until IS NOT NULL
-                     OR m.moved_at IS NOT NULL)",
+                     OR m.moved_at IS NOT NULL OR m.label IS NOT NULL)",
             corpus_id
         )
         .execute(&mut *tx)
@@ -488,10 +503,10 @@ impl Store {
         let n = sqlx::query!(
             "INSERT INTO moments (id, artifact_id, kind, at, until, tz, rule, source, span,
                                   done_at, snoozed_until, notified_at, moved_from, moved_at,
-                                  series_id, origin_corpus_id, created_at)
+                                  series_id, origin_corpus_id, label, slot, created_at)
              SELECT id, ?, kind, at, until, tz, rule, source, span,
                     done_at, snoozed_until, notified_at, moved_from, moved_at,
-                    series_id, origin_corpus_id, created_at
+                    series_id, origin_corpus_id, label, slot, created_at
                FROM held_moments WHERE corpus_id = ?",
             anchor,
             corpus_id
@@ -534,11 +549,13 @@ impl Store {
     }
 
     /// A hand-moved row wins, most recent first; else the series head, before DST rolled it.
-    /// `None` leaves `next_after` reading the previous occurrence.
+    /// `None` leaves `next_after` reading the previous occurrence. An occurrence moved alone
+    /// speaks only through its `slot`: one off `moved_from` was put there by an earlier move.
     pub async fn series_anchor(&self, series_id: &str) -> Result<Option<i64>> {
         let moved: Option<i64> = sqlx::query_scalar!(
-            "SELECT at FROM moments
+            "SELECT COALESCE(slot, at) FROM moments
               WHERE series_id = ? AND at IS NOT NULL AND moved_at IS NOT NULL
+                AND (slot IS NULL OR slot IS NOT moved_from)
               ORDER BY moved_at DESC LIMIT 1",
             series_id
         )
@@ -549,7 +566,7 @@ impl Store {
             return Ok(moved);
         }
         Ok(sqlx::query_scalar!(
-            "SELECT at FROM moments
+            "SELECT COALESCE(slot, at) FROM moments
               WHERE series_id = ? AND at IS NOT NULL
               ORDER BY created_at, id LIMIT 1",
             series_id
@@ -579,12 +596,14 @@ impl Store {
         Ok(n > 0)
     }
 
-    /// A row the base has already pushed or snoozed is not a re-read's to replace.
+    /// A row the base has already pushed or snoozed, or a person has named, is not a re-read's
+    /// to replace.
     pub async fn has_acted_on_due(&self, artifact_id: &str) -> Result<bool> {
         let n: i64 = sqlx::query_scalar!(
             "SELECT COUNT(*) FROM moments
               WHERE artifact_id = ? AND kind = 'due' AND done_at IS NULL
-                AND (notified_at IS NOT NULL OR snoozed_until IS NOT NULL)",
+                AND (notified_at IS NOT NULL OR snoozed_until IS NOT NULL
+                     OR label IS NOT NULL)",
             artifact_id
         )
         .fetch_one(&self.pool)
@@ -701,10 +720,15 @@ impl Store {
         Ok(n >= count as i64)
     }
 
+    /// Columns by name, here and below: `query_as!` reads by position, and a migrated base
+    /// holds its added columns last.
     pub async fn moment(&self, id: &str) -> Result<Option<Moment>> {
         Ok(sqlx::query_as!(
             crate::store::moments::MomentRow,
-            "SELECT * FROM moments WHERE id = ?",
+            "SELECT id, artifact_id, kind, at, until, tz, rule, source, span, done_at,
+                    snoozed_until, notified_at, moved_from, moved_at, series_id,
+                    origin_corpus_id, label, slot, created_at
+               FROM moments WHERE id = ?",
             id
         )
         .fetch_optional(&self.pool)
@@ -717,7 +741,10 @@ impl Store {
         // Ordered on the snoozed instant, as `due_for` and `open_due` order.
         Ok(sqlx::query_as!(
             MomentRow,
-            "SELECT * FROM moments WHERE artifact_id = ? AND kind = 'due' AND done_at IS NULL
+            "SELECT id, artifact_id, kind, at, until, tz, rule, source, span, done_at,
+                    snoozed_until, notified_at, moved_from, moved_at, series_id,
+                    origin_corpus_id, label, slot, created_at
+               FROM moments WHERE artifact_id = ? AND kind = 'due' AND done_at IS NULL
              ORDER BY MAX(at, COALESCE(snoozed_until, at)) IS NULL, MAX(at, COALESCE(snoozed_until, at)) LIMIT 1",
             artifact_id
         )
@@ -733,7 +760,7 @@ impl Store {
             "DELETE FROM moments
               WHERE artifact_id = ? AND kind = 'event' AND source NOT IN ('set', 'armed')
                 AND done_at IS NULL AND notified_at IS NULL AND snoozed_until IS NULL
-                AND moved_at IS NULL",
+                AND moved_at IS NULL AND label IS NULL",
             artifact_id
         )
         .execute(&self.pool)
@@ -742,13 +769,13 @@ impl Store {
     }
 
     /// Spares `set` and `armed` rows and any with a history (`done_at`, `notified_at`,
-    /// `snoozed_until`, `moved_at`): every embed re-arms this stage.
+    /// `snoozed_until`, `moved_at`, `label`): every embed re-arms this stage.
     pub async fn delete_read_due(&self, artifact_id: &str) -> Result<u64> {
         Ok(sqlx::query!(
             "DELETE FROM moments
               WHERE artifact_id = ? AND kind = 'due' AND source NOT IN ('set', 'armed')
                 AND done_at IS NULL AND notified_at IS NULL AND snoozed_until IS NULL
-                AND moved_at IS NULL",
+                AND moved_at IS NULL AND label IS NULL",
             artifact_id
         )
         .execute(&self.pool)
@@ -775,7 +802,7 @@ impl Store {
         let rows = sqlx::query_as!(
 
     DueSql,
-    r#"SELECT m.id AS "id?", m.artifact_id AS "artifact_id!", m.kind AS "kind!", m.at AS "at?", m.until AS "until?", m.tz AS "tz!", m.rule AS "rule?", m.source AS "source!", m.span AS "span?", m.done_at AS "done_at?", m.snoozed_until AS "snoozed_until?", m.notified_at AS "notified_at?", m.moved_from AS "moved_from?", m.moved_at AS "moved_at?", m.series_id AS "series_id?", m.origin_corpus_id AS "origin_corpus_id?", m.created_at AS "created_at!", a.title AS "title?", a.text AS "text!", a.provenance AS "provenance!" FROM moments m JOIN artifacts a ON a.id = m.artifact_id WHERE m.kind = 'due' AND m.done_at IS NULL AND a.status = 'active'
+    r#"SELECT m.id AS "id?", m.artifact_id AS "artifact_id!", m.kind AS "kind!", m.at AS "at?", m.until AS "until?", m.tz AS "tz!", m.rule AS "rule?", m.source AS "source!", m.span AS "span?", m.done_at AS "done_at?", m.snoozed_until AS "snoozed_until?", m.notified_at AS "notified_at?", m.moved_from AS "moved_from?", m.moved_at AS "moved_at?", m.series_id AS "series_id?", m.origin_corpus_id AS "origin_corpus_id?", m.label AS "label?", m.slot AS "slot?", m.created_at AS "created_at!", a.title AS "title?", a.text AS "text!", a.provenance AS "provenance!" FROM moments m JOIN artifacts a ON a.id = m.artifact_id WHERE m.kind = 'due' AND m.done_at IS NULL AND a.status = 'active'
                AND (m.at IS NULL
                     OR (MAX(m.at, COALESCE(m.snoozed_until, m.at)) < ?
                         AND (m.snoozed_until IS NULL OR m.snoozed_until <= ?)))
@@ -823,7 +850,7 @@ impl Store {
         let rows = sqlx::query_as!(
 
     DueSql,
-    r#"SELECT m.id AS "id?", m.artifact_id AS "artifact_id!", m.kind AS "kind!", m.at AS "at?", m.until AS "until?", m.tz AS "tz!", m.rule AS "rule?", m.source AS "source!", m.span AS "span?", m.done_at AS "done_at?", m.snoozed_until AS "snoozed_until?", m.notified_at AS "notified_at?", m.moved_from AS "moved_from?", m.moved_at AS "moved_at?", m.series_id AS "series_id?", m.origin_corpus_id AS "origin_corpus_id?", m.created_at AS "created_at!", a.title AS "title?", a.text AS "text!", a.provenance AS "provenance!" FROM moments m JOIN artifacts a ON a.id = m.artifact_id WHERE m.kind = 'event' AND a.status = 'active' AND m.at >= ? AND m.at < ? ORDER BY m.at"#,
+    r#"SELECT m.id AS "id?", m.artifact_id AS "artifact_id!", m.kind AS "kind!", m.at AS "at?", m.until AS "until?", m.tz AS "tz!", m.rule AS "rule?", m.source AS "source!", m.span AS "span?", m.done_at AS "done_at?", m.snoozed_until AS "snoozed_until?", m.notified_at AS "notified_at?", m.moved_from AS "moved_from?", m.moved_at AS "moved_at?", m.series_id AS "series_id?", m.origin_corpus_id AS "origin_corpus_id?", m.label AS "label?", m.slot AS "slot?", m.created_at AS "created_at!", a.title AS "title?", a.text AS "text!", a.provenance AS "provenance!" FROM moments m JOIN artifacts a ON a.id = m.artifact_id WHERE m.kind = 'event' AND a.status = 'active' AND m.at >= ? AND m.at < ? ORDER BY m.at"#,
             from,
             to
         ).fetch_all(&self.pool)
@@ -837,7 +864,7 @@ impl Store {
         let rows = sqlx::query_as!(
 
     DueSql,
-    r#"SELECT m.id AS "id?", m.artifact_id AS "artifact_id!", m.kind AS "kind!", m.at AS "at?", m.until AS "until?", m.tz AS "tz!", m.rule AS "rule?", m.source AS "source!", m.span AS "span?", m.done_at AS "done_at?", m.snoozed_until AS "snoozed_until?", m.notified_at AS "notified_at?", m.moved_from AS "moved_from?", m.moved_at AS "moved_at?", m.series_id AS "series_id?", m.origin_corpus_id AS "origin_corpus_id?", m.created_at AS "created_at!", a.title AS "title?", a.text AS "text!", a.provenance AS "provenance!" FROM moments m JOIN artifacts a ON a.id = m.artifact_id WHERE (a.status = 'active' OR m.done_at IS NOT NULL) AND a.status <> 'trashed'  AND m.at >= ? AND m.at < ? ORDER BY m.at"#,
+    r#"SELECT m.id AS "id?", m.artifact_id AS "artifact_id!", m.kind AS "kind!", m.at AS "at?", m.until AS "until?", m.tz AS "tz!", m.rule AS "rule?", m.source AS "source!", m.span AS "span?", m.done_at AS "done_at?", m.snoozed_until AS "snoozed_until?", m.notified_at AS "notified_at?", m.moved_from AS "moved_from?", m.moved_at AS "moved_at?", m.series_id AS "series_id?", m.origin_corpus_id AS "origin_corpus_id?", m.label AS "label?", m.slot AS "slot?", m.created_at AS "created_at!", a.title AS "title?", a.text AS "text!", a.provenance AS "provenance!" FROM moments m JOIN artifacts a ON a.id = m.artifact_id WHERE (a.status = 'active' OR m.done_at IS NOT NULL) AND a.status <> 'trashed'  AND m.at >= ? AND m.at < ? ORDER BY m.at"#,
             from,
             to
         ).fetch_all(&self.pool)
@@ -851,7 +878,7 @@ impl Store {
         let rows = sqlx::query_as!(
 
     DueSql,
-    r#"SELECT m.id AS "id?", m.artifact_id AS "artifact_id!", m.kind AS "kind!", m.at AS "at?", m.until AS "until?", m.tz AS "tz!", m.rule AS "rule?", m.source AS "source!", m.span AS "span?", m.done_at AS "done_at?", m.snoozed_until AS "snoozed_until?", m.notified_at AS "notified_at?", m.moved_from AS "moved_from?", m.moved_at AS "moved_at?", m.series_id AS "series_id?", m.origin_corpus_id AS "origin_corpus_id?", m.created_at AS "created_at!", a.title AS "title?", a.text AS "text!", a.provenance AS "provenance!" FROM moments m JOIN artifacts a ON a.id = m.artifact_id WHERE a.status <> 'trashed'
+    r#"SELECT m.id AS "id?", m.artifact_id AS "artifact_id!", m.kind AS "kind!", m.at AS "at?", m.until AS "until?", m.tz AS "tz!", m.rule AS "rule?", m.source AS "source!", m.span AS "span?", m.done_at AS "done_at?", m.snoozed_until AS "snoozed_until?", m.notified_at AS "notified_at?", m.moved_from AS "moved_from?", m.moved_at AS "moved_at?", m.series_id AS "series_id?", m.origin_corpus_id AS "origin_corpus_id?", m.label AS "label?", m.slot AS "slot?", m.created_at AS "created_at!", a.title AS "title?", a.text AS "text!", a.provenance AS "provenance!" FROM moments m JOIN artifacts a ON a.id = m.artifact_id WHERE a.status <> 'trashed'
                AND ((m.kind = 'due' AND ((m.done_at IS NULL AND a.status = 'active') OR m.done_at >= ?))
                     OR (m.kind = 'event' AND a.status = 'active' AND m.at IS NOT NULL))
              ORDER BY m.created_at, m.id"#,
@@ -875,7 +902,8 @@ impl Store {
     }
 
     /// One transaction: the claim, the series adoption and the successor stand or fall
-    /// together. `next` is not written where a row already sits on its instant.
+    /// together. `next` is not written where another row already sits on its instant; the
+    /// finished one may, when it was moved there alone. The label goes on to the successor.
     pub async fn complete_and_arm(
         &self,
         id: &str,
@@ -896,16 +924,26 @@ impl Store {
         }
         if let Some(n) = next {
             let parked: i64 = sqlx::query_scalar!(
-                "SELECT COUNT(*) FROM moments WHERE artifact_id = ? AND kind = ? AND at IS ?",
+                "SELECT COUNT(*) FROM moments
+                  WHERE artifact_id = ? AND kind = ? AND at IS ? AND id <> ?",
                 &n.artifact_id,
                 n.kind.as_str(),
-                n.at
+                n.at,
+                id
             )
             .fetch_one(&mut *tx)
             .await?;
             if parked == 0 {
                 adopt_into_own_series_on(&mut tx, id).await?;
-                insert_moment_on(&mut tx, n).await?;
+                let armed = insert_moment_on(&mut tx, n).await?;
+                sqlx::query!(
+                    "UPDATE moments SET label = (SELECT label FROM moments WHERE id = ?)
+                      WHERE id = ?",
+                    id,
+                    armed
+                )
+                .execute(&mut *tx)
+                .await?;
             }
         }
         tx.commit().await?;
@@ -925,7 +963,7 @@ impl Store {
         sqlx::query!(
             "UPDATE moments
                 SET moved_from = COALESCE(moved_from, at), moved_at = ?, at = ?, tz = ?,
-                    snoozed_until = NULL, notified_at = NULL
+                    snoozed_until = NULL, notified_at = NULL, slot = NULL
               WHERE id = ?",
             crate::store::now(),
             at,
@@ -937,12 +975,62 @@ impl Store {
         Ok(())
     }
 
+    /// `move_moment` for one occurrence: the series counts on from `slot`, and keeps its own
+    /// zone, as `at` is an instant and a calendar may have written it in UTC.
+    pub async fn move_one(&self, id: &str, at: i64, tz: &str) -> Result<()> {
+        sqlx::query!(
+            "UPDATE moments
+                SET moved_from = COALESCE(moved_from, at), moved_at = ?,
+                    slot = CASE WHEN rule IS NOT NULL THEN COALESCE(slot, at) END,
+                    tz = CASE WHEN rule IS NOT NULL AND at IS NOT NULL THEN tz ELSE ? END,
+                    at = ?, snoozed_until = NULL, notified_at = NULL
+              WHERE id = ?",
+            crate::store::now(),
+            tz,
+            at,
+            id
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The date comes off and the reminder stays. Marked as a move, so a re-read does not put
+    /// the date back. A series has no occurrence without one, so a row with a rule is refused.
+    pub async fn undate(&self, id: &str) -> Result<()> {
+        let n = sqlx::query!(
+            "UPDATE moments
+                SET moved_from = COALESCE(moved_from, at), moved_at = ?, at = NULL,
+                    snoozed_until = NULL, notified_at = NULL, slot = NULL
+              WHERE id = ? AND rule IS NULL",
+            crate::store::now(),
+            id
+        )
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        if n == 0 && self.moment(id).await?.is_some() {
+            return Err(crate::error::Error::Validation(
+                "a repeating reminder needs a date".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// `None` gives the reminder its note's name back.
+    pub async fn set_moment_label(&self, id: &str, label: Option<&str>) -> Result<()> {
+        sqlx::query!("UPDATE moments SET label = ? WHERE id = ?", label, id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// The row heads a new series (or none); `moved_at` stops re-reads restoring the old rule.
     pub async fn restate_rule(&self, id: &str, rule: Option<&str>) -> Result<bool> {
         Ok(sqlx::query!(
             "UPDATE moments
                 SET rule = ?1, series_id = CASE WHEN ?1 IS NULL THEN NULL ELSE id END,
-                    moved_at = ?2
+                    moved_at = ?2, slot = NULL
               WHERE id = ?3 AND kind = 'due' AND done_at IS NULL",
             rule,
             crate::store::now(),
@@ -1051,7 +1139,7 @@ impl Store {
         let rows = sqlx::query_as!(
 
     DueSql,
-    r#"SELECT m.id AS "id?", m.artifact_id AS "artifact_id!", m.kind AS "kind!", m.at AS "at?", m.until AS "until?", m.tz AS "tz!", m.rule AS "rule?", m.source AS "source!", m.span AS "span?", m.done_at AS "done_at?", m.snoozed_until AS "snoozed_until?", m.notified_at AS "notified_at?", m.moved_from AS "moved_from?", m.moved_at AS "moved_at?", m.series_id AS "series_id?", m.origin_corpus_id AS "origin_corpus_id?", m.created_at AS "created_at!", a.title AS "title?", a.text AS "text!", a.provenance AS "provenance!" FROM moments m JOIN artifacts a ON a.id = m.artifact_id WHERE m.kind = 'due' AND m.done_at IS NULL AND m.at IS NOT NULL
+    r#"SELECT m.id AS "id?", m.artifact_id AS "artifact_id!", m.kind AS "kind!", m.at AS "at?", m.until AS "until?", m.tz AS "tz!", m.rule AS "rule?", m.source AS "source!", m.span AS "span?", m.done_at AS "done_at?", m.snoozed_until AS "snoozed_until?", m.notified_at AS "notified_at?", m.moved_from AS "moved_from?", m.moved_at AS "moved_at?", m.series_id AS "series_id?", m.origin_corpus_id AS "origin_corpus_id?", m.label AS "label?", m.slot AS "slot?", m.created_at AS "created_at!", a.title AS "title?", a.text AS "text!", a.provenance AS "provenance!" FROM moments m JOIN artifacts a ON a.id = m.artifact_id WHERE m.kind = 'due' AND m.done_at IS NULL AND m.at IS NOT NULL
                AND a.status = 'active'
                AND (m.notified_at IS NULL OR m.notified_at < MAX(m.at, COALESCE(m.snoozed_until, m.at)))
              ORDER BY MAX(m.at, COALESCE(m.snoozed_until, m.at))"#
@@ -2192,5 +2280,101 @@ mod tests {
         let id = s.insert_moment(&due(&aid, Some(1_000))).await.unwrap();
         s.delete_artifact(&aid).await.unwrap();
         assert!(s.moment(&id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_label_names_the_reminder_everywhere() {
+        let (s, _) = store_with_artifact().await;
+        let aid = other_artifact(&s, "an opening nobody named").await;
+        let id = s.insert_moment(&due(&aid, Some(1_000))).await.unwrap();
+        s.set_moment_label(&id, Some("Call the plumber"))
+            .await
+            .unwrap();
+        let lists = [
+            s.open_due(500, 2_000).await.unwrap(),
+            s.calendar_rows(0).await.unwrap(),
+            s.moments_between(0, 2_000).await.unwrap(),
+            s.due_owed(1_500).await.unwrap(),
+        ];
+        for rows in lists {
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0].title, "Call the plumber");
+            assert!(rows[0].named, "a label is a written name");
+            assert_eq!(rows[0].opening, "an opening nobody named");
+        }
+
+        s.set_moment_label(&id, None).await.unwrap();
+        let row = s.open_due(500, 2_000).await.unwrap().remove(0);
+        assert_eq!(row.title, "an opening nobody named");
+        assert!(!row.named, "without it the note answers again");
+    }
+
+    #[tokio::test]
+    async fn a_label_survives_a_reprocess() {
+        let (s, aid) = store_with_artifact().await;
+        let cid = s.get_artifact(&aid).await.unwrap().corpus_id.unwrap();
+        let read = s.insert_moment(&due(&aid, Some(1_000))).await.unwrap();
+        s.set_moment_label(&read, Some("Call the plumber"))
+            .await
+            .unwrap();
+        let mut daily = due(&aid, Some(2_000));
+        daily.rule = Some("FREQ=DAILY".into());
+        let moved = s.insert_moment(&daily).await.unwrap();
+        s.move_one(&moved, 5_000, "Europe/Berlin").await.unwrap();
+
+        assert_eq!(
+            s.delete_read_due(&aid).await.unwrap(),
+            0,
+            "a labelled reading is a person's now"
+        );
+        assert!(s.has_acted_on_due(&aid).await.unwrap());
+        assert_eq!(s.forget_derived_rows(&cid).await.unwrap(), 2);
+        assert!(s.moment(&read).await.unwrap().is_none());
+        s.insert_artifacts(&cid, &[na(0, "read again")])
+            .await
+            .unwrap();
+        assert_eq!(s.return_held_moments(&cid).await.unwrap(), 2);
+
+        let m = s.moment(&read).await.unwrap().unwrap();
+        assert_eq!(m.label.as_deref(), Some("Call the plumber"));
+        let m = s.moment(&moved).await.unwrap().unwrap();
+        assert_eq!((m.at, m.slot), (Some(5_000), Some(2_000)));
+    }
+
+    #[tokio::test]
+    async fn a_date_can_be_taken_off() {
+        let (s, aid) = store_with_artifact().await;
+        let id = s.insert_moment(&due(&aid, Some(1_000))).await.unwrap();
+        s.mark_notified(std::slice::from_ref(&id), 1_000)
+            .await
+            .unwrap();
+        s.snooze(&id, 3_000).await.unwrap();
+        s.undate(&id).await.unwrap();
+        let m = s.moment(&id).await.unwrap().unwrap();
+        assert_eq!((m.at, m.snoozed_until, m.notified_at), (None, None, None));
+        assert!(
+            s.has_moment_at(&aid, Kind::Due, Some(1_000)).await.unwrap(),
+            "a re-read does not put the date back"
+        );
+        assert_eq!(s.delete_read_due(&aid).await.unwrap(), 0);
+
+        let mut daily = due(&aid, Some(2_000));
+        daily.rule = Some("FREQ=DAILY".into());
+        let id = s.insert_moment(&daily).await.unwrap();
+        assert!(matches!(
+            s.undate(&id).await,
+            Err(crate::error::Error::Validation(_))
+        ));
+        assert_eq!(s.moment(&id).await.unwrap().unwrap().at, Some(2_000));
+    }
+
+    #[tokio::test]
+    async fn a_single_reminder_moved_alone_has_no_series_to_count_from() {
+        let (s, aid) = store_with_artifact().await;
+        let id = s.insert_moment(&due(&aid, Some(1_000))).await.unwrap();
+        s.move_one(&id, 5_000, "UTC").await.unwrap();
+        let m = s.moment(&id).await.unwrap().unwrap();
+        assert_eq!((m.at, m.slot, m.tz.as_str()), (Some(5_000), None, "UTC"));
+        assert_eq!(m.moved_from, Some(1_000));
     }
 }

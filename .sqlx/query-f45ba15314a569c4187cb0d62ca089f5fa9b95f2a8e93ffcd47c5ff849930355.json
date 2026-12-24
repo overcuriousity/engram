@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT m.id AS \"id?\", m.artifact_id AS \"artifact_id!\", m.kind AS \"kind!\", m.at AS \"at?\", m.until AS \"until?\", m.tz AS \"tz!\", m.rule AS \"rule?\", m.source AS \"source!\", m.span AS \"span?\", m.done_at AS \"done_at?\", m.snoozed_until AS \"snoozed_until?\", m.notified_at AS \"notified_at?\", m.moved_from AS \"moved_from?\", m.moved_at AS \"moved_at?\", m.series_id AS \"series_id?\", m.origin_corpus_id AS \"origin_corpus_id?\", m.created_at AS \"created_at!\", a.title AS \"title?\", a.text AS \"text!\", a.provenance AS \"provenance!\" FROM moments m JOIN artifacts a ON a.id = m.artifact_id WHERE (a.status = 'active' OR m.done_at IS NOT NULL) AND a.status <> 'trashed'  AND m.at >= ? AND m.at < ? ORDER BY m.at",
+  "query": "SELECT m.id AS \"id?\", m.artifact_id AS \"artifact_id!\", m.kind AS \"kind!\", m.at AS \"at?\", m.until AS \"until?\", m.tz AS \"tz!\", m.rule AS \"rule?\", m.source AS \"source!\", m.span AS \"span?\", m.done_at AS \"done_at?\", m.snoozed_until AS \"snoozed_until?\", m.notified_at AS \"notified_at?\", m.moved_from AS \"moved_from?\", m.moved_at AS \"moved_at?\", m.series_id AS \"series_id?\", m.origin_corpus_id AS \"origin_corpus_id?\", m.label AS \"label?\", m.slot AS \"slot?\", m.created_at AS \"created_at!\", a.title AS \"title?\", a.text AS \"text!\", a.provenance AS \"provenance!\" FROM moments m JOIN artifacts a ON a.id = m.artifact_id WHERE (a.status = 'active' OR m.done_at IS NOT NULL) AND a.status <> 'trashed'  AND m.at >= ? AND m.at < ? ORDER BY m.at",
   "describe": {
     "columns": [
       {
@@ -180,8 +180,30 @@
         }
       },
       {
-        "name": "created_at!",
+        "name": "label?",
         "ordinal": 16,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "moments",
+            "name": "label"
+          }
+        }
+      },
+      {
+        "name": "slot?",
+        "ordinal": 17,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "moments",
+            "name": "slot"
+          }
+        }
+      },
+      {
+        "name": "created_at!",
+        "ordinal": 18,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -192,7 +214,7 @@
       },
       {
         "name": "title?",
-        "ordinal": 17,
+        "ordinal": 19,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -203,7 +225,7 @@
       },
       {
         "name": "text!",
-        "ordinal": 18,
+        "ordinal": 20,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -214,7 +236,7 @@
       },
       {
         "name": "provenance!",
-        "ordinal": 19,
+        "ordinal": 21,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -244,11 +266,13 @@
       true,
       true,
       true,
+      true,
+      true,
       false,
       true,
       false,
       false
     ]
   },
-  "hash": "8f5a89bf68bcde0fd553f131fb339c724859da4ea99bf09633db87c6cfaaa57e"
+  "hash": "f45ba15314a569c4187cb0d62ca089f5fa9b95f2a8e93ffcd47c5ff849930355"
 }
