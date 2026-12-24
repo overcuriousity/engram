@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE todo_links\n                SET dropped = CASE WHEN moment_id = ?1 THEN dropped END,\n                    moment_id = ?1, series = ?2,\n                    artifact_id = COALESCE((SELECT artifact_id FROM moments WHERE id = ?1),\n                                           artifact_id)\n              WHERE account = ?3 AND uid = ?4\n                AND (moment_id = ?1\n                     OR EXISTS (SELECT 1 FROM moments WHERE id = ?1)\n                     OR EXISTS (SELECT 1 FROM held_moments WHERE id = ?1))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "39776bb912d67821168d3a0baf7bea54b3af1d2e5a48e32bf061e96c2c94cafe"
+}

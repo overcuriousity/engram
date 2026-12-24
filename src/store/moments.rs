@@ -2,7 +2,7 @@
 
 use crate::core::todo_note::ORIGIN_TODO;
 use crate::error::Result;
-use crate::store::todo_links::{follow_moments, mark_moment_gone, mark_trashed_gone};
+use crate::store::todo_links::{follow_moments, mark_trashed_gone, take_back_armed};
 use crate::store::{Store, new_id};
 use sqlx::Row;
 use std::collections::HashMap;
@@ -791,6 +791,109 @@ async fn adopt_into_own_series_on(conn: &mut sqlx::SqliteConnection, id: &str) -
     }
 }
 
+/// `source = 'armed'` and untouched only: a row this completion did not create, or with a
+/// history or a name of its own, is not the undo's to delete. Nor is one linked to a repeating
+/// to-do where `reopened` has a to-do of its own: that link could not move to it, and both dates
+/// stay open. `label` is the finished row's.
+async fn delete_armed_occurrence(
+    conn: &mut sqlx::SqliteConnection,
+    reopened: &str,
+    artifact_id: &str,
+    rule: &str,
+    at: i64,
+    label: Option<&str>,
+) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar!(
+        r#"DELETE FROM moments
+          WHERE artifact_id = ? AND kind = 'due' AND rule = ? AND at = ?
+            AND source = 'armed' AND label IS ?
+            AND done_at IS NULL AND notified_at IS NULL AND snoozed_until IS NULL
+            AND NOT EXISTS (SELECT 1 FROM todo_links l JOIN todo_links own ON own.account = l.account
+                             WHERE l.moment_id = moments.id AND l.series IS NOT NULL
+                               AND own.moment_id = ?)
+          RETURNING id AS "id!""#,
+        artifact_id,
+        rule,
+        at,
+        label,
+        reopened
+    )
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
+/// Whether a row was written after this one in its series. False without a series.
+async fn has_later_in_series(conn: &mut sqlx::SqliteConnection, id: &str) -> Result<bool> {
+    let n: i64 = sqlx::query_scalar!(
+        "SELECT COUNT(*) FROM moments n JOIN moments d ON d.series_id = n.series_id
+          WHERE d.id = ? AND n.kind = 'due' AND (n.created_at, n.id) > (d.created_at, d.id)",
+        id
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(n > 0)
+}
+
+/// `delete_armed_occurrence` within the row's own series. First the row at `reckoned`, even if it
+/// was moved there, unless one written before it was finished since: that one armed it. Else the
+/// row written next, whatever date it was given, if nobody touched it and this one was done.
+async fn delete_armed_successor(
+    conn: &mut sqlx::SqliteConnection,
+    id: &str,
+    reckoned: Option<i64>,
+) -> Result<Vec<String>> {
+    let mut armed: Option<String> = sqlx::query_scalar!(
+        r#"SELECT n.id AS "id!" FROM moments n JOIN moments d ON d.series_id = n.series_id
+            WHERE d.id = ?1 AND n.kind = 'due' AND n.at = ?2 AND n.rule = d.rule
+              AND n.artifact_id = d.artifact_id AND n.label IS d.label
+              AND n.source = 'armed' AND n.done_at IS NULL
+              AND n.notified_at IS NULL AND n.snoozed_until IS NULL
+              AND (n.created_at, n.id) > (d.created_at, d.id)
+              AND NOT EXISTS
+                  (SELECT 1 FROM moments b
+                    WHERE b.series_id = d.series_id
+                      AND b.done_at >= COALESCE(d.done_at, 0)
+                      AND (b.created_at, b.id) > (d.created_at, d.id)
+                      AND (b.created_at, b.id) < (n.created_at, n.id))
+            ORDER BY n.created_at, n.id LIMIT 1"#,
+        id,
+        reckoned
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    if armed.is_none() {
+        armed = sqlx::query_scalar!(
+            r#"SELECT id AS "id!" FROM moments
+                WHERE id = (SELECT n.id FROM moments n JOIN moments d ON d.series_id = n.series_id
+                             WHERE d.id = ?1 AND d.done_at IS NOT NULL AND n.kind = 'due'
+                               AND (n.created_at, n.id) > (d.created_at, d.id)
+                             ORDER BY n.created_at, n.id LIMIT 1)
+                  AND artifact_id = (SELECT artifact_id FROM moments WHERE id = ?1)
+                  AND label IS (SELECT label FROM moments WHERE id = ?1)
+                  AND source = 'armed' AND done_at IS NULL AND moved_at IS NULL
+                  AND notified_at IS NULL AND snoozed_until IS NULL"#,
+            id
+        )
+        .fetch_optional(&mut *conn)
+        .await?;
+    }
+    // The exception of `delete_armed_occurrence`. Only here: a spared row is still the one armed,
+    // and no other goes in its place.
+    Ok(sqlx::query_scalar!(
+        r#"DELETE FROM moments
+          WHERE id = ?1
+            AND NOT EXISTS (SELECT 1 FROM todo_links l
+                              JOIN todo_links own ON own.account = l.account
+                             WHERE l.moment_id = moments.id AND l.series IS NOT NULL
+                               AND own.moment_id = ?2)
+          RETURNING id AS "id!""#,
+        armed,
+        id
+    )
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
 /// `done_at IS NULL` is the gate: of two presses, one gets true.
 async fn claim_on(conn: &mut sqlx::SqliteConnection, id: &str, at: i64) -> Result<bool> {
     Ok(sqlx::query!(
@@ -1091,16 +1194,12 @@ impl Store {
         Ok((claimed, open))
     }
 
-    pub async fn undo_done(&self, id: &str) -> Result<()> {
-        sqlx::query!("UPDATE moments SET done_at = NULL WHERE id = ?", id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
     /// An UPDATE, so a recurrence keeps one row per firing. `source` is left alone; `COALESCE`
     /// keeps the first `moved_from`. The snooze and notification go with the old date.
     pub async fn move_moment(&self, id: &str, at: i64, tz: &str) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // Before the date changes: a link finds its open row by the order of the dates.
+        follow_moments(&mut tx).await?;
         sqlx::query!(
             "UPDATE moments
                 SET moved_from = COALESCE(moved_from, at), moved_at = ?, at = ?, tz = ?,
@@ -1111,8 +1210,9 @@ impl Store {
             tz,
             id
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1168,7 +1268,10 @@ impl Store {
 
     /// The row heads a new series (or none); `moved_at` stops re-reads restoring the old rule.
     pub async fn restate_rule(&self, id: &str, rule: Option<&str>) -> Result<bool> {
-        Ok(sqlx::query!(
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // Before the row leaves the series by which a link would find it.
+        follow_moments(&mut tx).await?;
+        let n = sqlx::query!(
             "UPDATE moments
                 SET rule = ?1, series_id = CASE WHEN ?1 IS NULL THEN NULL ELSE id END,
                     moved_at = ?2, slot = NULL
@@ -1177,102 +1280,38 @@ impl Store {
             crate::store::now(),
             id
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?
-        .rows_affected()
-            > 0)
-    }
-
-    /// `source = 'armed'` and untouched only: a row this completion did not create, or with a
-    /// history or a name of its own, is not the undo's to delete. `label` is the finished row's.
-    pub async fn delete_armed_occurrence(
-        &self,
-        artifact_id: &str,
-        rule: &str,
-        at: i64,
-        label: Option<&str>,
-    ) -> Result<bool> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let gone: Vec<String> = sqlx::query_scalar!(
-            r#"DELETE FROM moments
-              WHERE artifact_id = ? AND kind = 'due' AND rule = ? AND at = ?
-                AND source = 'armed' AND label IS ?
-                AND done_at IS NULL AND notified_at IS NULL AND snoozed_until IS NULL
-              RETURNING id AS "id!""#,
-            artifact_id,
-            rule,
-            at,
-            label
-        )
-        .fetch_all(&mut *tx)
-        .await?;
-        for id in &gone {
-            mark_moment_gone(&mut tx, id).await?;
-        }
+        .rows_affected();
         tx.commit().await?;
-        Ok(!gone.is_empty())
-    }
-
-    /// Whether a row was written after this one in its series. False without a series.
-    pub async fn has_later_in_series(&self, id: &str) -> Result<bool> {
-        let n: i64 = sqlx::query_scalar!(
-            "SELECT COUNT(*) FROM moments n JOIN moments d ON d.series_id = n.series_id
-              WHERE d.id = ? AND n.kind = 'due' AND (n.created_at, n.id) > (d.created_at, d.id)",
-            id
-        )
-        .fetch_one(&self.pool)
-        .await?;
         Ok(n > 0)
     }
 
-    /// `delete_armed_occurrence` within the row's own series. First the row at `reckoned`, even if it
-    /// was moved there, unless one written before it was finished since: that one armed it. Else the
-    /// row written next, whatever date it was given, if nobody touched it.
-    pub async fn delete_armed_successor(&self, id: &str, reckoned: Option<i64>) -> Result<bool> {
+    /// A finished row is open again, and the row its completion armed is gone: one transaction, or a
+    /// pass in between would find a series without a next date. `reckoned` is the date the rule
+    /// gives after it. Links go as `take_back_armed` says.
+    pub async fn reopen(&self, id: &str, reckoned: Option<i64>) -> Result<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let mut gone: Option<String> = sqlx::query_scalar!(
-            r#"DELETE FROM moments
-              WHERE id = (SELECT n.id FROM moments n JOIN moments d ON d.series_id = n.series_id
-                           WHERE d.id = ?1 AND n.kind = 'due' AND n.at = ?2 AND n.rule = d.rule
-                             AND n.artifact_id = d.artifact_id AND n.label IS d.label
-                             AND n.source = 'armed' AND n.done_at IS NULL
-                             AND n.notified_at IS NULL AND n.snoozed_until IS NULL
-                             AND (n.created_at, n.id) > (d.created_at, d.id)
-                             AND NOT EXISTS
-                                 (SELECT 1 FROM moments b
-                                   WHERE b.series_id = d.series_id
-                                     AND b.done_at >= COALESCE(d.done_at, 0)
-                                     AND (b.created_at, b.id) > (d.created_at, d.id)
-                                     AND (b.created_at, b.id) < (n.created_at, n.id))
-                           ORDER BY n.created_at, n.id LIMIT 1)
-              RETURNING id AS "id!""#,
-            id,
-            reckoned
-        )
-        .fetch_optional(&mut *tx)
-        .await?;
-        if gone.is_none() {
-            gone = sqlx::query_scalar!(
-                r#"DELETE FROM moments
-                  WHERE id = (SELECT n.id FROM moments n JOIN moments d ON d.series_id = n.series_id
-                               WHERE d.id = ?1 AND d.done_at IS NOT NULL AND n.kind = 'due'
-                                 AND (n.created_at, n.id) > (d.created_at, d.id)
-                               ORDER BY n.created_at, n.id LIMIT 1)
-                    AND artifact_id = (SELECT artifact_id FROM moments WHERE id = ?1)
-                    AND label IS (SELECT label FROM moments WHERE id = ?1)
-                    AND source = 'armed' AND done_at IS NULL AND moved_at IS NULL
-                    AND notified_at IS NULL AND snoozed_until IS NULL
-                  RETURNING id AS "id!""#,
-                id
-            )
-            .fetch_optional(&mut *tx)
+        let Some(m) = moment_on(&mut tx, id).await? else {
+            return Ok(());
+        };
+        // By the rule alone, a late tick would find what a later completion armed.
+        let gone = if has_later_in_series(&mut tx, id).await? {
+            delete_armed_successor(&mut tx, id, reckoned).await?
+        } else if let (Some(rule), Some(at)) = (m.rule.as_deref(), reckoned) {
+            delete_armed_occurrence(&mut tx, id, &m.artifact_id, rule, at, m.label.as_deref())
+                .await?
+        } else {
+            vec![]
+        };
+        sqlx::query!("UPDATE moments SET done_at = NULL WHERE id = ?", id)
+            .execute(&mut *tx)
             .await?;
-        }
-        if let Some(gone) = &gone {
-            mark_moment_gone(&mut tx, gone).await?;
+        for gone in &gone {
+            take_back_armed(&mut tx, gone, id).await?;
         }
         tx.commit().await?;
-        Ok(gone.is_some())
+        Ok(())
     }
 
     /// Returns whether a row was put aside. `notified_at` is kept: the snooze's end re-notifies
@@ -1998,11 +2037,13 @@ mod tests {
         armed.rule = Some(rule.into());
         armed.source = Source::Armed;
         let armed = s.insert_moment(&armed).await.unwrap();
+        let conn = async || s.pool.acquire().await.unwrap();
 
         assert!(
-            s.delete_armed_occurrence(&aid, rule, 2_000, None)
+            !delete_armed_occurrence(&mut *conn().await, "", &aid, rule, 2_000, None)
                 .await
                 .unwrap()
+                .is_empty()
         );
         assert!(s.moment(&armed).await.unwrap().is_none());
         assert!(
@@ -2010,9 +2051,10 @@ mod tests {
             "a row no completion created is not the undo's to take"
         );
         assert!(
-            !s.delete_armed_occurrence(&aid, rule, 2_000, None)
+            delete_armed_occurrence(&mut *conn().await, "", &aid, rule, 2_000, None)
                 .await
-                .unwrap(),
+                .unwrap()
+                .is_empty(),
             "and there is nothing left that is"
         );
     }
@@ -2035,7 +2077,7 @@ mod tests {
         let id = s.insert_moment(&due(&aid, Some(1_000))).await.unwrap();
         s.mark_done(&id, 900).await.unwrap();
         assert!(s.open_due(500, 10_000).await.unwrap().is_empty());
-        s.undo_done(&id).await.unwrap();
+        s.reopen(&id, None).await.unwrap();
         assert_eq!(s.open_due(500, 10_000).await.unwrap().len(), 1);
         s.snooze(&id, 5_000).await.unwrap();
         assert!(

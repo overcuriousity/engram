@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE todo_links SET series = '\"SUMMARY:secret\"'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "41037f291380fa7b0d2685f373aa34f98c238498e6f969daaa24966234459431"
+}

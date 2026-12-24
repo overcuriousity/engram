@@ -1015,6 +1015,9 @@ CREATE TABLE IF NOT EXISTS todo_links (
   -- 1: its to-do could not be found, and a person wants the reminder kept. Once the to-do turns
   -- out to be gone, the reminder goes out again.
   keep        INTEGER NOT NULL DEFAULT 0,
+  -- `todo_sync::Series` as JSON where the to-do itself repeats; `moment_id` is then the row of its
+  -- open date and moves on with it.
+  series      TEXT,
   PRIMARY KEY (account, uid),
   UNIQUE (account, moment_id)
 );
@@ -1049,7 +1052,9 @@ CREATE TABLE IF NOT EXISTS todo_sync (
   -- 1: a list that cannot be searched keeps some of the missing to-dos from being deleted here.
   held_back INTEGER NOT NULL DEFAULT 0,
   -- Entries the last pass left out because Nextcloud failed on them.
-  skipped   INTEGER NOT NULL DEFAULT 0
+  skipped   INTEGER NOT NULL DEFAULT 0,
+  -- 1: a person agreed to repeating to-dos coming in.
+  series_ok INTEGER NOT NULL DEFAULT 0
 );
 
 -- Where a reaped artifact's text goes. Never read by search, FTS, or the

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO todo_links (uid, account, moment_id, artifact_id, list, href, etag, state,\n                                 made_there, base, note_text, edited, dropped, refused, keep,\n                                 series)\n         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n         ON CONFLICT (account, uid) DO UPDATE SET\n           dropped = CASE WHEN moment_id = excluded.moment_id\n                          THEN COALESCE(dropped, excluded.dropped)\n                          ELSE excluded.dropped END,\n           moment_id = excluded.moment_id, artifact_id = excluded.artifact_id,\n           list = excluded.list, href = excluded.href, etag = excluded.etag,\n           state = excluded.state, made_there = excluded.made_there, base = excluded.base,\n           note_text = excluded.note_text, edited = MAX(edited - ?, 0),\n           refused = excluded.refused, keep = excluded.keep,\n           series = excluded.series",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 17
+    },
+    "nullable": []
+  },
+  "hash": "7ab231113544163d1549efffb8db2e87a89a171c17316f77805a6cf63d0506e1"
+}

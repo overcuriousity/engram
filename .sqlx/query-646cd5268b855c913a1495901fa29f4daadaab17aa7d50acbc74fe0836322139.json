@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE todo_links SET moment_id = ? WHERE account = ? AND uid = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "646cd5268b855c913a1495901fa29f4daadaab17aa7d50acbc74fe0836322139"
+}

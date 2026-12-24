@@ -265,5 +265,6 @@ pub(super) fn unstored(account: &str, uid: String, moment_id: &str, artifact_id:
         dropped: None,
         refused: None,
         keep: false,
+        series: None,
     }
 }

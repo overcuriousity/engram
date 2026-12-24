@@ -128,7 +128,7 @@ impl Store {
         let mut missing = missing_columns(&self.pool, SCHEMA).await?;
         // Columns safe to add in place: their default (or NULL) is true of every existing row.
         // Named one by one; any other missing column still refuses.
-        const ADDITIVE: [(&str, &str, &str); 48] = [
+        const ADDITIVE: [(&str, &str, &str); 50] = [
             (
                 "artifacts",
                 "trashed_at",
@@ -389,6 +389,18 @@ impl Store {
                 "todo_sync",
                 "skipped",
                 "ALTER TABLE todo_sync ADD COLUMN skipped INTEGER NOT NULL DEFAULT 0",
+            ),
+            // NULL: no pair repeated on the server before the column.
+            (
+                "todo_links",
+                "series",
+                "ALTER TABLE todo_links ADD COLUMN series TEXT",
+            ),
+            // 0: a person is asked before the first repeating to-dos come in.
+            (
+                "todo_sync",
+                "series_ok",
+                "ALTER TABLE todo_sync ADD COLUMN series_ok INTEGER NOT NULL DEFAULT 0",
             ),
         ];
         apply_additive(&self.pool, &ADDITIVE, &mut missing).await?;
@@ -811,6 +823,30 @@ mod tests {
         let open = store.open_due_for_artifact("a").await.unwrap().unwrap();
         assert_eq!((open.label, open.created_at), (None, 1));
         assert_eq!(store.forget_derived_rows("c").await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_older_base_gains_the_columns() {
+        let store = Store::memory().await.unwrap();
+        // runtime: an older schema, written out by hand for this test.
+        sqlx::raw_sql(
+            r#"INSERT INTO todo_links (uid, account, moment_id, artifact_id, list, href, state,
+                                       made_there, base)
+                    VALUES ('u', 'ada', 'm', 'a', '/l/', '/l/u.ics', 'linked', 1,
+                            '{"title":"A","description":"","due":5,"all_day":false,"done":false}');
+               INSERT INTO todo_sync (id, phase) VALUES (1, 'running');
+               ALTER TABLE todo_links DROP COLUMN series;
+               ALTER TABLE todo_sync DROP COLUMN series_ok;"#,
+        )
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+        store.migrate().await.unwrap();
+        let links = store.todo_links("ada").await.unwrap();
+        assert_eq!((links.len(), &links[0].series), (1, &None));
+        let run = store.todo_run().await.unwrap();
+        assert_eq!((run.phase.as_str(), run.series_ok), ("running", false));
     }
 
     #[tokio::test]

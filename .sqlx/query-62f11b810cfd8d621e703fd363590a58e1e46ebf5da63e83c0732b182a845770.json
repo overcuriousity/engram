@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT OR REPLACE INTO todo_sync (id, phase, last_ok, failures, next_try, problem,\n                                               account, lists, shown, held_back,\n                                               skipped, series_ok)\n             VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 11
+    },
+    "nullable": []
+  },
+  "hash": "62f11b810cfd8d621e703fd363590a58e1e46ebf5da63e83c0732b182a845770"
+}

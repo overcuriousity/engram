@@ -849,7 +849,7 @@ impl crate::core::Core {
             return Ok(());
         };
         // While the row is still done, its `done_at` is the instant the successor was placed after.
-        let next = match (m.rule.as_deref(), m.slot.or(m.at)) {
+        let reckoned = match (m.rule.as_deref(), m.slot.or(m.at)) {
             (Some(rule), Some(at)) => next_after_both(
                 rule,
                 at,
@@ -859,19 +859,11 @@ impl crate::core::Core {
             ),
             _ => None,
         };
-        // By the rule alone, a late tick would find what a later completion armed.
-        if self.store.has_later_in_series(id).await? {
-            self.store.delete_armed_successor(id, next).await?;
-        } else if let (Some(rule), Some(next)) = (m.rule.as_deref(), next) {
-            self.store
-                .delete_armed_occurrence(&m.artifact_id, rule, next, m.label.as_deref())
-                .await?;
-        }
         // Before the row is open again: a failure here leaves it done, to be pressed once more.
         if m.done_at.is_some() {
             self.show_the_note_again(&m.artifact_id).await?;
         }
-        self.store.undo_done(id).await?;
+        self.store.reopen(id, reckoned).await?;
         // Unconditional: a corpus that was never retired is already NULL here.
         if let Some(cid) = self.store.corpus_of_moment(id).await? {
             self.store.unretire_corpus(&cid).await?;

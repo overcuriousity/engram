@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT COUNT(*) FROM moments n JOIN moments d ON d.series_id = n.series_id\n              WHERE d.id = ? AND n.kind = 'due' AND (n.created_at, n.id) > (d.created_at, d.id)",
+  "query": "SELECT COUNT(*) FROM moments n JOIN moments d ON d.series_id = n.series_id\n          WHERE d.id = ? AND n.kind = 'due' AND (n.created_at, n.id) > (d.created_at, d.id)",
   "describe": {
     "columns": [
       {
@@ -17,5 +17,5 @@
       false
     ]
   },
-  "hash": "4ce54cd71b213e968134ae1259b4392019d0288923c6e0c437100315cb64d466"
+  "hash": "bd6857af4e94bbba5df2d7d7100888ed9580a90fe6559d9d78c50604f2c55ab3"
 }
