@@ -834,26 +834,60 @@ async fn has_later_in_series(conn: &mut sqlx::SqliteConnection, id: &str) -> Res
     Ok(n > 0)
 }
 
-/// `delete_armed_occurrence` for a row with a series: the row written next in it, whatever date
-/// it was given, on the same terms. Where that one is done, a later row is not this undo's.
+/// `delete_armed_occurrence` within the row's own series. First the row at `reckoned`, even if it
+/// was moved there, unless one written before it was finished since: that one armed it. Else the
+/// row written next, whatever date it was given, if nobody touched it and this one was done.
 async fn delete_armed_successor(
     conn: &mut sqlx::SqliteConnection,
     id: &str,
+    reckoned: Option<i64>,
 ) -> Result<Vec<String>> {
+    let mut armed: Option<String> = sqlx::query_scalar!(
+        r#"SELECT n.id AS "id!" FROM moments n JOIN moments d ON d.series_id = n.series_id
+            WHERE d.id = ?1 AND n.kind = 'due' AND n.at = ?2 AND n.rule = d.rule
+              AND n.artifact_id = d.artifact_id AND n.label IS d.label
+              AND n.source = 'armed' AND n.done_at IS NULL
+              AND n.notified_at IS NULL AND n.snoozed_until IS NULL
+              AND (n.created_at, n.id) > (d.created_at, d.id)
+              AND NOT EXISTS
+                  (SELECT 1 FROM moments b
+                    WHERE b.series_id = d.series_id
+                      AND b.done_at >= COALESCE(d.done_at, 0)
+                      AND (b.created_at, b.id) > (d.created_at, d.id)
+                      AND (b.created_at, b.id) < (n.created_at, n.id))
+            ORDER BY n.created_at, n.id LIMIT 1"#,
+        id,
+        reckoned
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    if armed.is_none() {
+        armed = sqlx::query_scalar!(
+            r#"SELECT id AS "id!" FROM moments
+                WHERE id = (SELECT n.id FROM moments n JOIN moments d ON d.series_id = n.series_id
+                             WHERE d.id = ?1 AND d.done_at IS NOT NULL AND n.kind = 'due'
+                               AND (n.created_at, n.id) > (d.created_at, d.id)
+                             ORDER BY n.created_at, n.id LIMIT 1)
+                  AND artifact_id = (SELECT artifact_id FROM moments WHERE id = ?1)
+                  AND label IS (SELECT label FROM moments WHERE id = ?1)
+                  AND source = 'armed' AND done_at IS NULL AND moved_at IS NULL
+                  AND notified_at IS NULL AND snoozed_until IS NULL"#,
+            id
+        )
+        .fetch_optional(&mut *conn)
+        .await?;
+    }
+    // The exception of `delete_armed_occurrence`. Only here: a spared row is still the one armed,
+    // and no other goes in its place.
     Ok(sqlx::query_scalar!(
         r#"DELETE FROM moments
-          WHERE id = (SELECT n.id FROM moments n JOIN moments d ON d.series_id = n.series_id
-                       WHERE d.id = ?1 AND n.kind = 'due'
-                         AND (n.created_at, n.id) > (d.created_at, d.id)
-                       ORDER BY n.created_at, n.id LIMIT 1)
-            AND artifact_id = (SELECT artifact_id FROM moments WHERE id = ?1)
-            AND label IS (SELECT label FROM moments WHERE id = ?1)
-            AND source = 'armed' AND done_at IS NULL AND moved_at IS NULL
-            AND notified_at IS NULL AND snoozed_until IS NULL
-            AND NOT EXISTS (SELECT 1 FROM todo_links l JOIN todo_links own ON own.account = l.account
+          WHERE id = ?1
+            AND NOT EXISTS (SELECT 1 FROM todo_links l
+                              JOIN todo_links own ON own.account = l.account
                              WHERE l.moment_id = moments.id AND l.series IS NOT NULL
-                               AND own.moment_id = ?1)
+                               AND own.moment_id = ?2)
           RETURNING id AS "id!""#,
+        armed,
         id
     )
     .fetch_all(&mut *conn)
@@ -1255,20 +1289,15 @@ impl Store {
 
     /// A finished row is open again, and the row its completion armed is gone: one transaction, or a
     /// pass in between would find a series without a next date. `reckoned` is the date the rule
-    /// gives after it, for a row without a later one in its series. Links go as `take_back_armed`
-    /// says.
+    /// gives after it. Links go as `take_back_armed` says.
     pub async fn reopen(&self, id: &str, reckoned: Option<i64>) -> Result<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let Some(m) = moment_on(&mut tx, id).await? else {
             return Ok(());
         };
-        // The row written after this one is the only one its completion can have armed. By the rule
-        // alone, a late tick would find what a later completion armed.
+        // By the rule alone, a late tick would find what a later completion armed.
         let gone = if has_later_in_series(&mut tx, id).await? {
-            match m.done_at {
-                Some(_) => delete_armed_successor(&mut tx, id).await?,
-                None => vec![],
-            }
+            delete_armed_successor(&mut tx, id, reckoned).await?
         } else if let (Some(rule), Some(at)) = (m.rule.as_deref(), reckoned) {
             delete_armed_occurrence(&mut tx, id, &m.artifact_id, rule, at, m.label.as_deref())
                 .await?

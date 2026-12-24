@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT n.id AS \"id!\" FROM moments n JOIN moments d ON d.series_id = n.series_id\n            WHERE d.id = ?1 AND n.kind = 'due' AND n.at = ?2 AND n.rule = d.rule\n              AND n.artifact_id = d.artifact_id AND n.label IS d.label\n              AND n.source = 'armed' AND n.done_at IS NULL\n              AND n.notified_at IS NULL AND n.snoozed_until IS NULL\n              AND (n.created_at, n.id) > (d.created_at, d.id)\n              AND NOT EXISTS\n                  (SELECT 1 FROM moments b\n                    WHERE b.series_id = d.series_id\n                      AND b.done_at >= COALESCE(d.done_at, 0)\n                      AND (b.created_at, b.id) > (d.created_at, d.id)\n                      AND (b.created_at, b.id) < (n.created_at, n.id))\n            ORDER BY n.created_at, n.id LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "moments",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "aa5c826cd043813b5a54d43481717b9ab429e7ba7b5f60cd9e397220fc50f8dc"
+}

@@ -1,20 +1,30 @@
 //! VTODOs as another program wrote them. An edit works on content lines, so that what engram does
 //! not know comes back byte for byte.
 
-use chrono::{NaiveDate, NaiveDateTime};
+use chrono::{Datelike, NaiveDate, NaiveDateTime, TimeDelta};
 use chrono_tz::Tz;
 
-use super::Side;
-use crate::core::moments::{DEFAULT_HOUR, resolve_local};
+use super::{Series, Side};
+use crate::core::moments::{
+    DEFAULT_HOUR, adopt_rule, next_after_anchored, resolve_local, rule_count,
+};
 use crate::web::dav::ical::{escape, fold, utc};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Todo {
     pub uid: String,
     pub side: Side,
-    /// The zone a timed due names, where it is one engram knows.
+    /// The zone a timed due names, where it is one engram knows. For a series the zone its dates are
+    /// counted in, UTC included.
     pub tz: Option<String>,
+    /// Set where engram can follow the rule. A finished one has no dates left and stands at its last.
+    pub series: Option<Series>,
+    /// It repeats in a way engram cannot follow.
     pub repeats: bool,
+    /// Completed as a whole although dates are left; `side` is open at the same date.
+    pub closed_early: bool,
+    /// Written by a program known to drop rules.
+    pub drops_rules: bool,
 }
 
 /// What to write into an entry; `None` leaves a field as it is.
@@ -27,6 +37,12 @@ pub struct Change {
 }
 
 const PRODID: &str = "-//engram//todo sync//EN";
+
+/// How the BOOX calendar signs. It writes an entry anew, without its rule and its start.
+const DROPS_RULES: &str = "-//com.onyx.mail//";
+
+/// Dates of a series looked at before giving up: 27 years of a daily one.
+const MAX_DATES: usize = 10_000;
 
 /// One content line: unfolded for reading, and as it stood in the file for writing back.
 struct Line {
@@ -285,6 +301,389 @@ fn due_of(c: &Component, lines: &[Line], default_tz: Tz) -> Option<When> {
     })
 }
 
+fn is_done(c: &Component, lines: &[Line]) -> bool {
+    c.find(lines, "COMPLETED").is_some()
+        || c.find(lines, "STATUS")
+            .is_some_and(|l| l.is("STATUS", "COMPLETED") || l.is("STATUS", "CANCELLED"))
+}
+
+/// The date of an entry in a series, which may have a start alone.
+fn date_of(c: &Component, lines: &[Line], default_tz: Tz) -> Option<When> {
+    if c.find(lines, "DUE").is_some() || c.find(lines, "DURATION").is_some() {
+        return due_of(c, lines, default_tz);
+    }
+    when(c.find(lines, "DTSTART")?, default_tz)
+}
+
+/// The zone a timed value is written in, UTC included; `None` where it is the reader's.
+fn clock(line: &Line) -> Option<Tz> {
+    if line.value.trim().ends_with('Z') {
+        return Some(Tz::UTC);
+    }
+    line.param("TZID").and_then(named_zone)
+}
+
+fn is_day(line: &Line) -> bool {
+    line.value.trim().len() == 8
+}
+
+fn local_in(at: i64, tz: Tz) -> Option<NaiveDateTime> {
+    let at = chrono::DateTime::from_timestamp(at, 0)?;
+    Some(at.with_timezone(&tz).naive_local())
+}
+
+fn at_default_hour(day: NaiveDate) -> Option<NaiveDateTime> {
+    day.and_hms_opt(DEFAULT_HOUR, 0, 0)
+}
+
+/// The day a series of whole days means by a time: a midnight, or the end of a day, by the reader's
+/// clock, else the day as written.
+fn day_meant(written: NaiveDateTime, is_utc: bool, zone: Tz) -> Option<NaiveDate> {
+    let here = match is_utc {
+        true => local_in(written.and_utc().timestamp(), zone)?,
+        false => written,
+    };
+    let is_edge = ["00:00:00", "23:59:59"].contains(&here.time().to_string().as_str());
+    Some(if is_edge { here.date() } else { written.date() })
+}
+
+fn part<'a>(rule: &'a str, key: &str) -> Option<&'a str> {
+    rule.split(';').find_map(|p| {
+        let (k, v) = p.split_once('=')?;
+        k.trim().eq_ignore_ascii_case(key).then_some(v)
+    })
+}
+
+/// The rule with one part set or, for `None`, left out; the others as they stood.
+fn with_part(rule: &str, key: &str, value: Option<&str>) -> String {
+    let new = value.map(|v| format!("{key}={v}"));
+    if part(rule, key).is_none() {
+        return match new {
+            Some(new) => format!("{};{new}", rule.trim_end_matches(';')),
+            None => rule.to_owned(),
+        };
+    }
+    let parts = rule
+        .split(';')
+        .filter_map(|p| match part(p, key).is_some() {
+            true => new.as_deref(),
+            false => Some(p),
+        });
+    parts.collect::<Vec<_>>().join(";")
+}
+
+/// How a series counts: from its start, by the clock of one zone. The due keeps its distance.
+struct Count {
+    zone: Tz,
+    /// `zone`, where the entry names it.
+    named: Option<Tz>,
+    default_tz: Tz,
+    /// The first start by that zone's clock; a day stands at the default hour.
+    first: NaiveDateTime,
+    starts_on_days: bool,
+    due_on_days: bool,
+    /// From a start to its due, by the clock.
+    distance: TimeDelta,
+    /// By which the starts are counted, without `COUNT`.
+    by_start: String,
+    /// The same for the dues, which is what engram counts.
+    by_due: String,
+    count: Option<u32>,
+}
+
+impl Count {
+    /// `None` for whatever engram cannot follow.
+    fn of(c: &Component, lines: &[Line], default_tz: Tz) -> Option<Count> {
+        let mut rules = c.props.iter().filter(|&&i| lines[i].name == "RRULE");
+        let rule = &lines[*rules.next()?];
+        let has = |name| c.find(lines, name).is_some();
+        if rules.next().is_some() || has("RDATE") || has("EXRULE") {
+            return None;
+        }
+        let start_line = c.find(lines, "DTSTART");
+        let due = date_of(c, lines, default_tz)?;
+        let start = match start_line {
+            Some(l) => when(l, default_tz)?,
+            None => due,
+        };
+        let mut times = [start_line, c.find(lines, "DUE")].into_iter().flatten();
+        let named = times.find(|l| !is_day(l)).and_then(clock);
+        let zone = named.unwrap_or(default_tz);
+        let local = |w: When| match w.day {
+            Some(day) => at_default_hour(day),
+            None => local_in(w.at, zone),
+        };
+        let (first, first_due) = (local(start)?, local(due)?);
+
+        let rule = adopt_rule(&rule.value, resolve_local(first, zone)?, zone).ok()?;
+        let count = rule_count(&rule);
+        let rule = with_part(&rule, "COUNT", None);
+        // The last day a start may fall on.
+        let last = match part(&rule, "UNTIL") {
+            Some(until) => Some(last_day(until, first, start.day.is_some(), zone)?),
+            None => None,
+        };
+        let ending = |rule: &str, day: Option<NaiveDate>| {
+            let day = day.map(|d| d.format("%Y%m%d").to_string());
+            with_part(rule, "UNTIL", day.as_deref())
+        };
+        let by_start = match start.day {
+            Some(_) => ending(&rule, last),
+            None => rule.clone(),
+        };
+        let by_due = if first == first_due && start.day.is_none() && due.day.is_none() {
+            rule
+        } else {
+            let days = first_due.date() - first.date();
+            let last = match last {
+                Some(day) => Some(day.checked_add_signed(days)?),
+                None => None,
+            };
+            ending(&for_dues(rule, first.date(), first_due.date())?, last)
+        };
+        Some(Count {
+            zone,
+            named,
+            default_tz,
+            first,
+            starts_on_days: start.day.is_some(),
+            due_on_days: due.day.is_some(),
+            distance: first_due - first,
+            by_start,
+            by_due,
+            count,
+        })
+    }
+
+    /// The day of every start, the first included.
+    fn starts(&self) -> impl Iterator<Item = NaiveDate> + '_ {
+        let first = resolve_local(self.first, self.zone);
+        std::iter::successors(first, move |&at| {
+            next_after_anchored(&self.by_start, at, self.zone, first)
+        })
+        .map_while(|at| Some(local_in(at, self.zone)?.date()))
+        .take(self.count.map_or(MAX_DATES, |n| MAX_DATES.min(n as usize)))
+    }
+
+    /// The due of the date that starts on `day`.
+    fn due(&self, day: NaiveDate) -> Option<i64> {
+        let start = day.and_time(self.first.time());
+        let due = start.checked_add_signed(self.distance)?;
+        match self.due_on_days {
+            true => resolve_local(at_default_hour(due.date())?, self.default_tz),
+            false => resolve_local(due, self.zone),
+        }
+    }
+
+    /// The start that belongs to a due at `at`. A time that the change of the clocks moved is put
+    /// back, or it would stay moved.
+    fn start_for(&self, at: i64) -> Option<NaiveDateTime> {
+        let tz = match self.due_on_days {
+            true => self.default_tz,
+            false => self.zone,
+        };
+        let start = local_in(at, tz)?.checked_sub_signed(self.distance)?;
+        let by_rule = [start.date().pred_opt()?, start.date()]
+            .into_iter()
+            .find(|&day| self.due(day) == Some(at))
+            .map(|day| day.and_time(self.first.time()));
+        by_rule.or(Some(start))
+    }
+
+    /// The day a `RECURRENCE-ID` or an `EXDATE` speaks of, and its instant where it says one. No
+    /// two dates share a day, so the day is enough, whatever zone or kind of value names it.
+    fn named_by(&self, line: &Line, value: &str) -> Option<(NaiveDate, i64)> {
+        let value = value.trim();
+        if value.len() == 8 {
+            return Some((NaiveDate::parse_from_str(value, "%Y%m%d").ok()?, i64::MAX));
+        }
+        let (local, is_utc) = match value.strip_suffix('Z') {
+            Some(v) => (v, true),
+            None => (value, false),
+        };
+        let local = NaiveDateTime::parse_from_str(local, "%Y%m%dT%H%M%S").ok()?;
+        if self.starts_on_days {
+            return Some((day_meant(local, is_utc, self.zone)?, i64::MAX));
+        }
+        let tz = match is_utc {
+            true => Tz::UTC,
+            false => line.param("TZID").and_then(named_zone).unwrap_or(self.zone),
+        };
+        let at = resolve_local(local, tz)?;
+        Some((local_in(at, self.zone)?.date(), at))
+    }
+}
+
+/// The last day `UNTIL` leaves for a start.
+fn last_day(until: &str, first: NaiveDateTime, on_days: bool, zone: Tz) -> Option<NaiveDate> {
+    if until.len() == 8 {
+        return NaiveDate::parse_from_str(until, "%Y%m%d").ok();
+    }
+    let utc = until.strip_suffix('Z');
+    let written = NaiveDateTime::parse_from_str(utc.unwrap_or(until), "%Y%m%dT%H%M%S").ok()?;
+    if on_days {
+        return day_meant(written, utc.is_some(), zone);
+    }
+    let here = match utc {
+        Some(_) => local_in(written.and_utc().timestamp(), zone)?,
+        None => written,
+    };
+    match first.time() <= here.time() {
+        true => Some(here.date()),
+        false => here.date().pred_opt(),
+    }
+}
+
+/// The starts' rule as one for the dues. Where these fall on other days, only a rule that says the
+/// same of both will do: "every Monday" is not when a thing begun on Mondays is due.
+fn for_dues(mut rule: String, start: NaiveDate, due: NaiveDate) -> Option<String> {
+    if start == due {
+        return Some(rule);
+    }
+    let freq = part(&rule, "FREQ")?.to_owned();
+    // A part that only repeats what the start says anyway.
+    let weekday = start.weekday().to_string()[..2].to_ascii_uppercase();
+    if freq == "WEEKLY" && part(&rule, "BYDAY") == Some(weekday.as_str()) {
+        rule = with_part(&rule, "BYDAY", None);
+    }
+    if part(&rule, "BYMONTHDAY").and_then(|d| d.parse().ok()) == Some(start.day()) {
+        rule = with_part(&rule, "BYMONTHDAY", None);
+    }
+    if part(&rule, "BYDAY").is_some() || part(&rule, "BYMONTHDAY").is_some() {
+        return None;
+    }
+    if matches!(freq.as_str(), "DAILY" | "WEEKLY") {
+        return Some(rule);
+    }
+    // Both days must be there each time, or one of the two skips where the other does not.
+    let same_month = (start.year(), start.month()) == (due.year(), due.month());
+    let always = start.day().max(due.day()) <= 28 || (freq == "YEARLY" && start.month() != 2);
+    (same_month && always).then_some(rule)
+}
+
+/// Where a series stands.
+struct Standing {
+    count: Count,
+    /// The series' own component, and one for the open date alone; indices into the VTODOs.
+    master: usize,
+    alone: Option<usize>,
+    /// How many dates lie before the open one.
+    before: usize,
+    /// The start of the open date, or of the last one where every date has passed.
+    day: NaiveDate,
+    is_over: bool,
+    /// Dates follow the open one.
+    has_more: bool,
+    /// What `EXDATE` names. Stepped over, never a sign that the dates before it have passed.
+    left_out: Vec<(NaiveDate, i64)>,
+}
+
+impl Standing {
+    /// `None` for whatever engram cannot follow.
+    fn of(todos: &[Component], lines: &[Line], default_tz: Tz) -> Option<Standing> {
+        let master = todos
+            .iter()
+            .position(|c| c.find(lines, "RECURRENCE-ID").is_none())?;
+        let c = &todos[master];
+        let count = Count::of(c, lines, default_tz)?;
+        let uid = |c: &Component| c.find(lines, "UID").map(|l| l.value.clone());
+
+        // The latest date ticked or cancelled: whatever is before it has passed.
+        let mut passed: Option<(NaiveDate, i64)> = None;
+        let mut open = Vec::new();
+        for (i, other) in todos.iter().enumerate().filter(|(i, _)| *i != master) {
+            let id = other.find(lines, "RECURRENCE-ID")?;
+            if id.param("RANGE").is_some() || uid(other) != uid(c) {
+                return None;
+            }
+            let date = count.named_by(id, &id.value)?;
+            match is_done(other, lines) {
+                true => passed = passed.max(Some(date)),
+                false => open.push((date.0, i)),
+            }
+        }
+        let mut left_out = Vec::new();
+        for line in c.props.iter().map(|&i| &lines[i]) {
+            if line.name == "EXDATE" {
+                for value in line.value.split(',') {
+                    left_out.push(count.named_by(line, value)?);
+                }
+            }
+        }
+
+        let first = resolve_local(count.first, count.zone)?;
+        // An entry moved to a later hour of the day it was last ticked is ahead of that tick, and
+        // is not the date left out on that day.
+        let is_later = |n: usize, at: i64| n == 0 && first > at;
+        let is_ahead = |n: usize, day: NaiveDate| {
+            passed.is_none_or(|(p, at)| day > p || (day == p && is_later(n, at)))
+        };
+        let is_out =
+            |n: usize, day: NaiveDate| left_out.iter().any(|&(d, at)| d == day && !is_later(n, at));
+        let (mut before, mut last) = (0, None);
+        let mut starts = count.starts();
+        let found = starts.by_ref().enumerate().find(|&(n, day)| {
+            before = n;
+            let is_out = is_out(n, day);
+            if !is_out || last.is_none() {
+                last = Some(day);
+            }
+            !is_out && is_ahead(n, day)
+        });
+        let has_more = found.is_some() && starts.any(|day| !is_out(1, day));
+        drop(starts);
+        // Given up on, not come to an end.
+        if before + 1 >= MAX_DATES {
+            return None;
+        }
+        let day = last?;
+        Some(Standing {
+            alone: open.iter().find(|(d, _)| *d == day).map(|(_, i)| *i),
+            count,
+            master,
+            before,
+            day,
+            is_over: found.is_none(),
+            has_more,
+            left_out,
+        })
+    }
+
+    fn is_left_out(&self, day: NaiveDate) -> bool {
+        self.left_out.iter().any(|(d, _)| *d == day)
+    }
+
+    /// `to` where it is not left out, else the next date that is not, and how many lie between.
+    /// `None` where none follows.
+    fn step_over(&self, to: i64) -> Option<(i64, u32)> {
+        let start = self.count.start_for(to)?;
+        let at = resolve_local(start, self.count.zone)?;
+        let is_out = |&(d, left_out): &(NaiveDate, i64)| d == start.date() && at <= left_out;
+        if !self.left_out.iter().any(is_out) {
+            return Some((to, 0));
+        }
+        let ahead = self.count.starts().skip_while(|&day| day < start.date());
+        let (n, day) = ahead.enumerate().find(|&(_, day)| !self.is_left_out(day))?;
+        Some((self.count.due(day)?, u32::try_from(n).ok()?))
+    }
+
+    fn left(&self) -> Option<u32> {
+        let before = u32::try_from(self.before).unwrap_or(u32::MAX);
+        self.count.count.map(|n| n.saturating_sub(before))
+    }
+}
+
+/// What a series is put back from. The due is among them for its zone and its distance.
+const KEPT: [&str; 5] = ["DTSTART", "DUE", "DURATION", "RRULE", "EXDATE"];
+
+fn kept_lines(c: &Component, lines: &[Line]) -> Vec<String> {
+    let props = c.props.iter().map(|&i| &lines[i]);
+    props
+        .filter(|l| KEPT.contains(&l.name.as_str()))
+        .map(|l| l.raw.trim_end_matches(['\r', '\n']).to_owned())
+        .collect()
+}
+
 /// `None` where there is no readable VTODO with a UID.
 pub fn read(ics: &str, default_tz: Tz) -> Option<Todo> {
     let lines = content_lines(ics);
@@ -297,23 +696,65 @@ pub fn read(ics: &str, default_tz: Tz) -> Option<Todo> {
             .unwrap_or_default()
     };
     let due = due_of(c, &lines, default_tz);
-    let done = c.find(&lines, "COMPLETED").is_some()
-        || c.find(&lines, "STATUS")
-            .is_some_and(|l| l.is("STATUS", "COMPLETED") || l.is("STATUS", "CANCELLED"));
-    let repeats =
-        todos.len() > 1 || c.find(&lines, "RRULE").is_some() || c.find(&lines, "RDATE").is_some();
-    Some(Todo {
+    let mut todo = Todo {
         uid: uid.value.clone(),
         side: Side {
             title: text("SUMMARY"),
             description: text("DESCRIPTION"),
             due: due.map(|d| d.at),
             all_day: due.is_some_and(|d| d.day.is_some()),
-            done,
+            done: is_done(c, &lines),
         },
         tz: due.and_then(|d| d.zone).map(|z| z.name().to_owned()),
-        repeats,
-    })
+        series: None,
+        repeats: false,
+        closed_early: false,
+        drops_rules: lines
+            .iter()
+            .any(|l| l.name == "PRODID" && l.value.trim().starts_with(DROPS_RULES)),
+    };
+    let has = |name| c.find(&lines, name).is_some();
+    if (todos.len() > 1 || has("RRULE") || has("RDATE"))
+        && read_series(&mut todo, &todos, &lines, default_tz).is_none()
+    {
+        todo.repeats = true;
+    }
+    Some(todo)
+}
+
+/// What `read` says of an entry that repeats. `None`, with `todo` as it was, where engram cannot
+/// follow it.
+fn read_series(todo: &mut Todo, todos: &[Component], lines: &[Line], default_tz: Tz) -> Option<()> {
+    let s = Standing::of(todos, lines, default_tz)?;
+    let own = date_of(&todos[s.master], lines, default_tz)?;
+    let slot = match s.before {
+        0 => own.at,
+        _ => s.count.due(s.day)?,
+    };
+    let alone = s.alone.filter(|_| !s.is_over).map(|i| &todos[i]);
+    let text = |name| Some(unescape(&alone?.find(lines, name)?.value));
+    let moved = alone.and_then(|c| date_of(c, lines, default_tz));
+    let side = &mut todo.side;
+    if let Some(title) = text("SUMMARY") {
+        side.title = title;
+    }
+    if let Some(description) = text("DESCRIPTION") {
+        side.description = description;
+    }
+    side.due = Some(moved.map_or(slot, |m| m.at));
+    side.all_day = moved.map_or(s.count.due_on_days, |m| m.day.is_some());
+    let is_closed = side.done;
+    side.done = s.is_over || (is_closed && !s.has_more);
+    todo.closed_early = is_closed && !side.done;
+    let zone = s.count.named.filter(|_| !s.count.due_on_days);
+    todo.tz = zone.map(|z| z.name().to_owned());
+    todo.series = Some(Series {
+        left: s.left().map(|n| if side.done { 0 } else { n }),
+        rule: s.count.by_due,
+        slot,
+        lines: kept_lines(&todos[s.master], lines),
+    });
+    Some(())
 }
 
 /// A content line, folded and ended.
@@ -464,8 +905,13 @@ impl Edit<'_> {
             }),
             None => at.saturating_sub(old.at),
         };
-        for &i in &todo.triggers {
-            let trigger = &lines[i];
+        self.move_alarms(old.at, at, shift);
+    }
+
+    /// The alarms set to a fixed time, by `shift`.
+    fn move_alarms(&mut self, old: i64, at: i64, shift: i64) {
+        for &i in &self.todo.triggers {
+            let trigger = &self.lines[i];
             // Only a fixed time parses; a relative trigger follows by itself.
             let Some(fixed) = trigger.value.trim().strip_suffix('Z') else {
                 continue;
@@ -476,7 +922,7 @@ impl Edit<'_> {
             let head = format!("TRIGGER{}", trigger.params.concat());
             let fixed = fixed.and_utc().timestamp();
             // One set to the due time itself stays with it, whatever hour a day is given.
-            let moved = if fixed == old.at {
+            let moved = if fixed == old {
                 at
             } else {
                 fixed.saturating_add(shift)
@@ -545,6 +991,83 @@ impl Edit<'_> {
         }
     }
 
+    fn stamp(&mut self, now: i64) {
+        self.set("DTSTAMP", "", &utc(now));
+        self.set("LAST-MODIFIED", "", &utc(now));
+        if let Some(n) = self
+            .todo
+            .find(self.lines, "SEQUENCE")
+            .and_then(|l| l.value.trim().parse::<u32>().ok())
+        {
+            self.set("SEQUENCE", "", &n.saturating_add(1).to_string());
+        }
+    }
+
+    /// The whole series on to a date due at `to`, start and due at their distance and each in its
+    /// own zone. `keeps_days`: a day stays one, else it gets the hour of `to`. `rang`: the due the
+    /// alarms were set for.
+    fn move_series(
+        &mut self,
+        count: &Count,
+        to: i64,
+        left: Option<u32>,
+        keeps_days: bool,
+        rang: i64,
+    ) -> Option<()> {
+        let (lines, todo) = (self.lines, self.todo);
+        let start = match keeps_days {
+            true => count.start_for(to)?,
+            false => local_in(to, count.zone)?.checked_sub_signed(count.distance)?,
+        };
+        let due = start.checked_add_signed(count.distance)?;
+        let dates = [("DTSTART", start), ("DUE", due)]
+            .map(|(name, local)| (name, local, todo.find(lines, name)));
+        let timed = dates.iter().find_map(|(_, _, l)| l.filter(|l| !is_day(l)));
+        for (name, local, line) in dates {
+            let Some(line) = line else { continue };
+            if is_day(line) && keeps_days {
+                let day = local.format("%Y%m%d").to_string();
+                self.set(name, &line.params.concat(), &day);
+                continue;
+            }
+            // A day given an hour is written as the other value is, else in the reader's clock.
+            let like = if is_day(line) { timed } else { Some(line) };
+            let zone = like.and_then(clock).unwrap_or(count.default_tz);
+            let local = match zone == count.zone {
+                true => local,
+                false => local_in(resolve_local(local, count.zone)?, zone)?,
+            };
+            let mut value = local.format("%Y%m%dT%H%M%S").to_string();
+            if like.is_some_and(|l| l.value.trim().ends_with('Z')) {
+                value.push('Z');
+            }
+            let params = like.map_or_else(String::new, |l| l.params.concat());
+            self.set(name, &params, &value);
+        }
+        if let Some(rule) = todo.find(lines, "RRULE") {
+            let left = left.map(|n| n.to_string());
+            let value = with_part(&rule.value, "COUNT", left.as_deref());
+            if value != rule.value {
+                self.set("RRULE", &rule.params.concat(), &value);
+            }
+        }
+        self.move_alarms(rang, to, to.saturating_sub(rang));
+        Some(())
+    }
+
+    /// What another program dropped, in place of what it left of it. Signed by engram from here on,
+    /// or a rule somebody takes away later would look dropped as well.
+    fn put_back(&mut self, series: &Series) {
+        KEPT.iter().for_each(|name| self.remove(name));
+        for line in &series.lines {
+            let line = line.replace("\r\n", "\n").replace('\n', self.eol);
+            self.added.push_str(&(line + self.eol));
+        }
+        if let Some(i) = self.lines.iter().position(|l| l.name == "PRODID") {
+            self.out[i] = written("PRODID", PRODID, self.eol);
+        }
+    }
+
     fn finish(mut self) -> String {
         let at = self.todo.insert.min(self.todo.end);
         self.out[at].insert_str(0, &(self.added + &self.alarm));
@@ -552,43 +1075,197 @@ impl Edit<'_> {
     }
 }
 
-/// The entry with `change` made to it, every other line as it was. `None` where there is no VTODO.
-pub fn edit(ics: &str, change: &Change, default_tz: Tz, now: i64) -> Option<String> {
-    let lines = content_lines(ics);
-    let todos = vtodos(&lines);
-    let todo = master(&todos, &lines)?;
+/// The file with `change` made to one of its VTODOs, every other line as it was.
+fn rewrite<T>(
+    ics: &str,
+    lines: &[Line],
+    todo: &Component,
+    change: impl FnOnce(&mut Edit<'_>) -> T,
+) -> (String, T) {
     let mut e = Edit {
         out: lines.iter().map(|l| l.raw.clone()).collect(),
-        lines: &lines,
+        lines,
         todo,
         added: String::new(),
         alarm: String::new(),
         eol: if ics.contains("\r\n") { "\r\n" } else { "\n" },
     };
-    if let Some(title) = &change.title {
-        e.set_text("SUMMARY", title);
+    let result = change(&mut e);
+    (e.finish(), result)
+}
+
+/// The entry with `change` made to it, every other line as it was. `None` where there is no VTODO,
+/// or where a series cannot be moved to that due.
+///
+/// Of a series, title and description are the whole one's. A due moves the open date and the
+/// following with it, or that date alone where it already has a VTODO of its own.
+pub fn edit(ics: &str, change: &Change, default_tz: Tz, now: i64) -> Option<String> {
+    let lines = content_lines(ics);
+    let todos = vtodos(&lines);
+    let todo = master(&todos, &lines)?;
+    let standing = match todo.find(&lines, "RRULE") {
+        Some(_) => Standing::of(&todos, &lines, default_tz).filter(|s| !s.is_over),
+        None => None,
+    };
+    if let Some(s) = &standing
+        && let Some(alone) = s.alone
+    {
+        return edit_alone(ics, change, (s.master, alone), default_tz, now);
     }
-    if let Some(description) = &change.description {
-        e.set_text("DESCRIPTION", description);
+    let (new, moved) = rewrite(ics, &lines, todo, |e| {
+        if let Some(title) = &change.title {
+            e.set_text("SUMMARY", title);
+        }
+        if let Some(description) = &change.description {
+            e.set_text("DESCRIPTION", description);
+        }
+        let mut moved = Some(());
+        if let Some(due) = change.due {
+            match (&standing, due) {
+                (Some(s), Some(at)) => {
+                    let rang = date_of(todo, &lines, default_tz).map_or(at, |d| d.at);
+                    moved = e.move_series(&s.count, at, s.left(), false, rang);
+                }
+                _ => e.set_due(due, default_tz),
+            }
+            if let Some(at) = due {
+                e.ring_at(at, change.title.as_deref(), default_tz, now);
+            }
+        }
+        if let Some(done) = change.done {
+            e.set_done(done, now);
+        }
+        e.stamp(now);
+        moved
+    });
+    moved?;
+    let is_moved = standing.is_some() && matches!(change.due, Some(Some(_)));
+    (!is_moved || is_at_its_own(&new, default_tz)).then_some(new)
+}
+
+/// Whether the open date is the entry's own, no tick or exception having passed it.
+fn is_at_its_own(ics: &str, default_tz: Tz) -> bool {
+    let lines = content_lines(ics);
+    Standing::of(&vtodos(&lines), &lines, default_tz).is_some_and(|s| s.before == 0 && !s.is_over)
+}
+
+/// `edit` where the open date has a VTODO of its own. Texts that one has are changed along, or the
+/// date would go on saying the old ones.
+fn edit_alone(
+    ics: &str,
+    change: &Change,
+    (master, alone): (usize, usize),
+    default_tz: Tz,
+    now: i64,
+) -> Option<String> {
+    let mut out = ics.to_owned();
+    for n in [master, alone] {
+        let lines = content_lines(&out);
+        let todos = vtodos(&lines);
+        let todo = todos.get(n)?;
+        let texts: Vec<_> = [
+            ("SUMMARY", &change.title),
+            ("DESCRIPTION", &change.description),
+        ]
+        .into_iter()
+        .filter_map(|(name, text)| Some((name, text.as_ref()?)))
+        .filter(|(name, _)| n == master || todo.find(&lines, name).is_some())
+        .collect();
+        let due = change.due.filter(|_| n == alone);
+        let done = change.done.filter(|_| n == master);
+        if texts.is_empty() && due.is_none() && done.is_none() {
+            continue;
+        }
+        let (new, ()) = rewrite(&out, &lines, todo, |e| {
+            for (name, text) in texts {
+                e.set_text(name, text);
+            }
+            if let Some(due) = due {
+                e.set_due(due, default_tz);
+            }
+            if let Some(done) = done {
+                e.set_done(done, now);
+            }
+            e.stamp(now);
+        });
+        out = new;
     }
-    if let Some(due) = change.due {
-        e.set_due(due, default_tz);
-        if let Some(at) = due {
-            e.ring_at(at, change.title.as_deref(), default_tz, now);
+    Some(out)
+}
+
+/// The entry moved on to `to`: DTSTART and DUE (their distance kept), COUNT, open again.
+/// `restore`: lines to put back first. `to` is a due, as `Series::slot`; without one the entry is
+/// completed.
+///
+/// A date left out by `EXDATE` is stepped over and counted, so read the result for where it stands.
+/// `None` where there is no rule engram can follow.
+pub fn advance(
+    ics: &str,
+    to: Option<i64>,
+    left: Option<u32>,
+    restore: Option<&Series>,
+    tz: Tz,
+    now: i64,
+) -> Option<String> {
+    let lines = content_lines(ics);
+    let todos = vtodos(&lines);
+    let todo = master(&todos, &lines)?;
+    let old = date_of(todo, &lines, tz);
+    let restored = match restore {
+        Some(series) => rewrite(ics, &lines, todo, |e| e.put_back(series)).0,
+        None => ics.to_owned(),
+    };
+    let lines = content_lines(&restored);
+    let todos = vtodos(&lines);
+    let s = Standing::of(&todos, &lines, tz)?;
+    let todo = &todos[s.master];
+    // The alarms belong to the due the entry came with.
+    let rang = old.or_else(|| date_of(todo, &lines, tz))?.at;
+
+    let to = to.and_then(|to| s.step_over(to));
+    let Some((to, skipped)) = to else {
+        // Dates missed before the end are passed over: only at its last one does it read as done.
+        let days: Vec<NaiveDate> = match s.has_more {
+            true => s.count.starts().collect(),
+            false => Vec::new(),
+        };
+        let last = days.iter().rfind(|&&day| !s.is_left_out(day));
+        let last = last.filter(|_| days.len() < MAX_DATES);
+        let last = last.and_then(|&day| s.count.due(day));
+        let (new, moved) = rewrite(&restored, &lines, todo, |e| {
+            e.set_done(true, now);
+            e.stamp(now);
+            let left = s.count.count.map(|_| 1);
+            last.is_none_or(|last| e.move_series(&s.count, last, left, true, rang).is_some())
+        });
+        return moved.then_some(new);
+    };
+
+    let left = left.map(|n| n.saturating_sub(skipped));
+    let (mut new, moved) = rewrite(&restored, &lines, todo, |e| {
+        e.set_done(false, now);
+        e.stamp(now);
+        e.move_series(&s.count, to, left, true, rang)
+    });
+    moved?;
+    // Back to a date that was ticked by itself: that tick is taken back too.
+    let day = s.count.start_for(to)?.date();
+    for n in 0..todos.len() {
+        let lines = content_lines(&new);
+        let todos = vtodos(&lines);
+        let todo = todos.get(n)?;
+        let date = todo
+            .find(&lines, "RECURRENCE-ID")
+            .and_then(|l| s.count.named_by(l, &l.value));
+        if date.is_some_and(|(d, _)| d >= day) && is_done(todo, &lines) {
+            let opened = rewrite(&new, &lines, todo, |e| {
+                e.set_done(false, now);
+                e.stamp(now);
+            });
+            new = opened.0;
         }
     }
-    if let Some(done) = change.done {
-        e.set_done(done, now);
-    }
-    e.set("DTSTAMP", "", &utc(now));
-    e.set("LAST-MODIFIED", "", &utc(now));
-    if let Some(n) = todo
-        .find(&lines, "SEQUENCE")
-        .and_then(|l| l.value.trim().parse::<u32>().ok())
-    {
-        e.set("SEQUENCE", "", &n.saturating_add(1).to_string());
-    }
-    Some(e.finish())
+    is_at_its_own(&new, tz).then_some(new)
 }
 
 /// A whole new entry, with an alarm at its due time unless that is past: a calendar app could ring
@@ -735,23 +1412,583 @@ mod tests {
     }
 
     #[test]
-    fn what_repeats_is_said() {
-        assert!(read_berlin(&todo(&["RRULE:FREQ=DAILY"])).repeats);
-        assert!(read_berlin(&todo(&["RDATE:20260901T070000Z"])).repeats);
-        let two = cal(&[
+    fn what_engram_cannot_follow_is_said() {
+        let due = "DUE:20260901T070000Z";
+        for props in [
+            vec!["RRULE:FREQ=DAILY"],
+            vec![due, "RDATE:20260901T070000Z"],
+            vec![due, "RRULE:FREQ=DAILY", "RDATE:20260901T070000Z"],
+            vec![due, "RRULE:FREQ=DAILY", "EXRULE:FREQ=WEEKLY"],
+            vec![due, "RRULE:FREQ=DAILY", "RRULE:FREQ=WEEKLY"],
+            vec![due, "RRULE:FREQ=HOURLY"],
+            vec![due, "RRULE:FREQ=DAILY", "EXDATE:nonsense"],
+            vec!["DTSTART:nonsense", due, "RRULE:FREQ=DAILY"],
+            vec![due, "RRULE:FREQ=DAILY", "RECURRENCE-ID:20260901T070000Z"],
+        ] {
+            let t = read_berlin(&todo(&props));
+            assert!(t.repeats && t.series.is_none(), "{props:?}");
+        }
+        let two = with_exceptions(
+            &["SUMMARY:master"],
+            &[&["RECURRENCE-ID:20260901T070000Z", "SUMMARY:moved"]],
+        );
+        let t = read_berlin(&two);
+        assert!(t.repeats && t.series.is_none());
+        assert_eq!(t.side.title, "master");
+        // From here on, every date: not one engram can keep to one date.
+        let range = with_exceptions(
+            &WEEKLY,
+            &[&["RECURRENCE-ID;RANGE=THISANDFUTURE:20260908T070000Z"]],
+        );
+        assert!(read_berlin(&range).repeats);
+    }
+
+    /// Tuesdays at 09:00 in Berlin, five of them.
+    const WEEKLY: [&str; 4] = [
+        "SUMMARY:Bins",
+        "DTSTART;TZID=Europe/Berlin:20260901T080000",
+        "DUE;TZID=Europe/Berlin:20260901T090000",
+        "RRULE:FREQ=WEEKLY;COUNT=5",
+    ];
+    const WEEK: i64 = 7 * 86_400;
+
+    fn with_exceptions(master: &[&str], exceptions: &[&[&str]]) -> String {
+        let mut body = Vec::new();
+        for props in std::iter::once(&master).chain(exceptions) {
+            body.extend(["BEGIN:VTODO", "UID:u1"]);
+            body.extend_from_slice(props);
+            body.push("END:VTODO");
+        }
+        cal(&body)
+    }
+
+    fn series_of(t: &Todo) -> &Series {
+        t.series.as_ref().expect("a series")
+    }
+
+    fn at(tz: Tz, (y, m, d): (i32, u32, u32), (h, min): (u32, u32)) -> i64 {
+        let day = NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        resolve_local(day.and_hms_opt(h, min, 0).unwrap(), tz).unwrap()
+    }
+
+    #[test]
+    fn an_open_series_stands_at_its_own_date() {
+        let t = read_berlin(&todo(&WEEKLY));
+        assert!(!t.repeats && !t.closed_early && !t.drops_rules && !t.side.done);
+        assert_eq!(t.side.due, Some(AT));
+        assert_eq!(t.tz.as_deref(), Some("Europe/Berlin"));
+        assert_eq!(
+            series_of(&t),
+            &Series {
+                rule: "FREQ=WEEKLY".into(),
+                slot: AT,
+                left: Some(5),
+                lines: WEEKLY[1..].iter().map(|l| l.to_string()).collect(),
+            }
+        );
+        // A start alone is the date.
+        let t = read_berlin(&todo(&["DTSTART:20260901T070000Z", "RRULE:FREQ=DAILY"]));
+        assert_eq!((t.side.due, series_of(&t).left), (Some(AT), None));
+        assert_eq!(t.tz.as_deref(), Some("UTC"), "counted by UTC's clock");
+    }
+
+    #[test]
+    fn closed_as_a_whole_with_dates_left_is_open() {
+        for closed in ["STATUS:COMPLETED", "COMPLETED:20260901T080000Z"] {
+            let t = read_berlin(&todo(&[&WEEKLY[..], &[closed]].concat()));
+            assert!(t.closed_early && !t.side.done, "{closed}");
+            assert_eq!((t.side.due, series_of(&t).left), (Some(AT), Some(5)));
+        }
+    }
+
+    #[test]
+    fn closed_with_none_left_is_done() {
+        for rule in [
+            "RRULE:FREQ=WEEKLY;COUNT=1",
+            "RRULE:FREQ=WEEKLY;UNTIL=20260907T215959Z",
+            "RRULE:FREQ=WEEKLY;UNTIL=20260907",
+        ] {
+            let t = read_berlin(&todo(&[WEEKLY[2], rule, "STATUS:COMPLETED"]));
+            assert!(t.side.done && !t.closed_early, "{rule}");
+            assert_eq!(series_of(&t).slot, AT);
+            assert_ne!(series_of(&t).left, Some(1));
+        }
+    }
+
+    #[test]
+    fn every_date_ticked_by_itself_is_done() {
+        let ids = ["20260901", "20260908"].map(|d| format!("RECURRENCE-ID:{d}T060000Z"));
+        let exceptions = ids.each_ref().map(|id| [id.as_str(), "STATUS:COMPLETED"]);
+        let ics = with_exceptions(
+            &[WEEKLY[1], WEEKLY[2], "RRULE:FREQ=WEEKLY;COUNT=2"],
+            &[&exceptions[0], &exceptions[1]],
+        );
+        let t = read_berlin(&ics);
+        assert!(t.side.done && !t.closed_early);
+        assert_eq!(series_of(&t).slot, AT + WEEK);
+        assert_eq!(series_of(&t).left, Some(0));
+    }
+
+    #[test]
+    fn the_boox_calendar_is_known_by_its_signature() {
+        let ics = todo(&["DUE:20260901T070000Z"]);
+        assert!(!read_berlin(&ics).drops_rules);
+        let ics = ics.replace("VERSION:2.0", "PRODID:-//com.onyx.mail//iCal4j//EN");
+        assert!(read_berlin(&ics).drops_rules);
+    }
+
+    #[test]
+    fn the_open_date_follows_the_latest_one_passed() {
+        // The dates before it, which nobody ticked, have passed too.
+        let id = "RECURRENCE-ID:20260915T060000Z";
+        let t = read_berlin(&with_exceptions(&WEEKLY, &[&[id, "STATUS:COMPLETED"]]));
+        assert_eq!(t.side.due, Some(AT + 3 * WEEK));
+        assert_eq!(series_of(&t).left, Some(2));
+        // The same date as a day, in UTC, and in a zone where it is another time.
+        for id in [
+            ";VALUE=DATE:20260901",
+            ":20260901T060000Z",
+            ";TZID=America/New_York:20260901T020000",
+        ] {
+            let id = format!("RECURRENCE-ID{id}");
+            for state in ["STATUS:COMPLETED", "STATUS:CANCELLED"] {
+                let t = read_berlin(&with_exceptions(&WEEKLY, &[&[&id, state]]));
+                assert_eq!(series_of(&t).slot, AT + WEEK, "{id}");
+            }
+        }
+        // Whole days, with a midnight in UTC or in Berlin for their exceptions.
+        for id in ["20260901T000000Z", "20260831T220000Z", "20260901"] {
+            let days = ["DUE;VALUE=DATE:20260901", "RRULE:FREQ=DAILY"];
+            let id = format!("RECURRENCE-ID:{id}");
+            let t = read_berlin(&with_exceptions(&days, &[&[&id, "STATUS:COMPLETED"]]));
+            assert_eq!(t.side.due, Some(AT + 86_400), "{id}");
+            assert!(t.side.all_day);
+        }
+    }
+
+    #[test]
+    fn an_exception_of_the_open_date_speaks_for_it() {
+        let ics = with_exceptions(
+            &WEEKLY,
+            &[
+                &["RECURRENCE-ID:20260901T060000Z", "STATUS:COMPLETED"],
+                &[
+                    "RECURRENCE-ID:20260908T060000Z",
+                    "SUMMARY:Bins and glass",
+                    "DUE;TZID=Europe/Berlin:20260909T100000",
+                ],
+                &["RECURRENCE-ID:20260915T060000Z", "SUMMARY:Later"],
+            ],
+        );
+        let t = read_berlin(&ics);
+        assert_eq!(t.side.title, "Bins and glass");
+        let moved = AT + WEEK + 86_400 + 3_600;
+        assert_eq!((t.side.due, series_of(&t).slot), (Some(moved), AT + WEEK));
+
+        // A due goes to that date alone, a title to all of it.
+        let out = edit(&ics, &due_to(moved + 3_600), BERLIN, NOW).unwrap();
+        let expected = ics.replace("20260909T100000", "20260909T110000");
+        assert_eq!(unstamped(&out), expected);
+        let change = Change {
+            title: Some("Rubbish".into()),
+            ..Change::default()
+        };
+        let out = edit(&ics, &change, BERLIN, NOW).unwrap();
+        assert_eq!(read_berlin(&out).side.title, "Rubbish");
+        assert_eq!(out.matches("SUMMARY:Rubbish").count(), 2, "{out}");
+        assert!(has(&out, "SUMMARY:Later"));
+    }
+
+    /// Without the stamps every write sets, which these fixtures lack.
+    fn unstamped(ics: &str) -> String {
+        let lines = ics.split_inclusive("\r\n");
+        lines
+            .filter(|l| !l.starts_with("DTSTAMP") && !l.starts_with("LAST-MODIFIED"))
+            .collect()
+    }
+
+    #[test]
+    fn a_new_due_moves_the_whole_series() {
+        let out = edit(&todo(&WEEKLY), &due_to(AT + 86_400), BERLIN, NOW).unwrap();
+        let expected = todo(&WEEKLY).replace("20260901", "20260902");
+        assert_eq!(unstamped(&out), expected);
+        // Behind a date ticked by itself, and later on that very day.
+        let ticked = with_exceptions(
+            &WEEKLY,
+            &[&["RECURRENCE-ID:20260901T060000Z", "STATUS:COMPLETED"]],
+        );
+        for to in [AT + 86_400, AT + 3_600] {
+            let out = edit(&ticked, &due_to(to), BERLIN, NOW).unwrap();
+            let t = read_berlin(&out);
+            assert_eq!((t.side.due, series_of(&t).left), (Some(to), Some(4)));
+        }
+        assert_eq!(
+            edit(&ticked, &due_to(AT - 86_400), BERLIN, NOW),
+            None,
+            "it would read as passed"
+        );
+        // A day given an hour keeps to the reader's clock, not to UTC's.
+        let days = todo(&[
+            "DTSTART;VALUE=DATE:20260901",
+            "DUE;VALUE=DATE:20260901",
+            "RRULE:FREQ=DAILY",
+        ]);
+        let out = edit(&days, &due_to(AT + 3_600), BERLIN, NOW).unwrap();
+        assert!(has(&out, "DUE:20260901T100000"), "{out}");
+        assert!(has(&out, "DTSTART:20260901T100000"), "{out}");
+    }
+
+    #[test]
+    fn start_and_due_of_different_kinds_keep_their_kinds() {
+        for (start, due, next) in [
+            (
+                "DTSTART;TZID=Europe/Berlin:20260901T140000",
+                "DUE;VALUE=DATE:20260901",
+                [
+                    "DTSTART;TZID=Europe/Berlin:20260908T140000",
+                    "DUE;VALUE=DATE:20260908",
+                ],
+            ),
+            (
+                "DTSTART;VALUE=DATE:20260901",
+                "DUE;TZID=Europe/Berlin:20260901T090000",
+                [
+                    "DTSTART;VALUE=DATE:20260908",
+                    "DUE;TZID=Europe/Berlin:20260908T090000",
+                ],
+            ),
+            // A start after the due.
+            (
+                "DTSTART;TZID=Europe/Berlin:20260901T100000",
+                "DUE;TZID=Europe/Berlin:20260901T090000",
+                [
+                    "DTSTART;TZID=Europe/Berlin:20260908T100000",
+                    "DUE;TZID=Europe/Berlin:20260908T090000",
+                ],
+            ),
+        ] {
+            let ics = todo(&[start, due, "RRULE:FREQ=WEEKLY;BYDAY=TU"]);
+            let t = read_berlin(&ics);
+            assert_eq!((t.side.due, series_of(&t).slot), (Some(AT), AT), "{due}");
+            let out = advance(&ics, Some(AT + WEEK), None, None, BERLIN, NOW).unwrap();
+            assert!(next.iter().all(|l| has(&out, l)), "{out}");
+            assert_eq!(series_of(&read_berlin(&out)).slot, AT + WEEK);
+        }
+    }
+
+    #[test]
+    fn a_due_days_after_its_start_has_a_rule_of_its_own() {
+        // Begun on Tuesdays, due on Thursdays.
+        let of = |rule: &str| {
+            read_berlin(&todo(&[
+                "DTSTART;VALUE=DATE:20260901",
+                "DUE;VALUE=DATE:20260903",
+                &format!("RRULE:{rule}"),
+            ]))
+        };
+        for (theirs, ours) in [
+            ("FREQ=WEEKLY;BYDAY=TU", "FREQ=WEEKLY"),
+            ("FREQ=MONTHLY;BYMONTHDAY=1", "FREQ=MONTHLY"),
+            (
+                "FREQ=WEEKLY;BYDAY=TU;UNTIL=20260908",
+                "FREQ=WEEKLY;UNTIL=20260910",
+            ),
+        ] {
+            assert_eq!(series_of(&of(theirs)).rule, ours);
+        }
+        for theirs in ["FREQ=WEEKLY;BYDAY=TU,WE", "FREQ=MONTHLY;BYDAY=1TU"] {
+            assert!(of(theirs).repeats, "{theirs}");
+        }
+        let across = todo(&[
+            "DTSTART;VALUE=DATE:20260831",
+            "DUE;VALUE=DATE:20260901",
+            "RRULE:FREQ=MONTHLY",
+        ]);
+        assert!(
+            read_berlin(&across).repeats,
+            "the 31st is not in every month"
+        );
+    }
+
+    #[test]
+    fn an_end_is_read_in_its_own_clock() {
+        let ends = |date: &str, until: &str| {
+            let rule = format!("RRULE:FREQ=DAILY;UNTIL={until}");
+            let ics = todo(&[date, &rule, "STATUS:COMPLETED"]);
+            read_berlin(&ics).side.done
+        };
+        let timed = "DUE;TZID=Europe/Berlin:20260901T090000";
+        for (until, is_last) in [
+            ("20260901", true),
+            ("20260902", false),
+            ("20260902T065959Z", true),
+            ("20260902T070000Z", false),
+            ("20260902T085959", true),
+            ("20260902T090000", false),
+        ] {
+            assert_eq!(ends(timed, until), is_last, "{until}");
+        }
+        let day = "DUE;VALUE=DATE:20260901";
+        for (until, is_last) in [
+            ("20260901", true),
+            ("20260901T000000Z", true),
+            ("20260902T000000Z", false),
+            ("20260831T220000Z", true),
+            ("20260901T220000Z", false),
+        ] {
+            assert_eq!(ends(day, until), is_last, "{until}");
+        }
+    }
+
+    #[test]
+    fn each_apps_way_of_ticking_reads_as_the_next_date() {
+        let before = todo(&WEEKLY);
+        let series = read_berlin(&before).series.unwrap();
+        let next = |ics: &str| {
+            let t = read_berlin(ics);
+            assert!(!t.side.done && !t.closed_early && !t.repeats, "{ics}");
+            assert_eq!(t.side.due, Some(AT + WEEK), "{ics}");
+            let s = series_of(&t);
+            assert_eq!((s.slot, s.left), (AT + WEEK, Some(4)), "{ics}");
+            assert_eq!(s.rule, "FREQ=WEEKLY");
+        };
+        // Nextcloud Tasks and Tasks.org move the entry on.
+        next(
+            &before
+                .replace("20260901", "20260908")
+                .replace("COUNT=5", "COUNT=4"),
+        );
+        // Thunderbird leaves it and adds the ticked date.
+        next(&with_exceptions(
+            &WEEKLY,
+            &[&[
+                "RECURRENCE-ID;TZID=Europe/Berlin:20260901T080000",
+                "SUMMARY:Bins",
+                "STATUS:COMPLETED",
+                "PERCENT-COMPLETE:100",
+                "COMPLETED:20260901T073000Z",
+            ]],
+        ));
+        // The BOOX calendar writes it anew, without what made it a series.
+        let tablet = todo(&[
+            "SUMMARY:Bins",
+            "DUE:20260901T070000Z",
+            "COMPLETED:20260901T073000Z",
+        ])
+        .replace("VERSION:2.0", "PRODID:-//com.onyx.mail//iCal4j//EN");
+        let t = read_berlin(&tablet);
+        assert!(t.side.done && t.drops_rules && t.series.is_none() && !t.repeats);
+        let to = Some(AT + WEEK);
+        let back = advance(&tablet, to, Some(4), Some(&series), BERLIN, NOW).unwrap();
+        next(&back);
+        assert!(!read_berlin(&back).drops_rules, "engram wrote it last");
+        // Nextcloud's status menu closes the whole of it.
+        let closed = edit(&before, &done(true), BERLIN, NOW).unwrap();
+        assert!(read_berlin(&closed).closed_early);
+        next(&advance(&closed, to, Some(4), None, BERLIN, NOW).unwrap());
+    }
+
+    #[test]
+    fn an_advance_keeps_the_wall_clock() {
+        // Germany's clocks change on 25 October 2026 and on 28 March 2027.
+        for (from, to) in [
+            ((2026, 10, 20), (2026, 10, 27)),
+            ((2027, 3, 23), (2027, 3, 30)),
+        ] {
+            let day = |(y, m, d): (i32, u32, u32)| format!("{y}{m:02}{d:02}");
+            for (zone, head, tail) in [
+                (BERLIN, "DUE;TZID=Europe/Berlin:", "T090000"),
+                (Tz::UTC, "DUE:", "T090000Z"),
+                (BERLIN, "DUE:", "T090000"),
+                (BERLIN, "DUE;VALUE=DATE:", ""),
+            ] {
+                let due = |d| format!("{head}{}{tail}", day(d));
+                let ics = todo(&[&due(from), "RRULE:FREQ=WEEKLY"]);
+                let t = read_berlin(&ics);
+                let slot = series_of(&t).slot;
+                assert_eq!(slot, at(zone, from, (9, 0)));
+                // As engram reckons it, by the zone the entry is counted in.
+                let tz =
+                    crate::core::moments::zone(Some(t.tz.as_deref().unwrap_or("Europe/Berlin")));
+                let next = crate::core::moments::next_after(&series_of(&t).rule, slot, tz).unwrap();
+                assert_eq!(next, at(zone, to, (9, 0)), "{head}{tail}");
+                let out = advance(&ics, Some(next), None, None, BERLIN, NOW).unwrap();
+                assert!(has(&out, &due(to)), "{out}");
+                assert_eq!(series_of(&read_berlin(&out)).slot, next);
+            }
+        }
+        // 02:30 is not there on 28 March, and is again the day after.
+        let ics = todo(&["DUE;TZID=Europe/Berlin:20270327T023000", "RRULE:FREQ=DAILY"]);
+        let gap = at(BERLIN, (2027, 3, 28), (3, 0));
+        let out = advance(&ics, Some(gap), None, None, BERLIN, NOW).unwrap();
+        assert!(has(&out, "DUE;TZID=Europe/Berlin:20270328T023000"), "{out}");
+        assert_eq!(series_of(&read_berlin(&out)).slot, gap);
+    }
+
+    #[test]
+    fn count_goes_down_by_the_dates_passed() {
+        let left = |ics: &str| series_of(&read_berlin(ics)).left;
+        let ticked_third = with_exceptions(
+            &WEEKLY,
+            &[&["RECURRENCE-ID:20260915T060000Z", "STATUS:COMPLETED"]],
+        );
+        assert_eq!(left(&ticked_third), Some(2));
+        let to = Some(AT + 4 * WEEK);
+        let out = advance(&ticked_third, to, Some(1), None, BERLIN, NOW).unwrap();
+        assert!(has(&out, "RRULE:FREQ=WEEKLY;COUNT=1"), "{out}");
+        assert!(has(&out, "RECURRENCE-ID:20260915T060000Z"));
+        assert_eq!(left(&out), Some(1));
+    }
+
+    #[test]
+    fn without_a_next_date_the_entry_is_completed() {
+        for (rule, last) in [
+            ("RRULE:FREQ=WEEKLY;COUNT=1", "20260901T090000"),
+            // Late: the dates in between are passed over.
+            ("RRULE:FREQ=WEEKLY;COUNT=3", "20260915T090000"),
+            ("RRULE:FREQ=WEEKLY;UNTIL=20260910", "20260908T090000"),
+        ] {
+            let ics = todo(&[WEEKLY[1], WEEKLY[2], rule]);
+            let out = advance(&ics, None, None, None, BERLIN, NOW).unwrap();
+            assert!(
+                has(&out, &format!("DUE;TZID=Europe/Berlin:{last}")),
+                "{out}"
+            );
+            let t = read_berlin(&out);
+            assert!(t.side.done && !t.closed_early, "{out}");
+        }
+    }
+
+    #[test]
+    fn a_series_goes_back_to_a_date_ticked_by_itself() {
+        let ticked = with_exceptions(
+            &WEEKLY,
+            &[&["RECURRENCE-ID:20260901T060000Z", "STATUS:COMPLETED"]],
+        );
+        let out = advance(&ticked, Some(AT), Some(5), None, BERLIN, NOW).unwrap();
+        let t = read_berlin(&out);
+        assert_eq!((t.side.due, series_of(&t).left), (Some(AT), Some(5)));
+    }
+
+    #[test]
+    fn a_date_left_out_is_only_stepped_over() {
+        const DAY: i64 = 86_400;
+        let daily = |rule, left_out| todo(&["DUE:20260901T070000Z", rule, left_out]);
+        let far = daily("RRULE:FREQ=DAILY", "EXDATE:20261225T070000Z");
+        assert_eq!(
+            read_berlin(&far).side.due,
+            Some(AT),
+            "not a day after Christmas"
+        );
+        let christmas = at(Tz::UTC, (2026, 12, 25), (7, 0));
+        let out = advance(&far, Some(christmas), None, None, BERLIN, NOW).unwrap();
+        assert_eq!(read_berlin(&out).side.due, Some(christmas + DAY), "{out}");
+        assert!(has(&out, "EXDATE:20261225T070000Z"));
+
+        // The one after a tick, and two in a row: passed over, but counted.
+        let left_out = "EXDATE:20260902T070000Z,20260903T070000Z";
+        let ics = daily("RRULE:FREQ=DAILY;COUNT=5", left_out);
+        let read_left = |ics: &str| {
+            let t = read_berlin(ics);
+            (t.side.due, series_of(&t).left, t.side.done)
+        };
+        assert_eq!(read_left(&ics), (Some(AT), Some(5), false));
+        let next = (Some(AT + 3 * DAY), Some(2), false);
+        let ticked = ics.replace(
+            "END:VCALENDAR",
+            "BEGIN:VTODO\r\nUID:u1\r\nRECURRENCE-ID:20260901T070000Z\r\n\
+             STATUS:COMPLETED\r\nEND:VTODO\r\nEND:VCALENDAR",
+        );
+        assert_eq!(read_left(&ticked), next);
+        let out = advance(&ics, Some(AT + DAY), Some(4), None, BERLIN, NOW).unwrap();
+        assert_eq!(read_left(&out), next, "{out}");
+
+        // With nothing but dates left out ahead, the open one is the last.
+        let ics = daily("RRULE:FREQ=DAILY;COUNT=3", left_out);
+        let closed = edit(&ics, &done(true), BERLIN, NOW).unwrap();
+        assert_eq!(read_left(&closed), (Some(AT), Some(0), true));
+        for to in [Some(AT + DAY), None] {
+            let out = advance(&ics, to, Some(2), None, BERLIN, NOW).unwrap();
+            assert_eq!(read_left(&out), (Some(AT), Some(0), true), "{out}");
+        }
+        // Late, the last date itself being left out.
+        let ics = daily("RRULE:FREQ=DAILY;COUNT=3", "EXDATE:20260903T070000Z");
+        let out = advance(&ics, None, None, None, BERLIN, NOW).unwrap();
+        assert_eq!(read_left(&out), (Some(AT + DAY), Some(0), true), "{out}");
+    }
+
+    #[test]
+    fn lost_lines_are_put_back() {
+        let ics = todo(&[
+            "DTSTART;TZID=Europe/Berlin:20260831T080000",
+            "DUE;TZID=Europe/Berlin:20260901T090000",
+            "RRULE:FREQ=WEEKLY;INTERVAL=2",
+            "EXDATE;TZID=Europe/Berlin:20260803T080000,20260810T080000,20260817T080",
+            " 000",
+        ]);
+        let series = read_berlin(&ics).series.unwrap();
+        // Rewritten there, and its due moved by an hour.
+        let left = todo(&["SUMMARY:s", "DUE:20260901T080000Z", "STATUS:NEEDS-ACTION"]);
+        let to = Some(AT + 3_600);
+        let out = advance(&left, to, series.left, Some(&series), BERLIN, NOW).unwrap();
+        for line in [
+            "DTSTART;TZID=Europe/Berlin:20260831T090000",
+            "DUE;TZID=Europe/Berlin:20260901T100000",
+            "RRULE:FREQ=WEEKLY;INTERVAL=2",
+            " 000",
+        ] {
+            assert!(has(&out, line), "{line} in {out}");
+        }
+        assert_eq!(out.matches("DUE").count(), 1);
+        assert_eq!(advance(&left, to, None, None, BERLIN, NOW), None);
+    }
+
+    #[test]
+    fn the_rest_stays_byte_for_byte() {
+        let before = cal(&[
+            "PRODID:-//Example//Tasks//EN",
             "BEGIN:VTODO",
             "UID:u1",
-            "RECURRENCE-ID:20260901T070000Z",
-            "SUMMARY:moved",
+            "DTSTAMP:20260101T000000Z",
+            "LAST-MODIFIED:20260101T000000Z",
+            "SEQUENCE:4",
+            "SUMMARY;LANGUAGE=en:Bins",
+            "X-APPLE-SORT-ORDER:123",
+            "CATEGORIES:home,gar",
+            " den",
+            "DTSTART;TZID=\"Europe/Berlin\":20260901T080000",
+            "DUE;X-A=b;TZID=Europe/Berlin:20260901T090000",
+            "RRULE:FREQ=WEEKLY;WKST=MO;COUNT=5;BYDAY=TU",
+            "STATUS:COMPLETED",
+            "PERCENT-COMPLETE:100",
+            "EXDATE:20260701T060000Z",
+            "BEGIN:VALARM",
+            "TRIGGER;VALUE=DATE-TIME:20260901T063000Z",
+            "END:VALARM",
+            "BEGIN:VALARM",
+            "TRIGGER:-PT5M",
+            "END:VALARM",
             "END:VTODO",
             "BEGIN:VTODO",
             "UID:u1",
-            "SUMMARY:master",
+            "RECURRENCE-ID:20260825T060000Z",
+            "STATUS:COMPLETED",
             "END:VTODO",
         ]);
-        let t = read_berlin(&two);
-        assert!(t.repeats);
-        assert_eq!(t.side.title, "master");
+        for before in [before.replace("\r\n", "\n"), before] {
+            let stamp = utc(NOW);
+            let expected = before
+                .replace("20260101T000000Z", &stamp)
+                .replace("SEQUENCE:4", "SEQUENCE:5")
+                .replace(":20260901T080000", ":20260908T080000")
+                .replace(":20260901T090000", ":20260908T090000")
+                .replace("20260901T063000Z", "20260908T063000Z")
+                .replace("COUNT=5", "COUNT=4")
+                .replacen("STATUS:COMPLETED", "STATUS:NEEDS-ACTION", 1)
+                .replace("PERCENT-COMPLETE:100", "PERCENT-COMPLETE:0");
+            let out = advance(&before, Some(AT + WEEK), Some(4), None, BERLIN, NOW);
+            assert_eq!(out.unwrap(), expected);
+        }
     }
 
     #[test]

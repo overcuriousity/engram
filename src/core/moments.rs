@@ -2391,6 +2391,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_undo_takes_back_a_next_date_moved_with_its_series() {
+        // To 15:00 for good, and away and back again.
+        for hours in [&[15][..], &[15, 9]] {
+            let mut core = crate::core::test_support::test_core().await;
+            let id = daily_from(&core, "Take the tablets", berlin_at(1, 9, 0)).await;
+            complete_at(&mut core, &id, berlin_at(1, 9, 5)).await;
+            let next = open_ids(&core).await.remove(0);
+            for &h in hours {
+                core.store
+                    .move_moment(&next, berlin_at(2, h, 0), "Europe/Berlin")
+                    .await
+                    .unwrap();
+            }
+            core.uncomplete_moment(&id).await.unwrap();
+            assert_eq!(open_ids(&core).await, [id], "{hours:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_undo_takes_back_what_was_armed_beside_an_earlier_next_date() {
+        // The earlier one was pushed, so it stays at the first undo; or it was finished meanwhile.
+        for is_finished in [false, true] {
+            let mut core = crate::core::test_support::test_core().await;
+            let first = daily_from(&core, "Take the tablets", berlin_at(1, 9, 0)).await;
+            complete_at(&mut core, &first, berlin_at(1, 9, 5)).await;
+            let second = open_ids(&core).await.remove(0);
+            core.store
+                .mark_notified(std::slice::from_ref(&second), berlin_at(2, 9, 0))
+                .await
+                .unwrap();
+            let mut left = vec![first.clone(), second.clone()];
+            if is_finished {
+                complete_at(&mut core, &second, berlin_at(2, 9, 5)).await;
+                left[1] = open_ids(&core).await.remove(0);
+            }
+            core.uncomplete_moment(&first).await.unwrap();
+            assert_eq!(open_ids(&core).await, left);
+            // A day later than what stands: a third one is armed beside it.
+            let late = if is_finished { 3 } else { 2 };
+            complete_at(&mut core, &first, berlin_at(late, 10, 0)).await;
+            assert_eq!(open_ids(&core).await.len(), 2);
+            core.uncomplete_moment(&first).await.unwrap();
+            assert_eq!(open_ids(&core).await, left);
+        }
+    }
+
+    #[tokio::test]
     async fn an_open_row_at_the_given_date_takes_the_new_rule() {
         let mut core = crate::core::test_support::test_core().await;
         let id = daily_from(&core, "Take the tablets", berlin_at(1, 9, 0)).await;

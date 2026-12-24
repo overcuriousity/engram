@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM moments\n          WHERE id = ?1\n            AND NOT EXISTS (SELECT 1 FROM todo_links l\n                              JOIN todo_links own ON own.account = l.account\n                             WHERE l.moment_id = moments.id AND l.series IS NOT NULL\n                               AND own.moment_id = ?2)\n          RETURNING id AS \"id!\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "moments",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "b5f71ddf3f7ca1593972d126d56fc7e0e35c16499b7288cb3d76bc59e670d26b"
+}

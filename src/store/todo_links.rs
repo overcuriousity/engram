@@ -2110,6 +2110,29 @@ pub(crate) mod tests {
         assert_eq!((l.moment_id, l.dropped), (first.id, None));
     }
 
+    #[tokio::test]
+    async fn reopening_takes_the_link_back_from_a_next_date_moved_with_its_series() {
+        for followed in [false, true] {
+            let core = test_core().await;
+            let (_, aid) = note(&core, "Water the plants").await;
+            let first = in_series(&core, &aid).await;
+            let next = tick(&core, &first).await;
+            if followed {
+                follow(&core, &next).await;
+            }
+            let later = next.at.unwrap() + 6 * 3_600;
+            core.store
+                .move_moment(&next.id, later, &next.tz)
+                .await
+                .unwrap();
+            assert_eq!(only_link(&core).await.moment_id, next.id);
+            core.uncomplete_moment(&first.id).await.unwrap();
+            assert_eq!(open_ids(&core).await, [&*first.id], "followed: {followed}");
+            let l = only_link(&core).await;
+            assert_eq!((l.moment_id, l.dropped), (first.id, None));
+        }
+    }
+
     /// engram sent the first date out as a to-do of its own, and the second one's gained a rule.
     #[tokio::test]
     async fn reopening_a_date_with_a_to_do_of_its_own_leaves_the_later_one() {
