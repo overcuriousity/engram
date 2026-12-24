@@ -96,8 +96,8 @@ fn unchanged(base: &Side, t: &Side, rules: PairRules) -> bool {
     seen == *base
 }
 
-/// Removed here but changed there: Nextcloud's side counts.
-fn come_back(t: &Side, rules: PairRules) -> Verdict {
+/// Removed here but changed there, or there again: Nextcloud's side counts.
+pub(super) fn come_back(t: &Side, rules: PairRules) -> Verdict {
     Verdict::Write {
         here: Change {
             title: Some(t.title.clone()),

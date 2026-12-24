@@ -67,7 +67,10 @@ pub async fn apply(
 
 /// Whether Nextcloud objects to this one entry, which says nothing about the others.
 fn is_refusal(e: &TodoError) -> bool {
-    matches!(e, TodoError::Refused | TodoError::Status(413 | 415))
+    matches!(
+        e,
+        TodoError::Refused | TodoError::Status(400 | 409 | 413 | 415 | 422)
+    )
 }
 
 /// `base` without what `change` was to bring: those fields as they were in `old`.

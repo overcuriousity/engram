@@ -14,7 +14,7 @@ use crate::store::moments::Kind;
 use crate::store::todo_links::{Link, Seen, State, Why};
 use crate::todo_sync::client::Client;
 use crate::todo_sync::ical::{self, Change, Todo};
-use crate::todo_sync::merge::{Here, PairRules, There, Verdict, merge};
+use crate::todo_sync::merge::{Here, PairRules, There, Verdict, come_back, merge};
 use crate::todo_sync::{Side, TodoError};
 
 /// An entry of a ticked list.
@@ -267,17 +267,22 @@ async fn locate(
             e.taken = true;
         }
     }
-    adopt(remote, locals, &mut at);
+    adopt(remote, locals, &seen, &mut at);
     let lost = |(l, at): (&Local, &Option<usize>)| at.is_none() && l.link.state == State::Linked;
     if locals.iter().zip(&at).any(lost) {
         // One of those passed over as known may be the lost one.
         remote.fetch(tz, |e| !e.taken).await?;
-        adopt(remote, locals, &mut at);
+        adopt(remote, locals, &seen, &mut at);
     }
     Ok(at)
 }
 
-fn adopt(remote: &mut Remote<'_>, locals: &[Local], at: &mut [Option<usize>]) {
+fn adopt(
+    remote: &mut Remote<'_>,
+    locals: &[Local],
+    seen: &HashMap<&str, &Seen>,
+    at: &mut [Option<usize>],
+) {
     let by_uid: HashMap<&str, usize> = locals
         .iter()
         .enumerate()
@@ -293,10 +298,14 @@ fn adopt(remote: &mut Remote<'_>, locals: &[Local], at: &mut [Option<usize>]) {
         let Some(&i) = by_uid.get(todo.uid.as_str()) else {
             continue;
         };
-        // What was removed here is not brought in again by a copy of its to-do.
+        // The to-do of an ended pair was gone, so one that is there now came back. Not so a copy
+        // that was there all along, nor a finished one, which may stay when its note goes.
         let ours = locals[i].link.state != State::Removed
-            || (!todo.repeats
-                && matches!(locals[i].here(None), Some(Here::Open(_) | Here::Done(_))));
+            || !(todo.repeats
+                || todo.side.done && locals[i].here(None) == Some(Here::Removed)
+                || seen
+                    .get(e.href.as_str())
+                    .is_some_and(|s| s.why == Why::Twice));
         if at[i].is_none() && ours {
             at[i] = Some(n);
             e.taken = true;
@@ -353,7 +362,7 @@ impl Planner<'_> {
             (Some(n), _) => Place::At(n),
             (None, State::Aside) => return Ok(()),
             (None, State::New | State::Removed) => {
-                self.without_entry(local, here, &remote.missing);
+                self.without_entry(local, here, remote);
                 return Ok(());
             }
             // Nothing would follow from knowing where it went.
@@ -403,6 +412,12 @@ impl Planner<'_> {
             now.href.clone_from(&e.href);
             now.state = State::Linked;
         }
+        // There again after the pair ended: a person's act, whatever became of the reminder.
+        let gone = here == Here::Removed || local.moment.is_none();
+        let here = match link.state {
+            State::Removed if gone => Here::Removed,
+            _ => here,
+        };
         if let Some(pair) = self.judge(local.clone(), now, here, there, entry)
             && (changes(&pair.verdict) || !is_settled(&pair))
         {
@@ -423,7 +438,12 @@ impl Planner<'_> {
         let rules = PairRules {
             made_there: link.made_there && (local.is_own() || local.moment.is_none()),
         };
-        let mut verdict = merge(&link.base, &here, &there, rules);
+        let mut verdict = match &there {
+            There::Open(t) if here == Here::Removed && local.link.state == State::Removed => {
+                come_back(t, rules)
+            }
+            _ => merge(&link.base, &here, &there, rules),
+        };
         if let Verdict::Write { here, there, base } = &mut verdict {
             keep_series_dated(&local, here, there, base);
         }
@@ -458,8 +478,12 @@ impl Planner<'_> {
     }
 
     /// A link with no to-do: one never known to be written, or one whose to-do was deleted.
-    fn without_entry(&mut self, local: &Local, here: Here, missing: &[String]) {
-        let link = &local.link;
+    fn without_entry(&mut self, local: &Local, here: Here, remote: &Remote<'_>) {
+        let (link, missing) = (&local.link, &remote.missing);
+        // It may have been written after all.
+        if link.state == State::New && remote.may_be_hidden(link) {
+            return;
+        }
         if let Here::Open(_) = here {
             let Some(side) = local.fresh(self.s.public_url) else {
                 return;
@@ -469,6 +493,10 @@ impl Planner<'_> {
             // A list that refused it is given up for the one chosen now.
             let list = list.filter(|_| link.refused.is_none());
             return self.export(local.clone(), side, list, renews, missing);
+        }
+        let unread = !remote.ticked.contains(&link.list) || missing.contains(&link.list);
+        if link.state == State::New && link.refused.is_none() && unread {
+            return;
         }
         // Finished or removed before it was ever written, or removed for good since.
         if link.state == State::New && here != Here::Hidden || !local.can_come_back() {
@@ -567,6 +595,12 @@ impl Planner<'_> {
             let title = Some(todo.side.title.as_str());
             if todo.repeats {
                 self.note_seen(e, Why::Repeats, title);
+                continue;
+            }
+            // Its pair ended with it, and it may still be opened again.
+            let ended = |l: &Local| l.link.uid == todo.uid && l.link.state == State::Removed;
+            if todo.side.done && locals.iter().any(ended) {
+                self.note_seen(e, Why::Done, None);
                 continue;
             }
             let ours = own_uid(&todo.uid).map(|(id, _)| id);

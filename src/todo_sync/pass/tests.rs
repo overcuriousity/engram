@@ -771,6 +771,149 @@ async fn removed_here_and_changed_there_comes_back() {
     w.is_quiet("from nothing").await;
 }
 
+/// As Nextcloud takes an entry out of its trash bin: the same UID, as it was.
+#[tokio::test]
+async fn a_todo_that_is_there_again_brings_its_reminder_back() {
+    // Deleted there, or the note put in Trash here.
+    for in_engram in [false, true] {
+        let w = world().await;
+        let l = w.arrived().await;
+        if in_engram {
+            w.core.trash_artifact(&l.artifact_id).await.unwrap();
+        } else {
+            w.nc.delete("tasks", "u1");
+        }
+        w.pass().await;
+        assert_eq!(w.link().await.state, State::Removed);
+
+        w.put("u1", PLANTS);
+        let plan = w.plan().await.unwrap();
+        assert_eq!(plan.added_here(), ["Water the plants"]);
+        assert!(plan.added_there().is_empty() && plan.removed_there().is_empty());
+        w.apply(plan).await.unwrap();
+        assert_eq!(w.open().await, [("Water the plants".into(), Some(AT))]);
+        assert!(w.note(&l.artifact_id).await.in_results());
+        let now = w.link().await;
+        assert_eq!((now.state, now.moment_id), (State::Linked, l.moment_id));
+        assert_eq!(w.nc.uids("tasks"), ["u1"]);
+        assert!(w.seen().await.is_empty());
+        w.is_quiet("back").await;
+    }
+
+    // The reminder alone was removed.
+    let w = world().await;
+    let (m, uid) = w.sent("Pay rent", Some("FREQ=DAILY")).await;
+    let entry = w.nc.get("tasks", &uid).unwrap();
+    w.core.clear_reminder(&m.artifact_id).await.unwrap();
+    w.pass().await;
+    assert!(w.nc.uids("tasks").is_empty());
+    w.nc.put("tasks", &uid, &entry);
+    w.pass().await;
+    let back = w.moment(&m.id).await.unwrap();
+    assert_eq!((back.at, back.rule, back.label), (m.at, m.rule, None));
+    assert_eq!(w.link().await.dropped, None);
+    assert_eq!(w.nc.uids("tasks"), [uid]);
+    w.is_quiet("the reminder back").await;
+}
+
+#[tokio::test]
+async fn a_finished_one_in_trash_comes_back_when_it_is_opened_there() {
+    let w = world().await;
+    let l = w.arrived().await;
+    w.change("u1", done(true));
+    w.pass().await;
+    w.core.trash_artifact(&l.artifact_id).await.unwrap();
+    w.pass().await;
+    w.is_quiet("finished").await;
+    assert_eq!(w.note(&l.artifact_id).await.status, ArtifactStatus::Trashed);
+    assert_eq!(w.seen().await[0].why, Why::Done);
+    w.change("u1", done(false));
+    w.pass().await;
+    assert_eq!(w.open().await.len(), 1);
+    assert!(w.note(&l.artifact_id).await.in_results());
+    w.is_quiet("opened").await;
+}
+
+#[tokio::test]
+async fn a_todo_whose_deletion_did_not_go_through_brings_nothing_back() {
+    // The request failed before it did anything.
+    let w = world().await;
+    let l = w.arrived().await;
+    w.core.trash_artifact(&l.artifact_id).await.unwrap();
+    w.nc.before_next_write(|nc| async move { nc.fail_next(500) });
+    assert_eq!(w.try_pass().await, Err(TodoError::Status(500)));
+    assert_eq!(w.nc.uids("tasks"), ["u1"]);
+    w.pass().await;
+    assert!(w.nc.uids("tasks").is_empty() && w.open().await.is_empty());
+    w.is_quiet("failed").await;
+
+    // Refused, and then changed only in its ETag.
+    let w = world().await;
+    let l = w.arrived().await;
+    w.nc.refuse(&l.href, 403);
+    w.core.trash_artifact(&l.artifact_id).await.unwrap();
+    assert_eq!(w.pass().await.refused, 1);
+    w.put("u1", PLANTS);
+    assert_eq!(w.pass().await.refused, 1, "tried again, not brought back");
+    assert!(w.open().await.is_empty());
+
+    // Never known to be written, and unreadable when its reminder was removed.
+    let w = world().await;
+    let m = w.written("Pay rent", None).await;
+    w.nc.drop_answer_after_write();
+    assert!(w.try_pass().await.is_err());
+    let uid = format!("engram-{}-0", m.id);
+    let entry = w.nc.get("tasks", &uid).unwrap();
+    let broken = format!("BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:{uid}\r\n");
+    w.nc.put("tasks", &uid, &broken);
+    w.core.clear_reminder(&m.artifact_id).await.unwrap();
+    w.pass().await;
+    w.nc.put("tasks", &uid, &entry);
+    w.pass().await;
+    assert!(w.nc.uids("tasks").is_empty() && w.open().await.is_empty());
+    w.is_quiet("never known").await;
+}
+
+#[tokio::test]
+async fn a_copy_left_in_a_second_list_brings_nothing_back() {
+    let w = world().await;
+    let l = w.arrived().await;
+    w.nc.put("home", "u1", &todo("u1", PLANTS));
+    w.pass().await;
+    w.core.trash_artifact(&l.artifact_id).await.unwrap();
+    w.pass().await;
+    assert!(w.nc.uids("tasks").is_empty());
+    w.is_quiet("the copy").await;
+    assert!(w.open().await.is_empty());
+    assert_eq!(w.seen().await[0].why, Why::Twice);
+}
+
+#[tokio::test]
+async fn what_nextcloud_objects_to_in_one_entry_stops_no_other() {
+    for status in [400, 403, 409, 413, 415, 422] {
+        let w = world().await;
+        let l = w.arrived().await;
+        w.nc.refuse(&l.href, status);
+        w.retitle(&l.artifact_id, "Feed the cat").await;
+        w.written("Pay rent", None).await;
+        let did = w.pass().await;
+        assert_eq!((did.written, did.refused), (1, 1), "{status}");
+        w.is_quiet("refused").await;
+    }
+    for (status, error) in [
+        (401, TodoError::Auth),
+        (429, TodoError::Status(429)),
+        (503, TodoError::Status(503)),
+    ] {
+        let w = world().await;
+        let l = w.arrived().await;
+        w.retitle(&l.artifact_id, "Feed the cat").await;
+        w.nc.before_next_write(move |nc| async move { nc.fail_next(status) });
+        assert_eq!(w.try_pass().await, Err(error));
+        assert_eq!(w.link().await.refused, None);
+    }
+}
+
 #[tokio::test]
 async fn a_move_between_ticked_lists_is_a_move() {
     let w = world().await;
