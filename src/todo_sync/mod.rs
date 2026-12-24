@@ -5,6 +5,7 @@ pub mod client;
 pub mod fake;
 pub mod ical;
 pub mod merge;
+pub mod pass;
 
 /// What both sides are compared by. `due` is an instant; `all_day` says it stands for a whole day.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -68,4 +69,20 @@ pub enum TodoError {
     Unreadable,
     #[error("No to-do list was found for this account.")]
     NoLists,
+    #[error("engram could not read or write its own notes.")]
+    Own,
+}
+
+impl From<crate::error::Error> for TodoError {
+    fn from(e: crate::error::Error) -> Self {
+        use crate::error::Error;
+        // A fault of a store or an endpoint; the other kinds can quote what they refuse.
+        match e {
+            Error::Store(_) | Error::Vector(_) => {
+                tracing::warn!(error = %e, "the to-do sync stopped at engram's own side");
+            }
+            _ => tracing::warn!("the to-do sync stopped at engram's own side"),
+        }
+        TodoError::Own
+    }
 }

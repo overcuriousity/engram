@@ -17,6 +17,9 @@ pub enum State {
     Linked,
     /// The to-do sits in a list that is not ticked; both copies stay.
     Aside,
+    /// It has no to-do any more, and what is left in engram can come back: then it goes out again
+    /// under another UID.
+    Removed,
 }
 
 impl State {
@@ -25,6 +28,7 @@ impl State {
             State::New => "new",
             State::Linked => "linked",
             State::Aside => "aside",
+            State::Removed => "removed",
         }
     }
     pub fn parse(s: &str) -> Result<Self> {
@@ -32,6 +36,7 @@ impl State {
             "new" => State::New,
             "linked" => State::Linked,
             "aside" => State::Aside,
+            "removed" => State::Removed,
             other => return Err(Error::Store(format!("todo_links: unknown state {other}"))),
         })
     }
@@ -51,9 +56,76 @@ pub struct Link {
     pub made_there: bool,
     pub base: Side,
     pub note_text: Option<String>,
-    pub edited: bool,
+    /// Edits by a person since `base`; see `settle_todo_link`.
+    pub edited: i64,
     pub dropped: Option<String>,
-    pub refused: bool,
+    /// What Nextcloud would not take, so that it is not asked again for the same.
+    pub refused: Option<Side>,
+}
+
+impl Link {
+    /// The reminder a person removed, where it can still be brought back.
+    pub fn removed_moment(&self) -> Option<Moment> {
+        let kept = self.dropped.as_deref().filter(|d| *d != GONE)?;
+        serde_json::from_str::<Kept>(kept).ok().map(|k| k.moment)
+    }
+}
+
+struct LinkRow {
+    uid: String,
+    account: String,
+    moment_id: String,
+    artifact_id: String,
+    list: String,
+    href: String,
+    etag: Option<String>,
+    state: String,
+    made_there: i64,
+    base: String,
+    note_text: Option<String>,
+    edited: i64,
+    dropped: Option<String>,
+    refused: Option<String>,
+}
+
+macro_rules! link_rows {
+    ($($rest:tt)+) => {
+        sqlx::query_as!(
+            LinkRow,
+            "SELECT uid, account, moment_id, artifact_id, list, href, etag, state, made_there,
+                    base, note_text, edited, dropped, refused
+               FROM todo_links "
+                + $($rest)+
+        )
+    };
+}
+
+/// Without the parser's message, which can quote the title.
+fn side_of(json: &str) -> Result<Side> {
+    serde_json::from_str(json).map_err(|_| Error::Store("todo_links: unreadable side".into()))
+}
+
+fn json_of(side: &Side) -> Result<String> {
+    serde_json::to_string(side).map_err(|_| Error::Internal("todo_links: side not written".into()))
+}
+
+fn link_of(r: LinkRow) -> Result<Link> {
+    Ok(Link {
+        uid: r.uid,
+        account: r.account,
+        moment_id: r.moment_id,
+        artifact_id: r.artifact_id,
+        list: r.list,
+        href: r.href,
+        etag: r.etag,
+        state: State::parse(&r.state)?,
+        made_there: r.made_there != 0,
+        base: side_of(&r.base)?,
+        note_text: r.note_text,
+        edited: r.edited,
+        dropped: r.dropped,
+        refused: r.refused.as_deref().map(side_of).transpose()?,
+    })
 }
 
 /// Why an entry in a ticked list has no link.
@@ -287,10 +359,14 @@ pub(super) async fn mark_corpus_gone(
 
 /// An upsert, except that `dropped` stands while the link names the same moment: a person may
 /// have removed the reminder after the pass read the link. `restore_dropped` clears it, and so
-/// does a link given another moment.
-pub(super) async fn save_on(conn: &mut sqlx::SqliteConnection, l: &Link) -> Result<()> {
-    let base = serde_json::to_string(&l.base)
-        .map_err(|_| Error::Internal("todo_links: base not written".into()))?;
+/// does a link given another moment. Of `edited` only `settled` goes, for the same reason.
+pub(super) async fn save_on(
+    conn: &mut sqlx::SqliteConnection,
+    l: &Link,
+    settled: i64,
+) -> Result<()> {
+    let base = json_of(&l.base)?;
+    let refused = l.refused.as_ref().map(json_of).transpose()?;
     sqlx::query!(
         "INSERT INTO todo_links (uid, account, moment_id, artifact_id, list, href, etag, state,
                                  made_there, base, note_text, edited, dropped, refused)
@@ -302,7 +378,7 @@ pub(super) async fn save_on(conn: &mut sqlx::SqliteConnection, l: &Link) -> Resu
            moment_id = excluded.moment_id, artifact_id = excluded.artifact_id,
            list = excluded.list, href = excluded.href, etag = excluded.etag,
            state = excluded.state, made_there = excluded.made_there, base = excluded.base,
-           note_text = excluded.note_text, edited = excluded.edited,
+           note_text = excluded.note_text, edited = MAX(edited - ?, 0),
            refused = excluded.refused",
         &l.uid,
         &l.account,
@@ -317,7 +393,8 @@ pub(super) async fn save_on(conn: &mut sqlx::SqliteConnection, l: &Link) -> Resu
         &l.note_text,
         l.edited,
         &l.dropped,
-        l.refused
+        refused,
+        settled
     )
     .execute(&mut *conn)
     .await?;
@@ -326,42 +403,49 @@ pub(super) async fn save_on(conn: &mut sqlx::SqliteConnection, l: &Link) -> Resu
 
 impl Store {
     pub async fn todo_links(&self, account: &str) -> Result<Vec<Link>> {
-        sqlx::query!(
-            "SELECT uid, account, moment_id, artifact_id, list, href, etag, state, made_there,
-                    base, note_text, edited, dropped, refused
-               FROM todo_links WHERE account = ? ORDER BY uid",
-            account
-        )
-        .fetch_all(&self.pool)
-        .await?
-        .into_iter()
-        .map(|r| {
-            Ok(Link {
-                uid: r.uid,
-                account: r.account,
-                moment_id: r.moment_id,
-                artifact_id: r.artifact_id,
-                list: r.list,
-                href: r.href,
-                etag: r.etag,
-                state: State::parse(&r.state)?,
-                made_there: r.made_there != 0,
-                // Without the parser's message, which can quote the title.
-                base: serde_json::from_str(&r.base)
-                    .map_err(|_| Error::Store("todo_links: unreadable base".into()))?,
-                note_text: r.note_text,
-                edited: r.edited != 0,
-                dropped: r.dropped,
-                refused: r.refused != 0,
-            })
-        })
-        .collect()
+        link_rows!("WHERE account = ? ORDER BY uid", account)
+            .fetch_all(&self.pool)
+            .await?
+            .into_iter()
+            .map(link_of)
+            .collect()
     }
 
-    /// See `save_on`.
+    pub async fn todo_link(&self, account: &str, uid: &str) -> Result<Option<Link>> {
+        link_rows!("WHERE account = ? AND uid = ?", account, uid)
+            .fetch_optional(&self.pool)
+            .await?
+            .map(link_of)
+            .transpose()
+    }
+
+    /// See `save_on`. A person's edit stays marked.
     pub async fn save_todo_link(&self, l: &Link) -> Result<()> {
         let mut conn = self.pool.acquire().await?;
-        save_on(&mut conn, l).await
+        save_on(&mut conn, l, 0).await
+    }
+
+    /// `save_todo_link` once `base` holds what a person had edited when the link was read. An edit
+    /// made since stays marked.
+    pub async fn settle_todo_link(&self, l: &Link) -> Result<()> {
+        let mut conn = self.pool.acquire().await?;
+        save_on(&mut conn, l, l.edited).await
+    }
+
+    /// `settle_todo_link` under a UID of its own, in place of the link that had `old`.
+    pub async fn renew_todo_link(&self, old: &str, l: &Link) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query!(
+            "UPDATE todo_links SET uid = ? WHERE account = ? AND uid = ?",
+            &l.uid,
+            &l.account,
+            old
+        )
+        .execute(&mut *tx)
+        .await?;
+        save_on(&mut tx, l, l.edited).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn delete_todo_link(&self, account: &str, uid: &str) -> Result<()> {
@@ -620,7 +704,7 @@ impl Store {
     pub async fn person_edited(&self, artifact_id: &str, title_too: bool) -> Result<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query!(
-            "UPDATE todo_links SET edited = 1
+            "UPDATE todo_links SET edited = edited + 1
               WHERE moment_id IN (SELECT id FROM moments WHERE artifact_id = ?)",
             artifact_id
         )
@@ -740,9 +824,9 @@ pub(crate) mod tests {
                 ..Side::default()
             },
             note_text: None,
-            edited: false,
+            edited: 0,
             dropped: None,
-            refused: false,
+            refused: None,
         }
     }
 
@@ -839,13 +923,36 @@ pub(crate) mod tests {
         l.state = State::Aside;
         l.etag = Some("\"2\"".into());
         l.base.done = true;
-        l.edited = true;
-        l.refused = true;
+        l.refused = Some(l.base.clone());
         core.store.save_todo_link(&l).await.unwrap();
         assert_eq!(only_link(&core).await, l, "saved again, not twice");
+        assert_eq!(
+            core.store.todo_link(ACCOUNT, "u1").await.unwrap(),
+            Some(l.clone())
+        );
 
-        core.store.delete_todo_link(ACCOUNT, "u1").await.unwrap();
+        l.state = State::Removed;
+        l.uid = "u2".into();
+        core.store.renew_todo_link("u1", &l).await.unwrap();
+        assert_eq!(only_link(&core).await, l, "the same link under a new UID");
+
+        core.store.delete_todo_link(ACCOUNT, "u2").await.unwrap();
         assert!(core.store.todo_links(ACCOUNT).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_edit_made_during_a_pass_stays_marked() {
+        let core = test_core().await;
+        let (_, aid) = note(&core, "Water the plants").await;
+        linked(&core, &aid, Source::Set, None).await;
+        core.store.person_edited(&aid, false).await.unwrap();
+        let read = only_link(&core).await;
+        core.store.person_edited(&aid, false).await.unwrap();
+
+        core.store.save_todo_link(&read).await.unwrap();
+        assert_eq!(only_link(&core).await.edited, 2, "nothing was compared");
+        core.store.settle_todo_link(&read).await.unwrap();
+        assert_eq!(only_link(&core).await.edited, 1);
     }
 
     #[tokio::test]
@@ -1226,7 +1333,7 @@ pub(crate) mod tests {
         assert_eq!(l.artifact_id, after.artifact_id, "the link followed");
         assert_eq!(l.artifact_id, live(&core, &cid).await);
         assert_eq!(l.dropped, None);
-        assert!(!l.edited, "a promotion is no person's edit");
+        assert!(l.edited == 0, "a promotion is no person's edit");
     }
 
     #[tokio::test]
@@ -1288,9 +1395,8 @@ pub(crate) mod tests {
             .unwrap();
         let label = async || core.store.moment(&m.id).await.unwrap().unwrap().label;
         let unmark = async || {
-            let mut l = only_link(&core).await;
-            l.edited = false;
-            core.store.save_todo_link(&l).await.unwrap();
+            let l = only_link(&core).await;
+            core.store.settle_todo_link(&l).await.unwrap();
         };
         let (app, cookie) = app_with_cookie(core.clone()).await;
         let (over_api, token) = app_with_token(core.clone()).await;
@@ -1310,23 +1416,23 @@ pub(crate) mod tests {
             .await
             .unwrap();
         patch(r#"{"tags": ["home"]}"#).await;
-        assert!(!only_link(&core).await.edited, "nothing it says changed");
+        assert_eq!(only_link(&core).await.edited, 0, "nothing it says changed");
 
         let res = app
             .oneshot(put_form(&ui, &cookie, "text=Water+the+cactus"))
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        assert!(only_link(&core).await.edited);
+        assert_eq!(only_link(&core).await.edited, 1);
         unmark().await;
 
         patch(r#"{"text": "Water the fern"}"#).await;
-        assert!(only_link(&core).await.edited);
+        assert_eq!(only_link(&core).await.edited, 1);
         assert_eq!(label().await.as_deref(), Some("Plants"));
         unmark().await;
 
         patch(r#"{"title": "The fern"}"#).await;
-        assert!(only_link(&core).await.edited);
+        assert_eq!(only_link(&core).await.edited, 1);
         assert_eq!(label().await, None, "the person's title shows again");
     }
 }

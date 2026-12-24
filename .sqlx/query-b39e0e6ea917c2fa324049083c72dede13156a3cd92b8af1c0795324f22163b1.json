@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE todo_links SET uid = ? WHERE account = ? AND uid = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "b39e0e6ea917c2fa324049083c72dede13156a3cd92b8af1c0795324f22163b1"
+}

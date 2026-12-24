@@ -903,7 +903,7 @@ impl Store {
         link.artifact_id = note.id;
         link.made_there = true;
         link.note_text = Some(n.text.to_string());
-        super::todo_links::save_on(&mut tx, &link).await?;
+        super::todo_links::save_on(&mut tx, &link, 0).await?;
         tx.commit().await?;
         Ok(link)
     }

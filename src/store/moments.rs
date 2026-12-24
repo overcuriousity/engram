@@ -64,7 +64,7 @@ impl Source {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Moment {
     pub id: String,
     pub artifact_id: String,
@@ -222,20 +222,30 @@ pub(crate) struct DueSql {
     pub provenance: String,
 }
 
-fn row_of(r: DueSql) -> Result<DueRow> {
-    let opening = r
-        .text
+/// What a reminder is called, where it has a name, and the opening of its note.
+pub(crate) fn named(
+    label: Option<&str>,
+    title: Option<&str>,
+    provenance: crate::store::artifacts::Provenance,
+    text: &str,
+) -> (Option<String>, String) {
+    let opening = text
         .lines()
         .find(|l| !l.trim().is_empty())
         .unwrap_or("")
         .chars()
         .take(120)
-        .collect::<String>();
+        .collect();
     // Neither a passage's heading nor a note is a name for this text; see
     // `Provenance::names_its_own_text`.
-    let named = crate::store::artifacts::Provenance::parse(&r.provenance).names_its_own_text();
-    let label = r.label.clone().filter(|l| !l.is_empty());
-    let title = label.or_else(|| r.title.filter(|t| !t.is_empty() && named));
+    let title = title.filter(|t| !t.is_empty() && provenance.names_its_own_text());
+    let name = label.filter(|l| !l.is_empty()).or(title);
+    (name.map(str::to_string), opening)
+}
+
+fn row_of(r: DueSql) -> Result<DueRow> {
+    let provenance = crate::store::artifacts::Provenance::parse(&r.provenance);
+    let (title, opening) = named(r.label.as_deref(), r.title.as_deref(), provenance, &r.text);
     let moment = moment_of(MomentRow {
         id: r.id,
         artifact_id: r.artifact_id,
@@ -810,6 +820,14 @@ impl Store {
 
     pub async fn moment(&self, id: &str) -> Result<Option<Moment>> {
         moment_on(&mut *self.pool.acquire().await?, id).await
+    }
+
+    /// Put aside while its note is read again: it comes back under the same id.
+    pub async fn is_moment_held(&self, id: &str) -> Result<bool> {
+        let n: i64 = sqlx::query_scalar!("SELECT COUNT(*) FROM held_moments WHERE id = ?", id)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(n > 0)
     }
 
     /// Not bounded to a horizon: the pane reports a fact about the artifact.

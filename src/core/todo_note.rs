@@ -226,9 +226,9 @@ mod tests {
             made_there: true,
             base: base.clone(),
             note_text: None,
-            edited: false,
+            edited: 0,
             dropped: None,
-            refused: false,
+            refused: None,
         }
     }
 
@@ -522,7 +522,7 @@ mod tests {
         assert_eq!(found(&core, "cat").await, vec![l.artifact_id.clone()]);
         assert!(moment(&core, &l).await.is_some());
         assert!(
-            !core.store.todo_links(ACCOUNT).await.unwrap()[0].edited,
+            core.store.todo_links(ACCOUNT).await.unwrap()[0].edited == 0,
             "Nextcloud's edit is not a person's in engram"
         );
     }

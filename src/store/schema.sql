@@ -998,20 +998,20 @@ CREATE TABLE IF NOT EXISTS todo_links (
   list        TEXT NOT NULL,
   href        TEXT NOT NULL,
   etag        TEXT,
-  -- 'new' | 'linked' | 'aside'
+  -- 'new' | 'linked' | 'aside' | 'removed'
   state       TEXT NOT NULL,
   -- 1: the note was made from the to-do.
   made_there  INTEGER NOT NULL,
   -- `todo_sync::Side` as JSON, as last synced.
   base        TEXT NOT NULL,
-  -- With `made_there`: the note as last synced.
+  -- With `made_there`: the note as the sync last wrote it.
   note_text   TEXT,
-  -- A person changed the note's title or text since.
+  -- How often a person changed the note's title or text since.
   edited      INTEGER NOT NULL DEFAULT 0,
   -- The moment as JSON, when a person removed it; '{}' where it is gone for good.
   dropped     TEXT,
-  -- Nextcloud would not take the entry.
-  refused     INTEGER NOT NULL DEFAULT 0,
+  -- What Nextcloud would not take, as `base`.
+  refused     TEXT,
   PRIMARY KEY (account, uid),
   UNIQUE (account, moment_id)
 );

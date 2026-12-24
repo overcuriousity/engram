@@ -149,7 +149,7 @@
       {
         "name": "refused",
         "ordinal": 13,
-        "type_info": "Integer",
+        "type_info": "Text",
         "origin": {
           "Table": {
             "table": "todo_links",
@@ -175,7 +175,7 @@
       true,
       false,
       true,
-      false
+      true
     ]
   },
   "hash": "d82e2c6a7fd550a2f7eccb6d38ce5046492dd75f073f229a818a7eda206556a3"

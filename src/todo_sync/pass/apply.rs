@@ -1,0 +1,462 @@
+//! Carries a plan out, one entry at a time. The link is saved between the two sides' writes, so
+//! that a pass that stops anywhere is met again as a change on one side only.
+
+use chrono_tz::Tz;
+
+use super::local::Local;
+use super::{Entry, Export, Import, Outcome, Pair, Plan, Settings, Step, home_zone};
+use crate::core::Core;
+use crate::store::todo_links::{Link, State};
+use crate::todo_sync::client::Client;
+use crate::todo_sync::ical::{self, Change};
+use crate::todo_sync::merge::{Here, Verdict};
+use crate::todo_sync::{Side, TodoError};
+
+/// What came of one step.
+enum Did {
+    Wrote,
+    /// Something changed since the plan, or only the link was saved.
+    Nothing,
+    Refused,
+}
+
+struct Applier<'a> {
+    core: &'a Core,
+    client: &'a Client,
+    s: &'a Settings<'a>,
+    tz: Tz,
+}
+
+/// Ends no pair while the plan names a missing list; see `Plan::missing_lists`.
+pub async fn apply(
+    core: &Core,
+    client: &Client,
+    s: &Settings<'_>,
+    plan: Plan,
+) -> Result<Outcome, TodoError> {
+    let a = Applier {
+        core,
+        client,
+        s,
+        tz: home_zone(core),
+    };
+    let hold = !plan.missing_lists.is_empty();
+    let mut out = Outcome::default();
+    for step in plan.steps {
+        let did = match step {
+            Step::ImportNew(i) => a.import(i).await?,
+            Step::ExportNew(e) => a.export(e).await?,
+            Step::Link(p) | Step::Pair(p) if hold && p.ends() => Did::Nothing,
+            Step::Link(p) | Step::Pair(p) => a.pair(p).await?,
+        };
+        match did {
+            Did::Wrote => out.written += 1,
+            Did::Refused => out.refused += 1,
+            Did::Nothing => {}
+        }
+    }
+    if out != Outcome::default() {
+        tracing::info!(
+            written = out.written,
+            refused = out.refused,
+            "synced reminders with Nextcloud"
+        );
+    }
+    Ok(out)
+}
+
+/// Whether Nextcloud objects to this one entry, which says nothing about the others.
+fn is_refusal(e: &TodoError) -> bool {
+    matches!(e, TodoError::Refused | TodoError::Status(413 | 415))
+}
+
+/// `base` without what `change` was to bring: those fields as they were in `old`.
+fn without(base: &Side, change: &Change, old: &Side) -> Side {
+    let mut side = base.clone();
+    if change.title.is_some() {
+        side.title.clone_from(&old.title);
+    }
+    if change.description.is_some() {
+        side.description.clone_from(&old.description);
+    }
+    if change.due.is_some() {
+        (side.due, side.all_day) = (old.due, old.all_day);
+    }
+    if change.done.is_some() {
+        side.done = old.done;
+    }
+    side
+}
+
+/// The entry as it reads once `change` is written: a due engram wrote is a timed one.
+fn with(side: &Side, change: &Change) -> Side {
+    let mut now = side.clone();
+    if let Some(title) = &change.title {
+        now.title.clone_from(title);
+    }
+    if let Some(description) = &change.description {
+        now.description.clone_from(description);
+    }
+    if let Some(due) = change.due {
+        (now.due, now.all_day) = (due, false);
+    }
+    if let Some(done) = change.done {
+        now.done = done;
+    }
+    now
+}
+
+impl Applier<'_> {
+    /// Corpus, note, reminder and link are one transaction.
+    async fn import(&self, i: Import) -> Result<Did, TodoError> {
+        let side = i.link.base.clone();
+        self.core.note_from_todo(&side, &i.tz, i.link).await?;
+        Ok(Did::Wrote)
+    }
+
+    async fn export(&self, e: Export) -> Result<Did, TodoError> {
+        if !e.local.is_unchanged(self.core).await? {
+            return Ok(Did::Nothing);
+        }
+        let mut link = e.link;
+        // Before the entry: a pass that stops after writing it finds it by this UID.
+        match &e.renews {
+            Some(old) => self.core.store.renew_todo_link(old, &link).await?,
+            None => self.core.store.settle_todo_link(&link).await?,
+        }
+        link.edited = 0;
+        let address = e.local.address(self.s.public_url);
+        let now = self.core.clock.now();
+        let tz = e.local.tz().unwrap_or(self.tz);
+        let ics = ical::create(&link.uid, &link.base, address.as_deref(), tz, now);
+        match self.client.create(&link.list, &link.uid, &ics).await {
+            Ok((href, etag)) => {
+                let side = link.base.clone();
+                link.etag = self.written_etag(&link.list, &href, etag, &side).await;
+                link.href = href;
+                link.state = State::Linked;
+                self.core.store.save_todo_link(&link).await?;
+                Ok(Did::Wrote)
+            }
+            // Already there: the next pass finds it by its UID.
+            Err(TodoError::Changed) => Ok(Did::Nothing),
+            Err(e) if is_refusal(&e) => {
+                link.refused = Some(link.base.clone());
+                self.core.store.save_todo_link(&link).await?;
+                Ok(Did::Refused)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The ETag of what was just written. Asked for where the answer named none, and then only
+    /// taken for an entry that says what was sent; `None` has the next pass read it again.
+    async fn written_etag(
+        &self,
+        list: &str,
+        href: &str,
+        answered: Option<String>,
+        sent: &Side,
+    ) -> Option<String> {
+        if answered.is_some() {
+            return answered;
+        }
+        let hrefs = [href.to_owned()];
+        let entry = self.client.fetch(list, &hrefs).await.ok()?.pop()?;
+        let todo = ical::read(&entry.ics, self.tz)?;
+        (todo.side == *sent && !entry.etag.is_empty()).then_some(entry.etag)
+    }
+
+    async fn pair(&self, p: Pair) -> Result<Did, TodoError> {
+        if !p.local.is_unchanged(self.core).await? {
+            return Ok(Did::Nothing);
+        }
+        match &p.verdict {
+            Verdict::Same => {
+                let mut link = p.link;
+                link.etag = p.there.map(|e| e.etag);
+                self.core.store.settle_todo_link(&link).await?;
+                Ok(Did::Nothing)
+            }
+            Verdict::SetAside => {
+                let mut link = p.link;
+                link.state = State::Aside;
+                self.core.store.save_todo_link(&link).await?;
+                Ok(Did::Nothing)
+            }
+            Verdict::Forget => {
+                self.end_link(&p.local.link, p.repeats).await?;
+                Ok(Did::Nothing)
+            }
+            Verdict::RemoveHere => {
+                self.core.remove_for_todo(&p.local.link).await?;
+                self.end_link(&p.local.link, p.repeats).await?;
+                Ok(Did::Wrote)
+            }
+            Verdict::RemoveThere => self.remove_there(p).await,
+            Verdict::Write { .. } => self.write(p).await,
+        }
+    }
+
+    async fn remove_there(&self, p: Pair) -> Result<Did, TodoError> {
+        let Some(entry) = &p.there else {
+            return Ok(Did::Nothing);
+        };
+        match self.client.delete(&p.link.href, &entry.etag).await {
+            Ok(()) => {
+                self.end_link(&p.local.link, false).await?;
+                Ok(Did::Wrote)
+            }
+            Err(TodoError::Changed) => Ok(Did::Nothing),
+            Err(e) if is_refusal(&e) => {
+                let mut link = p.link;
+                link.base = entry.side.clone();
+                link.etag = Some(entry.etag.clone());
+                link.refused = Some(link.base.clone());
+                self.core.store.save_todo_link(&link).await?;
+                Ok(Did::Refused)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The pair has ended. Its link stays while the reminder can come back, to go out again as what
+    /// it was; one that repeats in Nextcloud is free to be brought in anew.
+    async fn end_link(&self, link: &Link, repeats: bool) -> Result<(), TodoError> {
+        let store = &self.core.store;
+        let Some(link) = store.todo_link(&link.account, &link.uid).await? else {
+            return Ok(());
+        };
+        let mut local = Local::read(self.core, link).await?;
+        if repeats || !local.can_come_back() {
+            let link = &local.link;
+            store.delete_todo_link(&link.account, &link.uid).await?;
+            return Ok(());
+        }
+        let link = &mut local.link;
+        link.state = State::Removed;
+        link.href = String::new();
+        link.etag = None;
+        link.refused = None;
+        store.save_todo_link(link).await?;
+        Ok(())
+    }
+
+    /// Nextcloud first, as only its write can be turned down; then the link, then engram.
+    async fn write(&self, p: Pair) -> Result<Did, TodoError> {
+        let Verdict::Write { here, there, base } = p.verdict else {
+            return Ok(Did::Nothing);
+        };
+        let Some(entry) = p.there else {
+            return Ok(Did::Nothing);
+        };
+        let store = &self.core.store;
+        let old = p.local.link.base.clone();
+        let mut link = p.link;
+        link.refused = None;
+        let mut base = base;
+        let mut now_there = entry.side.clone();
+        let mut etag = Some(entry.etag.clone());
+        let mut refused = false;
+        let to_send = there != Change::default();
+        if to_send {
+            match self.update(&link, &entry, &there).await? {
+                Sent::Written(answered) => {
+                    now_there = with(&entry.side, &there);
+                    etag = self
+                        .written_etag(&link.list, &link.href, answered, &now_there)
+                        .await;
+                }
+                Sent::Changed => return Ok(Did::Nothing),
+                Sent::Refused => {
+                    refused = true;
+                    link.refused = Some(base.clone());
+                    base = without(&base, &there, &old);
+                }
+            }
+        }
+
+        // Of a hidden note only the done mark was compared; an edit of it is still owed.
+        let hidden = p.here == Here::Hidden;
+        // A name given in engram goes into the first line of the to-do's note too.
+        let own = p.local.is_own() || p.local.moment.is_none() && link.made_there;
+        let retitle =
+            own && !hidden && !refused && p.local.note.as_ref().is_some_and(|n| n.is_renamed());
+        let to_write = here != Change::default();
+        if to_write || retitle {
+            if to_send && !refused {
+                // A name that is not in the note's first line yet is told from an old one only by
+                // the old base.
+                if to_write && !retitle {
+                    // What Nextcloud took is settled; what it changed is still to be written here.
+                    link.base = without(&base, &here, &old);
+                    link.etag = None;
+                    store.settle_todo_link(&link).await?;
+                    link.edited = 0;
+                }
+                if !p.local.is_unchanged(self.core).await? {
+                    return Ok(Did::Wrote);
+                }
+            }
+            let text = to_write && (here.title.is_some() || here.description.is_some()) || retitle;
+            let from_here = there.title.is_some() || there.description.is_some();
+            let writing = Writing {
+                change: &here,
+                base: &base,
+                text,
+                from_here,
+                tz: entry.tz.as_deref(),
+            };
+            match p.here {
+                Here::Removed => {
+                    if let Some(fresh) = self.bring_back(&p.local, &link, &writing).await? {
+                        link = fresh;
+                    }
+                }
+                _ => self.write_here(&p.local, &mut link, &writing).await?,
+            }
+        }
+
+        // Known only where the base says all the entry does; else it is read again.
+        link.etag = etag.filter(|_| now_there == base);
+        link.base = base;
+        if refused {
+            store.save_todo_link(&link).await?;
+            return Ok(Did::Refused);
+        }
+        if hidden {
+            store.save_todo_link(&link).await?;
+        } else {
+            store.settle_todo_link(&link).await?;
+        }
+        Ok(if to_send || to_write || retitle {
+            Did::Wrote
+        } else {
+            Did::Nothing
+        })
+    }
+
+    async fn update(&self, link: &Link, entry: &Entry, change: &Change) -> Result<Sent, TodoError> {
+        let ics = match &entry.ics {
+            Some(ics) => ics.clone(),
+            None => {
+                let hrefs = [link.href.clone()];
+                match self.client.fetch(&link.list, &hrefs).await?.pop() {
+                    Some(e) if e.etag == entry.etag => e.ics,
+                    _ => return Ok(Sent::Changed),
+                }
+            }
+        };
+        let now = self.core.clock.now();
+        let Some(new) = ical::edit(&ics, change, self.tz, now) else {
+            return Ok(Sent::Changed);
+        };
+        match self.client.update(&link.href, &entry.etag, &new).await {
+            Ok(etag) => Ok(Sent::Written(etag)),
+            Err(TodoError::Changed) => Ok(Sent::Changed),
+            Err(e) if is_refusal(&e) => Ok(Sent::Refused),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Removed in engram and changed in Nextcloud since: the reminder comes back as it was and
+    /// takes the change. Where nothing is left of it, the to-do is a new note; its link is returned.
+    async fn bring_back(
+        &self,
+        local: &Local,
+        link: &Link,
+        w: &Writing<'_>,
+    ) -> Result<Option<Link>, TodoError> {
+        let core = self.core;
+        if let Some(note) = local.note.as_ref().filter(|n| n.trashed)
+            && local.can_come_back()
+        {
+            core.restore_artifact(&note.id).await?;
+        }
+        if local.moment.is_none() {
+            core.store.restore_dropped(&link.artifact_id).await?;
+        }
+        let back = Local::read(core, link.clone()).await?;
+        if back.moment.is_none() {
+            let tz =
+                w.tz.map_or_else(|| self.tz.name().to_string(), str::to_string);
+            let fresh = core.note_from_todo(w.base, &tz, link.clone()).await?;
+            return Ok(Some(fresh));
+        }
+        core.store.rearm_remind().await?;
+        let mut link = link.clone();
+        self.write_here(&back, &mut link, w).await?;
+        // The row says so no longer.
+        link.dropped = None;
+        Ok(Some(link))
+    }
+
+    /// Reopened first and ticked last: what follows an occurrence is reckoned from the name and
+    /// the time it has then.
+    async fn write_here(
+        &self,
+        local: &Local,
+        link: &mut Link,
+        w: &Writing<'_>,
+    ) -> Result<(), TodoError> {
+        let core = self.core;
+        // A hidden reminder may have no row left; its done mark has nowhere to go.
+        let Some(m) = &local.moment else {
+            return Ok(());
+        };
+        if w.change.done == Some(false) && m.done_at.is_some() {
+            core.uncomplete_moment(&m.id).await?;
+        }
+        if w.text && local.is_own() {
+            let as_written = local.note.as_ref().is_some_and(|n| n.is_as_written(link));
+            core.rewrite_todo_note(link, &w.base.title, &w.base.description)
+                .await?;
+            // With words of a person's in it, it is not the sync's to throw away.
+            if as_written && !w.from_here {
+                let text = crate::core::todo_note::text_of(&w.base.title, &w.base.description);
+                link.note_text = Some(text);
+            }
+        } else if let Some(title) = &w.change.title
+            && *title != local.link.base.title
+        {
+            core.store.set_moment_label(&m.id, Some(title)).await?;
+        }
+        match w.change.due {
+            Some(due) if due == m.effective() => {}
+            Some(Some(at)) => {
+                core.store
+                    .move_one(&m.id, at, w.tz.unwrap_or(&m.tz))
+                    .await?;
+                core.store.rearm_remind().await?;
+            }
+            Some(None) => {
+                core.store.undate(&m.id).await?;
+                core.store.rearm_remind().await?;
+            }
+            None => {}
+        }
+        if w.change.done == Some(true) {
+            core.complete_moment(&m.id).await?;
+        }
+        Ok(())
+    }
+}
+
+enum Sent {
+    Written(Option<String>),
+    Changed,
+    Refused,
+}
+
+/// What engram is to take over.
+struct Writing<'a> {
+    change: &'a Change,
+    /// What both sides have afterwards.
+    base: &'a Side,
+    /// Title or description of the to-do's note.
+    text: bool,
+    /// Part of that text was written in engram.
+    from_here: bool,
+    /// The zone Nextcloud's due names.
+    tz: Option<&'a str>,
+}

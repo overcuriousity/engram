@@ -1,0 +1,258 @@
+//! engram's side of a pair.
+
+use crate::core::Core;
+use crate::core::moments::zone;
+use crate::core::todo_note::{parts_of, text_of};
+use crate::error::{Error, Result};
+use crate::store::artifacts::{ArtifactStatus, Provenance};
+use crate::store::moments::{Moment, named};
+use crate::store::todo_links::{Link, State};
+use crate::todo_sync::Side;
+use crate::todo_sync::merge::Here;
+
+/// A link and all of engram's that its comparison depends on, read at one moment. Read again
+/// before a write: what differs then is a person's, and the step waits.
+#[derive(Clone)]
+pub(super) struct Local {
+    pub link: Link,
+    pub moment: Option<Moment>,
+    pub note: Option<Note>,
+    /// Put aside while its note is read again.
+    held: bool,
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct Note {
+    pub id: String,
+    pub trashed: bool,
+    in_results: bool,
+    pub title: Option<String>,
+    pub text: String,
+    provenance: Provenance,
+    /// Made from a to-do, and the reminder is still on it.
+    pub own: bool,
+}
+
+impl Note {
+    pub fn is_renamed(&self) -> bool {
+        self.title.as_deref() != Some(parts_of(&self.text).0.as_str())
+    }
+
+    /// Whether it still says what the sync last wrote.
+    pub fn is_as_written(&self, link: &Link) -> bool {
+        link.note_text.as_deref() == Some(self.text.as_str()) && !self.is_renamed()
+    }
+}
+
+/// As iCalendar gives them back; a web form sends the other kind.
+fn line_ends(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+impl Local {
+    pub async fn read(core: &Core, link: Link) -> Result<Local> {
+        let moment = core.store.moment(&link.moment_id).await?;
+        let artifact = moment
+            .as_ref()
+            .map_or(&link.artifact_id, |m| &m.artifact_id);
+        let note = match core.store.get_artifact(artifact).await {
+            Ok(a) => Some(Note {
+                own: core.store.is_todo_note(&link.moment_id, &a.id).await?,
+                trashed: a.status == ArtifactStatus::Trashed,
+                in_results: a.in_results(),
+                id: a.id,
+                title: a.title,
+                text: a.text,
+                provenance: a.provenance,
+            }),
+            Err(Error::NotFound) => None,
+            Err(e) => return Err(e),
+        };
+        let held = moment.is_none() && core.store.is_moment_held(&link.moment_id).await?;
+        Ok(Local {
+            link,
+            moment,
+            note,
+            held,
+        })
+    }
+
+    /// Whether engram still has it as it was read.
+    pub async fn is_unchanged(&self, core: &Core) -> Result<bool> {
+        let (account, uid) = (&self.link.account, &self.link.uid);
+        // What is not linked yet has no row.
+        let link = core.store.todo_link(account, uid).await?;
+        let link = link.unwrap_or_else(|| self.link.clone());
+        let now = Local::read(core, link).await?;
+        Ok(now.link.moment_id == self.link.moment_id
+            && now.link.dropped == self.link.dropped
+            && now.moment == self.moment
+            && now.note == self.note
+            && now.held == self.held)
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.moment.as_ref().is_some_and(|m| m.done_at.is_some())
+    }
+
+    /// The note is the to-do's own, so all of its text belongs to the pair.
+    pub fn is_own(&self) -> bool {
+        self.note.as_ref().is_some_and(|n| n.own)
+    }
+
+    /// Whether it can still come back, by an undo, a restore or a reopening, and is then to go out
+    /// again as what it was.
+    pub fn can_come_back(&self) -> bool {
+        self.moment.is_some() || self.held || self.link.removed_moment().is_some()
+    }
+
+    /// The reminder, or the one a person removed.
+    pub fn moment_or_removed(&self) -> Option<Moment> {
+        self.moment.clone().or_else(|| self.link.removed_moment())
+    }
+
+    /// `None` where nothing can be said now.
+    pub fn here(&self, public_url: Option<&str>) -> Option<Here> {
+        let Some(m) = &self.moment else {
+            return match () {
+                () if self.held => None,
+                () if self.link.dropped.is_some() => Some(Here::Removed),
+                // Gone without a person's word.
+                () => Some(Here::Hidden),
+            };
+        };
+        let note = self.note.as_ref()?;
+        if note.trashed {
+            return Some(Here::Removed);
+        }
+        if m.done_at.is_none() && !note.in_results {
+            return Some(Here::Hidden);
+        }
+        let (title, description) = if note.own {
+            self.own_words(note)
+        } else if self.link.edited > 0 {
+            self.shown(m, note, public_url)
+        } else {
+            // Whatever a model called it since, or Nextcloud put in place of the opening.
+            let base = &self.link.base;
+            (base.title.clone(), base.description.clone())
+        };
+        let side = Side {
+            title,
+            description,
+            due: m.effective(),
+            all_day: self.link.base.all_day,
+            done: m.done_at.is_some(),
+        };
+        Some(if side.done {
+            Here::Done(side)
+        } else {
+            Here::Open(side)
+        })
+    }
+
+    /// Title and description of a to-do's note: the base's own words wherever the note says the
+    /// same, since a note cannot hold every title as it was.
+    fn own_words(&self, note: &Note) -> (String, String) {
+        let base = &self.link.base;
+        let as_base = || (base.title.clone(), base.description.clone());
+        if self.link.edited == 0 && note.is_as_written(&self.link) {
+            return as_base();
+        }
+        let (old_title, old_description) =
+            parts_of(&line_ends(&text_of(&base.title, &base.description)));
+        let (first_line, rest) = parts_of(&line_ends(&note.text));
+        // Of the first line and the stored title, the one that moved is the edited one.
+        let title = match note.title.as_deref().map(str::trim) {
+            Some(stored) if first_line == old_title && !stored.is_empty() => stored.to_string(),
+            _ => first_line,
+        };
+        if title == old_title && rest == old_description {
+            return as_base();
+        }
+        // The note took its first line from the description, so there is nothing to keep.
+        if base.title.trim().is_empty() {
+            return (title, rest);
+        }
+        let pick = |new: String, old: &str, base: &String| {
+            if new == old { base.clone() } else { new }
+        };
+        (
+            pick(title, &old_title, &base.title),
+            pick(rest, &old_description, &base.description),
+        )
+    }
+
+    /// A written note as Nextcloud is to show it: its label, and below it the opening where the
+    /// label is a name, and the note's address.
+    fn shown(&self, m: &Moment, note: &Note, public_url: Option<&str>) -> (String, String) {
+        let (name, opening) = named(
+            m.label.as_deref(),
+            note.title.as_deref(),
+            note.provenance,
+            &note.text,
+        );
+        let below = name.is_some().then(|| opening.clone());
+        let parts: Vec<String> = below.into_iter().chain(address(note, public_url)).collect();
+        (
+            line_ends(&name.unwrap_or(opening)),
+            line_ends(&parts.join("\n\n")),
+        )
+    }
+
+    /// What goes to Nextcloud where it has nothing of this yet. `None` without an open reminder on
+    /// a note that can be seen.
+    pub fn fresh(&self, public_url: Option<&str>) -> Option<Side> {
+        let (m, note) = (self.moment.as_ref()?, self.note.as_ref()?);
+        if m.done_at.is_some() || !note.in_results {
+            return None;
+        }
+        let (title, description) = if note.own {
+            parts_of(&line_ends(&note.text))
+        } else {
+            self.shown(m, note, public_url)
+        };
+        Some(Side {
+            title,
+            description,
+            due: m.effective(),
+            all_day: false,
+            done: false,
+        })
+    }
+
+    /// The address that goes into a new entry; a to-do's own note is not worth a way back.
+    pub fn address(&self, public_url: Option<&str>) -> Option<String> {
+        let note = self.note.as_ref().filter(|n| !n.own)?;
+        address(note, public_url)
+    }
+
+    pub fn tz(&self) -> Option<chrono_tz::Tz> {
+        self.moment.as_ref().map(|m| zone(Some(&m.tz)))
+    }
+}
+
+fn address(note: &Note, public_url: Option<&str>) -> Option<String> {
+    let base = public_url?.trim().trim_end_matches('/');
+    (!base.is_empty()).then(|| format!("{base}/ui/artifacts/{}", note.id))
+}
+
+/// A link for a reminder that has none, not stored yet.
+pub(super) fn unstored(account: &str, uid: String, moment_id: &str, artifact_id: &str) -> Link {
+    Link {
+        uid,
+        account: account.into(),
+        moment_id: moment_id.into(),
+        artifact_id: artifact_id.into(),
+        list: String::new(),
+        href: String::new(),
+        etag: None,
+        state: State::New,
+        made_there: false,
+        base: Side::default(),
+        note_text: None,
+        edited: 0,
+        dropped: None,
+        refused: None,
+    }
+}
