@@ -948,7 +948,7 @@ mod tests {
             .unwrap();
         let html = get_body(&app, &cookie, "/ui/settings").await;
         assert!(html.contains("engram-android/0.1 (Pixel 8)"), "{html}");
-        assert!(html.contains("encrypted"), "{html}");
+        assert!(html.contains("· encrypted"), "{html}");
         assert!(!html.contains("plaintext"), "{html}");
 
         core.store
@@ -961,7 +961,7 @@ mod tests {
             .unwrap();
         let html = get_body(&app, &cookie, "/ui/settings").await;
         assert!(html.contains("plaintext"), "{html}");
-        assert!(!html.contains("encrypted"), "{html}");
+        assert!(!html.contains("· encrypted"), "{html}");
     }
 
     #[tokio::test]

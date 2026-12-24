@@ -1,4 +1,5 @@
-{# Every button in here answers with the whole section; the part that moves by itself is `#nc-state`. #}
+{# Every button answers with the whole section; `#nc-live` and `#nc-state` also move by themselves.
+   The buttons have ids so that htmx gives the focus back to the one that was pressed. #}
 <section class="oc-stack" id="nextcloud" aria-labelledby="nextcloud-title" hx-target="this" hx-swap="outerHTML"{% if nc.oob %} hx-swap-oob="true"{% endif %}>
 <h2 class="oc-text-section" id="nextcloud-title">Nextcloud reminders</h2>
 {% if let Some(why) = nc.error %}
@@ -10,21 +11,21 @@
 
 {% if let Some(f) = nc.form %}
 {% if !f.stored %}<p class="muted">Keeps engram's reminders and Nextcloud's to-dos the same</p>{% endif %}
-{% if f.plain_http() %}{% include "_nextcloud_plain.html" %}{% endif %}
 {# `method` and `action` as well: a form sent without them would put the password into the address. #}
 <form class="oc-form" method="post" action="/ui/settings/nextcloud" hx-post="/ui/settings/nextcloud">
   <div class="oc-field"><label for="nc-url">Server address</label>
-    <input class="oc-input" id="nc-url" name="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="cloud.example.org" value="{{ f.url }}" required></div>
+    <input class="oc-input" id="nc-url" name="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="cloud.example.org" value="{{ f.url }}" aria-describedby="nc-url-hint" required>
+    <p class="muted" id="nc-url-hint">With http:// the password travels unencrypted.</p></div>
   <div class="oc-field"><label for="nc-user">User name</label>
     <input class="oc-input" id="nc-user" name="user" autocomplete="off" autocapitalize="off" spellcheck="false" value="{{ f.user }}" required></div>
   <div class="oc-field"><label for="nc-password">App password{% if f.stored %} · kept unless you type a new one{% endif %}</label>
     <input class="oc-input" id="nc-password" name="password" type="password" autocomplete="off"{% if !f.stored %} required{% endif %}></div>
   <div class="oc-form__actions">
     {% if f.stored %}
-    <button class="oc-btn" type="submit">Save account</button>
-    <button class="oc-btn" type="button" hx-get="/ui/settings/nextcloud">Cancel</button>
+    <button class="oc-btn" id="nc-save" type="submit">Save account</button>
+    <button class="oc-btn" id="nc-cancel" type="button" hx-get="/ui/settings/nextcloud">Cancel</button>
     {% else %}
-    <button class="oc-btn" type="submit">Connect</button>
+    <button class="oc-btn" id="nc-save" type="submit">Connect</button>
     {% endif %}
   </div>
 </form>
@@ -32,62 +33,23 @@
 
 {% if let Some(a) = nc.account %}
 <p class="break-long"><span class="mono">{{ a.server }}</span> · {{ a.user }}</p>
-{% if a.plain_http %}{% include "_nextcloud_plain.html" %}{% endif %}
+{% if a.plain_http %}
+<div class="oc-notice oc-notice--warning" role="status">{{ crate::web::icons::icon("triangle-alert", 16) }}<span class="oc-notice__text">This address starts with http://, so the password travels unencrypted.</span></div>
+{% endif %}
 {% if let Some(s) = a.standing %}
-<div class="oc-stack" id="nc-state" hx-get="{{ s.reread }}" hx-trigger="{% if s.once_more %}load delay:2s, {% endif %}sse:todos, sse:resync" hx-target="this" hx-select="#nc-state">
-  {% if s.changed %}<p>The list has changed. Please look again.</p>{% endif %}
-  {% if !s.headline.is_empty() %}
-  {% if s.kind == "success" %}<p>{{ crate::web::ui::status(s.kind, s.headline) }}</p>{% else %}<p>{{ s.headline }}</p>{% endif %}
-  {% endif %}
-  {% if let Some(p) = s.problem %}
-  <div class="oc-notice oc-notice--warning" role="status">{{ crate::web::icons::icon("triangle-alert", 16) }}<span class="oc-notice__text">{{ p }}</span></div>
-  {% endif %}
-  {% if s.held_back %}
-  <p>A list in Nextcloud could not be searched. Until it can be, entries deleted there stay in engram.</p>
-  {% endif %}
-  {% for g in s.groups %}
-  <details{% if g.open() %} open{% endif %}>
-    <summary>{{ g.text }}</summary>
-    <ul>{% for t in g.titles %}<li class="break-long">{{ t }}</li>{% endfor %}</ul>
-  </details>
-  {% endfor %}
-  {% if s.ask == crate::web::nextcloud::Ask::Start %}
-  <form hx-post="/ui/settings/nextcloud/start">
-    <input type="hidden" name="digest" value="{{ s.digest }}">
-    <button class="oc-btn" type="submit">Start</button>
-  </form>
-  {% else if s.ask == crate::web::nextcloud::Ask::DeleteOrKeep || s.ask == crate::web::nextcloud::Ask::Keep %}
-  <div class="oc-row">
-    <form hx-post="/ui/settings/nextcloud/answer">
-      <input type="hidden" name="digest" value="{{ s.digest }}"><input type="hidden" name="answer" value="keep">
-      <button class="oc-btn" type="submit">Keep and restore</button>
-    </form>
-    {% if s.ask == crate::web::nextcloud::Ask::DeleteOrKeep %}
-    <form hx-post="/ui/settings/nextcloud/answer">
-      <input type="hidden" name="digest" value="{{ s.digest }}"><input type="hidden" name="answer" value="delete">
-      <button class="oc-btn oc-btn--danger" type="submit">Delete them</button>
-    </form>
-    {% endif %}
-  </div>
-  {% endif %}
-  {% if !s.unsynced.is_empty() %}
-  <div class="oc-field"><span class="oc-field__label">Not synced</span>
-    {% for u in s.unsynced %}<p class="break-long">{{ u }}</p>{% endfor %}
-  </div>
-  {% endif %}
-</div>
+{% include "_nextcloud_state.html" %}
 {% endif %}
 {% let lists = &a.lists %}
 {% include "_nextcloud_lists.html" %}
 <div class="oc-row">
-  <button class="oc-btn" type="button" hx-post="/ui/settings/nextcloud/test">Test</button>
-  <button class="oc-btn" type="button" hx-get="/ui/settings/nextcloud?change=true">Change</button>
+  <button class="oc-btn" id="nc-test" type="button" hx-post="/ui/settings/nextcloud/test">Test</button>
+  <button class="oc-btn" id="nc-change" type="button" hx-get="/ui/settings/nextcloud?change=true">Change</button>
   {% if a.paused %}
-  <button class="oc-btn" type="button" hx-post="/ui/settings/nextcloud/resume">Resume</button>
+  <button class="oc-btn" id="nc-pause" type="button" hx-post="/ui/settings/nextcloud/resume">Resume</button>
   {% else if a.standing.is_some() %}
-  <button class="oc-btn" type="button" hx-post="/ui/settings/nextcloud/pause">Pause</button>
+  <button class="oc-btn" id="nc-pause" type="button" hx-post="/ui/settings/nextcloud/pause">Pause</button>
   {% endif %}
-  <button class="oc-btn oc-btn--danger" type="button" hx-post="/ui/settings/nextcloud/remove">Remove</button>
+  <button class="oc-btn oc-btn--danger" id="nc-remove" type="button" hx-post="/ui/settings/nextcloud/remove">Remove</button>
 </div>
 {% endif %}
 </section>

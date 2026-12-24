@@ -2,7 +2,8 @@
 //! nobody; the lists are asked for once the section is on screen. The password goes in and never
 //! comes out: nothing here hands an `Account` to a template.
 
-use crate::error::Result;
+use crate::core::Core;
+use crate::error::{Error, Result};
 use crate::tenants::Tenant;
 use crate::todo_sync::client::{Client, List};
 use crate::todo_sync::run::{Answer, Phase, State as Sync, account_stored, answer, state};
@@ -11,13 +12,16 @@ use crate::web::auth_routes::HtmlTemplate;
 use crate::web::settings::points_inward;
 use crate::web::state::AppState;
 use crate::web::tenant::InBrowser;
-use crate::web::ui_error::UiResult;
+use crate::web::ui_error::{UiError, UiResult};
 use askama::Template;
 use axum::Router;
 use axum::extract::{Form, Query, RawForm, State};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
+use sha2::Digest as _;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// More titles than this are folded away.
 const OPEN_TITLES: usize = 10;
@@ -40,12 +44,6 @@ struct AccountForm {
     user: String,
     /// Change, not Connect: a blank password can keep the stored one.
     stored: bool,
-}
-
-impl AccountForm {
-    fn plain_http(&self) -> bool {
-        is_plain(&self.url)
-    }
 }
 
 struct Connected {
@@ -79,11 +77,13 @@ struct ListRow {
 struct Titles {
     text: String,
     titles: Vec<String>,
+    /// Beside a button that deletes them: never folded away.
+    loss: bool,
 }
 
 impl Titles {
-    fn open(&self) -> bool {
-        self.titles.len() <= OPEN_TITLES
+    fn is_long(&self) -> bool {
+        self.titles.len() > OPEN_TITLES
     }
 }
 
@@ -107,10 +107,48 @@ struct Standing {
     ask: Ask,
     digest: String,
     unsynced: Vec<String>,
-    /// Where this is read again when the sync has moved.
-    reread: String,
+    /// The digest an answer was given to, as it goes into an address.
+    seen: Option<String>,
+    /// Of what is shown, so that the same is not swapped in again.
+    mark: String,
     /// The answer may have been carried out before this was on the page to hear of it.
     once_more: bool,
+}
+
+impl Standing {
+    /// To be called last. How it is read again is not part of what is shown.
+    fn seal(&mut self) -> Result<()> {
+        self.mark.clear();
+        let once_more = std::mem::take(&mut self.once_more);
+        let html = StateTemplate { s: self }.render();
+        self.once_more = once_more;
+        let html = html.map_err(|e| Error::Internal(e.to_string()))?;
+        let digest = hex::encode(sha2::Sha256::digest(html.as_bytes()));
+        self.mark = digest.chars().take(16).collect();
+        Ok(())
+    }
+}
+
+/// An answer on its way, so that a second press is not another one.
+struct Pending(Arc<AtomicBool>);
+
+impl Pending {
+    fn claim(core: &Core) -> Option<Pending> {
+        let taken = core.todo_answer.swap(true, Ordering::SeqCst);
+        (!taken).then(|| Pending(core.todo_answer.clone()))
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+#[derive(Template)]
+#[template(path = "_nextcloud_state.html")]
+struct StateTemplate<'a> {
+    s: &'a Standing,
 }
 
 #[derive(Template)]
@@ -191,8 +229,9 @@ fn unsynced_of(s: &Sync) -> Vec<String> {
     lines
 }
 
-/// How the page says it. `busy` while a look or an answer is under way.
-fn standing(s: Sync, now: i64, paused: bool, busy: bool) -> Standing {
+/// How the page says it. `pending` while an answer is still to be carried out; a look under way
+/// takes no button away, since an answer waits for its end.
+fn standing(s: Sync, now: i64, paused: bool, pending: bool) -> Standing {
     let synced = s
         .last_ok
         .map(|t| format!("Synced {}", ago(now.saturating_sub(t))));
@@ -206,7 +245,8 @@ fn standing(s: Sync, now: i64, paused: bool, busy: bool) -> Standing {
         ask: Ask::Nothing,
         unsynced: unsynced_of(&s),
         digest: s.digest,
-        reread: "/ui/settings/nextcloud".into(),
+        seen: None,
+        mark: String::new(),
         once_more: false,
     };
     if paused {
@@ -239,15 +279,16 @@ fn standing(s: Sync, now: i64, paused: bool, busy: bool) -> Standing {
         };
         return out;
     };
-    if busy {
+    if pending {
         out.headline = "Working on it. This can take a few minutes.".into();
         return out;
     }
 
-    let mut group = |text: String, titles: Vec<String>| {
+    let groups = &mut out.groups;
+    let mut group = |loss: bool, text: String, titles: Vec<String>| {
         if !titles.is_empty() {
             let titles = titles.into_iter().map(named).collect();
-            out.groups.push(Titles { text, titles });
+            groups.push(Titles { text, titles, loss });
         }
     };
     let entries = |titles: &[String]| match titles.len() {
@@ -260,14 +301,22 @@ fn standing(s: Sync, now: i64, paused: bool, busy: bool) -> Standing {
     let only_unclear = !gone && !s.unclear.is_empty();
     let mut changes = String::new();
     if s.phase != Phase::Held {
-        group(format!("{todos} for engram"), shown.added_here);
-        group(format!("{reminders} for Nextcloud"), shown.added_there);
+        group(false, format!("{todos} for engram"), shown.added_here);
+        group(
+            false,
+            format!("{reminders} for Nextcloud"),
+            shown.added_there,
+        );
         if !s.changed_here.is_empty() || !s.changed_there.is_empty() {
             let here = count(s.changed_here.len(), "reminder", "reminders");
             let there = count(s.changed_there.len(), "to-do", "to-dos");
             changes = format!(" {here} would change in engram, {there} in Nextcloud.");
-            group(format!("{here} to change in engram"), s.changed_here);
-            group(format!("{there} to change in Nextcloud"), s.changed_there);
+            group(false, format!("{here} to change in engram"), s.changed_here);
+            group(
+                false,
+                format!("{there} to change in Nextcloud"),
+                s.changed_there,
+            );
         }
     }
     // In Preview they go with Start, so it is said what that does.
@@ -282,12 +331,12 @@ fn standing(s: Sync, now: i64, paused: bool, busy: bool) -> Standing {
         ),
     };
     let text = format!("{} {from_nextcloud}", entries(&shown.removed_here));
-    group(text, shown.removed_here);
+    group(true, text, shown.removed_here);
     let text = format!("{} {from_engram}", entries(&shown.removed_there));
-    group(text, shown.removed_there);
+    group(true, text, shown.removed_there);
     if s.phase == Phase::Held {
         let n = count(s.unclear.len(), "entry", "entries");
-        group(format!("{n} could not be checked."), s.unclear);
+        group(true, format!("{n} could not be checked."), s.unclear);
     }
 
     (out.headline, out.ask) = match s.phase {
@@ -297,8 +346,8 @@ fn standing(s: Sync, now: i64, paused: bool, busy: bool) -> Standing {
             ),
             if gone { Ask::DeleteOrKeep } else { Ask::Start },
         ),
-        Phase::Held if only_unclear => (String::new(), Ask::Keep),
-        Phase::Held => (String::new(), Ask::DeleteOrKeep),
+        Phase::Held if only_unclear => ("The sync waits for your answer.".into(), Ask::Keep),
+        Phase::Held => ("The sync waits for your answer.".into(), Ask::DeleteOrKeep),
         _ => (
             format!(
                 "Nothing is written yet. {todos} would be added to engram, {reminders} to Nextcloud.{changes}"
@@ -396,13 +445,15 @@ impl Section {
     async fn of(tenant: &Tenant, account: &Account, lists: Option<Lists>) -> Result<Section> {
         let core = &tenant.core;
         let sync = state(core, account).await?;
-        let lists = lists.unwrap_or(match is_refused(&sync) {
-            true => Lists::Withheld,
-            false => Lists::Unread,
-        });
-        let busy = core.todo_lock.try_lock().is_err();
+        let lists = match lists {
+            _ if account.paused => Lists::Withheld,
+            Some(lists) => lists,
+            None if is_refused(&sync) => Lists::Withheld,
+            None => Lists::Unread,
+        };
+        let pending = core.todo_answer.load(Ordering::SeqCst);
         let standing = (!account.lists.is_empty())
-            .then(|| standing(sync, core.clock.now(), account.paused, busy));
+            .then(|| standing(sync, core.clock.now(), account.paused, pending));
         let plain_http = is_plain(&account.url);
         Ok(Section {
             account: Some(Connected {
@@ -420,14 +471,24 @@ impl Section {
         })
     }
 
-    fn html(self) -> Result<String> {
+    fn standing(&mut self) -> Option<&mut Standing> {
+        self.account.as_mut()?.standing.as_mut()
+    }
+
+    fn html(mut self) -> Result<String> {
+        if let Some(s) = self.standing() {
+            s.seal()?;
+        }
         SectionTemplate { nc: self }
             .render()
-            .map_err(|e| crate::error::Error::Internal(e.to_string()))
+            .map_err(|e| Error::Internal(e.to_string()))
     }
 
     fn page(self) -> Response {
-        HtmlTemplate(SectionTemplate { nc: self }).into_response()
+        match self.html() {
+            Ok(html) => Html(html).into_response(),
+            Err(e) => UiError(e).into_response(),
+        }
     }
 
     /// Swapped in place as well, with what is wrong in it.
@@ -456,11 +517,12 @@ struct Shown {
     change: bool,
     /// The digest an answer was given to.
     seen: Option<String>,
+    /// `Standing::mark` of what the page has.
+    state: Option<String>,
 }
 
-fn reread(seen: &str) -> String {
-    let seen: String = url::form_urlencoded::byte_serialize(seen.as_bytes()).collect();
-    format!("/ui/settings/nextcloud?seen={seen}")
+fn encoded(seen: &str) -> String {
+    url::form_urlencoded::byte_serialize(seen.as_bytes()).collect()
 }
 
 async fn show(_here: InBrowser, tenant: Tenant, Query(q): Query<Shown>) -> UiResult<Response> {
@@ -479,12 +541,18 @@ async fn show(_here: InBrowser, tenant: Tenant, Query(q): Query<Shown>) -> UiRes
         .page());
     }
     let mut nc = section(&tenant).await?;
-    let standing = nc.account.as_mut().and_then(|a| a.standing.as_mut());
-    if let (Some(s), Some(seen)) = (standing, q.seen) {
-        // Still asking, and about something else than was answered.
-        s.changed = s.ask != Ask::Nothing && s.digest != seen;
-        if s.ask == Ask::Nothing {
-            s.reread = reread(&seen);
+    if let Some(s) = nc.standing() {
+        if let Some(seen) = q.seen {
+            // Still asking, and about something else than was answered.
+            s.changed = s.ask != Ask::Nothing && s.digest != seen;
+            if s.changed || s.ask == Ask::Nothing {
+                s.seen = Some(encoded(&seen));
+            }
+        }
+        s.seal()?;
+        // Swapping the same in would take the focus out of it and close what was opened.
+        if q.state.as_deref() == Some(s.mark.as_str()) {
+            return Ok(StatusCode::NO_CONTENT.into_response());
         }
     }
     Ok(nc.page())
@@ -494,7 +562,8 @@ async fn show_lists(_here: InBrowser, tenant: Tenant) -> UiResult<Response> {
     let Some(account) = stored(&tenant).await? else {
         return Ok(().into_response());
     };
-    let lists = match is_refused(&state(&tenant.core, &account).await?) {
+    let withheld = account.paused || is_refused(&state(&tenant.core, &account).await?);
+    let lists = match withheld {
         true => Lists::Withheld,
         false => match ask_lists(&account).await {
             Ok(lists) => rows(lists, &account.lists, &account.target),
@@ -565,17 +634,32 @@ async fn connect(
     connect_to(&app, &tenant, account, again(&url)).await
 }
 
-/// Stores an account that answered. Its address has been checked.
+/// Stores an account that answered. Its address has been checked. What was done to the stored one
+/// in the meantime stays done.
 async fn connect_to(
     app: &AppState,
     tenant: &Tenant,
     account: Account,
     again: Section,
 ) -> UiResult<Response> {
+    let key = |a: &Option<Account>| a.as_ref().map(Account::key);
+    let before = key(&stored(tenant).await?);
     let lists = match ask_lists(&account).await {
-        Ok(lists) => rows(lists, &account.lists, &account.target),
+        Ok(lists) => lists,
         Err(e) => return Ok(again.refused(e.to_string())),
     };
+    let now = stored(tenant).await?;
+    if key(&now) != before {
+        return Ok(section(tenant).await?.page());
+    }
+    let account = match now {
+        Some(now) if now.key() == account.key() => Account {
+            password: account.password,
+            ..now
+        },
+        _ => account,
+    };
+    let lists = rows(lists, &account.lists, &account.target);
     store(app, tenant, &account).await?;
     Ok(Section::of(tenant, &account, Some(lists)).await?.page())
 }
@@ -587,8 +671,8 @@ async fn choose_lists(
     tenant: Tenant,
     RawForm(body): RawForm,
 ) -> UiResult<Response> {
-    let Some(asked) = stored(&tenant).await? else {
-        return Ok(Section::unconnected().page());
+    let Some(asked) = stored(&tenant).await?.filter(|a| !a.paused) else {
+        return Ok(section(&tenant).await?.page());
     };
     let (mut ticked, mut target) = (Vec::new(), String::new());
     for (name, value) in url::form_urlencoded::parse(&body) {
@@ -655,7 +739,7 @@ async fn delete_or_keep(
     let word = match f.answer.as_str() {
         "delete" => Answer::DeleteThem,
         "keep" => Answer::KeepAndRestore,
-        _ => return Err(crate::error::Error::Validation("answer: delete or keep".into()).into()),
+        _ => return Err(Error::Validation("answer: delete or keep".into()).into()),
     };
     answered(app, here, tenant, word, f.digest).await
 }
@@ -673,10 +757,10 @@ async fn answered(
         return Ok(Section::unconnected().page());
     };
     let mut nc = Section::of(&tenant, &account, None).await?;
-    let standing = nc.account.as_mut().and_then(|a| a.standing.as_mut());
-    let Some(s) = standing.filter(|s| s.ask != Ask::Nothing) else {
+    let Some(s) = nc.standing().filter(|s| s.ask != Ask::Nothing) else {
         return Ok(nc.page());
     };
+    s.seen = Some(encoded(&seen));
     if s.digest != seen {
         s.changed = true;
         return Ok(nc.page());
@@ -685,14 +769,17 @@ async fn answered(
     s.ask = Ask::Nothing;
     s.groups.clear();
     s.problem = None;
-    s.reread = reread(&seen);
     s.once_more = true;
+    let Some(pending) = Pending::claim(&tenant.core) else {
+        return Ok(nc.page());
+    };
     let core = tenant.core.clone();
     tokio::spawn(async move {
         let public_url = app.config.server.public_url.as_deref();
         if let Err(e) = answer(&core, &account, public_url, word, &seen).await {
             tracing::warn!(error = %e, "an answer to the to-do sync was not carried out");
         }
+        drop(pending);
         // Also where it changed nothing: the page waits to hear.
         core.live.send(crate::web::live::LiveEvent::Todos);
     });
@@ -758,7 +845,7 @@ async fn remove(_here: InBrowser, tenant: Tenant) -> UiResult<Response> {
         &format!("Removed '{server}'"),
         "/ui/settings/nextcloud/undo-remove",
     );
-    Ok(axum::response::Html(format!("{html}{undo}")).into_response())
+    Ok(Html(format!("{html}{undo}")).into_response())
 }
 
 async fn undo_remove(
@@ -798,7 +885,6 @@ pub(crate) fn routes() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::Core;
     use crate::core::test_support::test_core;
     use crate::todo_sync::fake::{FakeCalDav, PASSWORD, USER};
     use crate::todo_sync::run::{Shown as Found, once};
@@ -941,7 +1027,6 @@ mod tests {
             "read only",
             "New reminders go to",
             "Pause",
-            "unencrypted",
         ] {
             assert!(!page.contains(not), "{not}: {page}");
         }
@@ -1021,38 +1106,51 @@ mod tests {
     #[tokio::test]
     async fn the_password_is_never_rendered() {
         let w = world().await;
-        let mut seen = vec![w.connect().await];
-        seen.push(w.choose(&["tasks"], "tasks").await.1);
+        let account = "anna@example.org";
+        let mut seen = vec![("connect", w.connect().await, "Save lists")];
+        let html = w.choose(&["tasks"], "tasks").await.1;
+        seen.push(("lists", html, "Reading both sides"));
         w.look().await;
-        for path in ["", "?change=true", "/lists"] {
-            seen.push(w.get(path).await);
-        }
-        for path in [
-            "/test",
-            "/start",
-            "/pause",
-            "/resume",
-            "/remove",
-            "/undo-remove",
+        for (path, part) in [
+            ("", ">Start<"),
+            ("?change=true", "nc-password"),
+            ("/lists", "nc-target"),
         ] {
-            seen.push(w.post(path, &[]).await.1);
+            seen.push((path, w.get(path).await, part));
+        }
+        let digest = w.sync().await.digest;
+        for (path, part) in [
+            ("/test", "Nextcloud answered"),
+            ("/start", "Working on it"),
+            ("/pause", "Paused."),
+            ("/resume", ">Pause<"),
+            ("/remove", "undo-remove"),
+            ("/undo-remove", account),
+        ] {
+            if path == "/start" {
+                w.look().await;
+            }
+            seen.push((path, w.post(path, &[("digest", &digest)]).await.1, part));
         }
         let typed = [
             ("url", "http://192.0.2.1:bad"),
             ("user", USER),
             ("password", PASSWORD),
         ];
-        seen.push(w.post("", &typed).await.1);
-        let in_url = format!("https://{USER}:{PASSWORD}@cloud.example.org/?t={PASSWORD}");
-        let in_url = in_url.replacen('@', "%40", 1);
-        seen.push(w.post("", &[("url", &in_url), ("user", USER)]).await.1);
-        seen.push(get_body(&w.app, &w.cookie, "/ui/settings").await);
-        for html in seen {
-            assert!(
-                html.contains("ex"),
-                "an empty answer proves nothing: {html}"
-            );
-            assert!(!html.contains(PASSWORD), "{html}");
+        seen.push((
+            "bad address",
+            w.post("", &typed).await.1,
+            "Enter the server address",
+        ));
+        let in_url = format!("https://anna:{PASSWORD}@cloud.example.org/?t={PASSWORD}");
+        let html = w.post("", &[("url", &in_url), ("user", USER)]).await.1;
+        assert!(html.contains("https://cloud.example.org"), "{html}");
+        seen.push(("in the address", html, "Enter the app password"));
+        let page = get_body(&w.app, &w.cookie, "/ui/settings").await;
+        seen.push(("the page", page, account));
+        for (what, html, part) in seen {
+            assert!(html.contains(part), "{what} lacks {part}: {html}");
+            assert!(!html.contains(PASSWORD), "{what}: {html}");
         }
         assert_eq!(w.stored().await.unwrap().password, PASSWORD);
     }
@@ -1152,18 +1250,11 @@ mod tests {
     #[tokio::test]
     async fn an_unencrypted_address_is_said_to_be_one() {
         let w = world().await;
+        let hint = "With http:// the password travels unencrypted.";
         let warning = "so the password travels unencrypted";
+        assert!(w.get("").await.contains(hint), "before anything is sent");
         assert!(w.connect().await.contains(warning));
-        assert!(w.get("?change=true").await.contains(warning));
-        w.post("/remove", &[]).await;
-        let (_, html) = w
-            .post("", &[("url", "HTTP://10.0.0.9"), ("user", USER)])
-            .await;
-        assert!(html.contains(warning), "{html}");
-        let (_, html) = w
-            .post("", &[("url", "https://10.0.0.9"), ("user", USER)])
-            .await;
-        assert!(!html.contains(warning), "{html}");
+        assert!(w.get("?change=true").await.contains(hint));
     }
 
     #[tokio::test]
@@ -1436,6 +1527,185 @@ mod tests {
         assert!(html.contains("Synced less than a minute ago"), "{html}");
         assert!(!html.contains("The list has changed"), "{html}");
         assert_eq!(w.core.store.calendar_rows(i64::MAX).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_answer_given_during_a_look_is_carried_out_after_it_and_once() {
+        let w = world().await;
+        put(&w.nc, "u1", "Buy ink", "");
+        w.connect().await;
+        w.choose(&["tasks"], "tasks").await;
+        w.look().await;
+        let digest = w.sync().await.digest;
+        let look = w.core.todo_lock.lock().await;
+        assert!(
+            w.get("").await.contains(">Start<"),
+            "a look takes no button away"
+        );
+        let mut live = w.core.live.subscribe();
+        for _ in 0..2 {
+            let (_, html) = w.post("/start", &[("digest", &digest)]).await;
+            assert!(html.contains("Working on it"), "{html}");
+        }
+        let html = w.get("").await;
+        assert!(
+            html.contains("Working on it"),
+            "it is still to come: {html}"
+        );
+        assert!(!html.contains(">Start<"), "{html}");
+        assert_eq!(w.sync().await.phase, Phase::Preview);
+        drop(look);
+        w.until(Phase::Running).await;
+        while w.sync().await.last_ok.is_none() {
+            live.recv().await.unwrap();
+        }
+        assert_eq!(w.core.store.calendar_rows(i64::MAX).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_state_the_page_has_already_is_not_sent_again() {
+        let w = world().await;
+        put(&w.nc, "u1", "Buy ink", "");
+        w.connect().await;
+        w.choose(&["tasks"], "tasks").await;
+        w.look().await;
+        let reread = |html: &str| {
+            let at = html.split(r#"id="nc-state" hx-get=""#).nth(1).unwrap();
+            let uri = at.split('"').next().unwrap();
+            uri.replace("&#38;", "&")
+                .strip_prefix(URI)
+                .unwrap()
+                .to_string()
+        };
+        let again = reread(&w.get("").await);
+        let ask = async |path: &str| {
+            let r = Request::builder()
+                .uri(format!("{URI}{path}"))
+                .header("cookie", &w.cookie);
+            let sent = w.app.clone().oneshot(r.body(Body::empty()).unwrap());
+            sent.await.unwrap().status()
+        };
+        assert_eq!(ask(&again).await, StatusCode::NO_CONTENT);
+        w.look().await;
+        assert_eq!(ask(&again).await, StatusCode::NO_CONTENT, "nothing new");
+        put(&w.nc, "u2", "Buy paper", "");
+        w.look().await;
+        let html = w.get(&again).await;
+        assert!(html.contains("Buy paper"), "{html}");
+        assert_eq!(ask(&reread(&html)).await, StatusCode::NO_CONTENT);
+    }
+
+    #[test]
+    fn every_button_keeps_its_id_and_what_changes_is_announced() {
+        let mut found = Found::default();
+        found.removed_here = titles(1, "Bill");
+        let mut held = sync_in(Phase::Held);
+        held.shown = Some(found);
+        let mut preview = sync_in(Phase::Preview);
+        preview.shown = Some(Found::default());
+        let form = |stored| {
+            let form = Some(AccountForm {
+                stored,
+                ..AccountForm::default()
+            });
+            let nc = Section {
+                form,
+                ..Section::default()
+            };
+            nc.html().unwrap()
+        };
+        let running = || sync_in(Phase::Running);
+        for html in [
+            said(held, false, false),
+            said(preview, false, false),
+            said(running(), false, false),
+            said(running(), true, false),
+            form(false),
+            form(true),
+        ] {
+            let buttons = html.split("<button ").skip(1);
+            for b in buttons {
+                let tag = b.split('>').next().unwrap();
+                assert!(tag.contains(r#"id="nc-"#), "{tag}");
+            }
+        }
+        let html = said(running(), false, false);
+        let live = html.split(r#"<div id="nc-live" aria-live="polite""#).nth(1);
+        let live = live.expect("a region of its own").split("</div>").next();
+        assert!(
+            live.unwrap().contains("The first sync is under way."),
+            "{html}"
+        );
+        assert!(
+            html.contains(r##"hx-select-oob="#nc-live:innerHTML""##),
+            "{html}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_paused_account_asks_nextcloud_for_no_lists() {
+        let w = world().await;
+        w.connect().await;
+        w.choose(&["tasks"], "tasks").await;
+        w.post("/pause", &[]).await;
+        let asked = w.nc.requests();
+        let html = w.get("").await;
+        assert!(
+            html.contains("Paused.") && !html.contains("Reading the lists"),
+            "{html}"
+        );
+        w.get("/lists").await;
+        w.choose(&["shopping"], "shopping").await;
+        assert_eq!(w.nc.requests(), asked);
+        assert_eq!(w.stored().await.unwrap().target, w.nc.list_href("tasks"));
+    }
+
+    #[tokio::test]
+    async fn connecting_undoes_nothing_that_was_done_meanwhile() {
+        let w = world().await;
+        w.connect().await;
+        w.choose(&["tasks"], "tasks").await;
+        let account = w.stored().await.unwrap();
+        for meanwhile in [
+            Some(Account {
+                paused: true,
+                target: w.nc.list_href("shopping"),
+                lists: vec![w.nc.list_href("shopping")],
+                ..account.clone()
+            }),
+            None,
+        ] {
+            let (control, subject) = (w.core.store.control.clone(), w.core.store.subject.clone());
+            let then = meanwhile.clone();
+            w.nc.before_request(1, move |_| async move {
+                control
+                    .set_nextcloud(&subject, then.as_ref())
+                    .await
+                    .unwrap();
+            });
+            let (tenant, again) = (w.tenant().await, Section::unconnected());
+            let res = connect_to(&w.state, &tenant, account.clone(), again).await;
+            assert_eq!(res.unwrap().status(), StatusCode::OK);
+            assert_eq!(w.stored().await, meanwhile);
+        }
+    }
+
+    #[test]
+    fn what_would_be_deleted_is_never_folded_away() {
+        for phase in [Phase::Held, Phase::Review, Phase::Preview] {
+            let mut found = Found::default();
+            found.removed_here = titles(40, "Bill");
+            found.removed_there = titles(40, "Visit");
+            let mut s = sync_in(phase);
+            s.shown = Some(found);
+            s.unclear = titles(40, "Parcel");
+            let html = said(s, false, false);
+            assert!(
+                html.contains("Bill 40") && html.contains("Visit 40"),
+                "{html}"
+            );
+            assert!(!html.contains("<details"), "{html}");
+        }
     }
 
     #[tokio::test]
