@@ -5,6 +5,13 @@ use super::Side;
 use super::ical::Change;
 
 /// The reminder as engram has it now.
+///
+/// engram cannot tell a whole day from 09:00: `all_day` is not read, a moved due is a timed one.
+/// A hidden note keeps only its done mark in step.
+///
+/// For a written note ([`PairRules::made_there`] false) the description is not engram's text but
+/// what Nextcloud last had: the caller passes `base.description`, and the note's current opening
+/// only when a person edited the note since the pair was last compared.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Here {
     Open(Side),
@@ -29,6 +36,8 @@ pub enum There {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PairRules {
     /// The note was made from the to-do, so it holds the whole description and not an opening.
+    /// Where not, Nextcloud's description is never written here; `base.description` only follows
+    /// it, so that a later edit in engram can be told apart and sent (see [`Here`]).
     pub made_there: bool,
 }
 
@@ -64,32 +73,36 @@ pub fn merge(base: &Side, here: &Here, there: &There, rules: PairRules) -> Verdi
     };
     match here {
         Here::Open(h) | Here::Done(h) => compare(base, h, t, rules),
-        Here::Hidden if t.done && !base.done => Verdict::Write {
+        Here::Hidden if t.done != base.done => Verdict::Write {
             here: Change {
-                done: Some(true),
+                done: Some(t.done),
                 ..Change::default()
             },
             there: Change::default(),
             base: Side {
-                done: true,
+                done: t.done,
                 ..base.clone()
             },
         },
         Here::Hidden => Verdict::Same,
         // Ticked there and removed here: both have ended.
         Here::Removed if t.done => Verdict::Forget,
-        Here::Removed if t == base => Verdict::RemoveThere,
-        Here::Removed => come_back(base, t, rules),
+        Here::Removed if unchanged(base, t, rules) => Verdict::RemoveThere,
+        Here::Removed => come_back(t, rules),
     }
 }
 
-/// Removed here but changed there: Nextcloud's side counts.
-fn come_back(base: &Side, t: &Side, rules: PairRules) -> Verdict {
-    let mut new = t.clone();
-    // The note returns with its own text, which stays the one to compare against.
+/// Whether Nextcloud changed nothing that engram takes over.
+fn unchanged(base: &Side, t: &Side, rules: PairRules) -> bool {
+    let mut seen = t.clone();
     if !rules.made_there {
-        new.description.clone_from(&base.description);
+        seen.description.clone_from(&base.description);
     }
+    seen == *base
+}
+
+/// Removed here but changed there: Nextcloud's side counts.
+fn come_back(t: &Side, rules: PairRules) -> Verdict {
     Verdict::Write {
         here: Change {
             title: Some(t.title.clone()),
@@ -98,7 +111,7 @@ fn come_back(base: &Side, t: &Side, rules: PairRules) -> Verdict {
             done: Some(t.done),
         },
         there: Change::default(),
-        base: new,
+        base: t.clone(),
     }
 }
 
@@ -122,19 +135,14 @@ fn compare(base: &Side, h: &Side, t: &Side, rules: PairRules) -> Verdict {
     let (due, all_day) = if (t.due, t.all_day) != (base.due, base.all_day) {
         (t.due, t.all_day)
     } else if h.due != base.due {
-        (h.due, h.all_day)
+        (h.due, false)
     } else {
         (base.due, base.all_day)
     };
     // Done beats open by itself: a flag that changed on both sides changed to the same value.
     let new = Side {
         title: pick(&base.title, &h.title, &t.title),
-        description: if rules.made_there {
-            pick(&base.description, &h.description, &t.description)
-        } else {
-            // Nextcloud saw an opening only: its edits are not taken, engram's are sent.
-            h.description.clone()
-        },
+        description: pick(&base.description, &h.description, &t.description),
         due,
         all_day,
         done: pick(&base.done, &h.done, &t.done),
@@ -145,13 +153,10 @@ fn compare(base: &Side, h: &Side, t: &Side, rules: PairRules) -> Verdict {
         due: differing(&now.due, &new.due),
         done: differing(&now.done, &new.done),
     };
-    let (mut here, mut there) = (change(h), change(t));
+    let (mut here, there) = (change(h), change(t));
+    // Nextcloud saw an opening only, so its text never replaces the note's.
     if !rules.made_there {
         here.description = None;
-        // Edited on both sides: each keeps its own.
-        if h.description == base.description || t.description != base.description {
-            there.description = None;
-        }
     }
     if here == Change::default() && there == Change::default() && new == *base {
         return Verdict::Same;
@@ -394,14 +399,31 @@ mod tests {
 
     #[test]
     fn a_written_note_comes_back_without_taking_the_description() {
-        let t = with(|s| s.description = "edited there".into());
+        let t = with(|s| {
+            s.title = "feed the cat".into();
+            s.description = "edited there".into();
+        });
         let back = Change {
             description: None,
-            ..all(&base())
+            ..all(&t)
         };
         assert_eq!(
             merge(&base(), &Here::Removed, &there(&t), WRITTEN),
-            write(back, none(), base())
+            write(back, none(), t.clone())
+        );
+        // Removed again, with nothing new there.
+        assert_eq!(
+            merge(&t, &Here::Removed, &there(&t), WRITTEN),
+            Verdict::RemoveThere
+        );
+    }
+
+    #[test]
+    fn a_description_edited_there_does_not_keep_a_written_note_from_being_removed() {
+        let t = with(|s| s.description = "edited there".into());
+        assert_eq!(
+            merge(&base(), &Here::Removed, &there(&t), WRITTEN),
+            Verdict::RemoveThere
         );
     }
 
@@ -473,13 +495,81 @@ mod tests {
         let t = with(|s| s.description = "edited there".into());
         assert_eq!(
             merge(&base(), &here(&base()), &there(&t), WRITTEN),
-            Verdict::Same
+            write(none(), none(), t.clone())
         );
-        // Edited on both: each keeps its own, and engram's is not sent out later.
+        // Edited on both: Nextcloud's stays.
         let h = with(|s| s.description = "edited here".into());
         assert_eq!(
             merge(&base(), &here(&h), &there(&t), WRITTEN),
-            write(none(), none(), h)
+            write(none(), none(), t)
+        );
+    }
+
+    #[test]
+    fn a_written_notes_edit_is_sent_after_an_edit_there() {
+        let t = with(|s| s.description = "edited there".into());
+        let h = with(|s| s.description = "edited here".into());
+        assert_eq!(
+            merge(&t, &here(&h), &there(&t), WRITTEN),
+            write(
+                none(),
+                Change {
+                    description: Some("edited here".into()),
+                    ..none()
+                },
+                h
+            )
+        );
+    }
+
+    #[test]
+    fn two_moves_here_both_arrive_for_an_all_day_todo() {
+        let mut base = with(|s| s.all_day = true);
+        let mut t = base.clone();
+        for due in [NINE + 60, NINE + 120] {
+            // Whatever the caller passes for all_day, a due moved here is a timed one.
+            let h = Side {
+                due: Some(due),
+                all_day: true,
+                ..base.clone()
+            };
+            let moved = Change {
+                due: Some(Some(due)),
+                ..none()
+            };
+            t = Side {
+                due: Some(due),
+                all_day: false,
+                ..t
+            };
+            assert_eq!(
+                merge(
+                    &base,
+                    &here(&h),
+                    &there(&Side {
+                        due: base.due,
+                        all_day: base.all_day,
+                        ..t.clone()
+                    }),
+                    MADE
+                ),
+                write(none(), moved, t.clone())
+            );
+            base = t.clone();
+            assert_eq!(merge(&base, &here(&base), &there(&t), MADE), Verdict::Same);
+        }
+    }
+
+    #[test]
+    fn a_reopen_reaches_a_hidden_note() {
+        let ticked = with(|s| s.done = true);
+        let reopen = Change {
+            done: Some(false),
+            ..none()
+        };
+        assert_eq!(
+            merge(&ticked, &Here::Hidden, &there(&base()), MADE),
+            write(reopen, none(), base())
         );
     }
 
@@ -567,19 +657,23 @@ mod tests {
                                 let (There::Open(ts) | There::Done(ts)) = t else {
                                     panic!("a write without a to-do: {case}");
                                 };
+                                // As `ical::edit`: a written due reads back as a timed one.
                                 let t2 = there(&Side {
-                                    all_day: if ct.due.is_some() {
-                                        base.all_day
-                                    } else {
-                                        ts.all_day
-                                    },
+                                    all_day: ts.all_day && ct.due.is_none(),
                                     ..apply(ts.clone(), &ct)
                                 });
+                                let now = |s: &Side| {
+                                    let mut s = apply(s.clone(), &ch);
+                                    // A written note's edit counts for one pass only.
+                                    if !rules.made_there {
+                                        s.description.clone_from(&base.description);
+                                    }
+                                    here(&s)
+                                };
                                 let h2 = match h {
                                     Here::Hidden => Here::Hidden,
-                                    Here::Open(s) | Here::Done(s) => here(&apply(s.clone(), &ch)),
-                                    // The note comes back with its own text.
-                                    Here::Removed => here(&apply(b.clone(), &ch)),
+                                    Here::Open(s) | Here::Done(s) => now(s),
+                                    Here::Removed => now(b),
                                 };
                                 assert_eq!(merge(&base, &h2, &t2, rules), Verdict::Same, "{case}");
                             }
