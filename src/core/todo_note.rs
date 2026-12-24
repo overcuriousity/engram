@@ -1073,6 +1073,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reopening_a_buried_note_closes_its_burial_too() {
+        use crate::store::actions::{Job, Kind, NewAction};
+        let mut core = test_core().await;
+        let (l, _, _) = finished_and_hidden(&mut core).await;
+        let burial = NewAction {
+            job: Job::Reap,
+            kind: Kind::Reap,
+            subject_id: l.artifact_id.clone(),
+            survivor_id: None,
+            detail: None,
+            evidence: serde_json::json!({}),
+            pair_score: None,
+        };
+        core.store.record_action(&burial).await.unwrap();
+        core.uncomplete_moment(&l.moment_id).await.unwrap();
+        for kind in [Kind::Reap, Kind::Supersede] {
+            let open = core.store.open_action_on(&l.artifact_id, kind).await;
+            assert!(open.unwrap().is_none(), "{}", kind.as_str());
+        }
+    }
+
+    #[tokio::test]
     async fn a_reopened_todo_in_trash_stays_there() {
         let mut core = test_core().await;
         let (l, _, _) = finished_and_hidden(&mut core).await;

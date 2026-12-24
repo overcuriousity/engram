@@ -698,29 +698,29 @@ impl crate::core::Core {
         use crate::store::actions::{Kind, UndoneBy};
         use crate::store::artifacts::ArtifactStatus;
         let note = self.store.get_artifact(artifact_id).await?;
-        let kind = match note.status {
+        match note.status {
             ArtifactStatus::Trashed => return Ok(()),
-            _ if note.superseded_by.is_some() => Kind::Supersede,
+            _ if note.superseded_by.is_some() => {}
             ArtifactStatus::Deprecated
                 if self
                     .store
                     .open_action_on(artifact_id, Kind::Discard)
                     .await?
-                    .is_some() =>
-            {
-                Kind::Discard
-            }
+                    .is_some() => {}
             _ => return Ok(()),
-        };
+        }
         self.reactivate(artifact_id).await?;
-        self.store
-            .undo_action_on(
-                artifact_id,
-                kind,
-                UndoneBy::Evidence,
-                "its reminder was opened again",
-            )
-            .await?;
+        // It may have been buried since, too.
+        for kind in [Kind::Discard, Kind::Reap, Kind::Supersede] {
+            self.store
+                .undo_action_on(
+                    artifact_id,
+                    kind,
+                    UndoneBy::Evidence,
+                    "its reminder was opened again",
+                )
+                .await?;
+        }
         Ok(())
     }
 

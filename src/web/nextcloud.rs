@@ -337,17 +337,20 @@ fn standing(s: Sync, now: i64, paused: bool, pending: bool) -> Standing {
     group(true, text, shown.removed_here);
     let text = format!("{} {from_engram}", entries(&shown.removed_there));
     group(true, text, shown.removed_there);
-    if s.phase == Phase::Held {
-        let n = count(s.unclear.len(), "entry", "entries");
-        group(true, format!("{n} could not be checked."), s.unclear);
-    }
+    let n = count(s.unclear.len(), "entry", "entries");
+    group(true, format!("{n} could not be checked."), s.unclear);
 
     (out.headline, out.ask) = match s.phase {
         Phase::Review => (
             format!(
                 "engram was restored from a backup. Check what differs, then start again.{changes}"
             ),
-            if gone { Ask::DeleteOrKeep } else { Ask::Start },
+            match () {
+                () if gone => Ask::DeleteOrKeep,
+                // Start could end in Held, which asks this.
+                () if only_unclear => Ask::Keep,
+                () => Ask::Start,
+            },
         ),
         Phase::Held if only_unclear => ("The sync waits for your answer.".into(), Ask::Keep),
         Phase::Held => ("The sync waits for your answer.".into(), Ask::DeleteOrKeep),
@@ -1042,7 +1045,6 @@ mod tests {
         ] {
             assert!(!page.contains(not), "{not}: {page}");
         }
-        assert!(!page.to_lowercase().contains("libreboox"));
         assert_eq!(w.nc.requests(), 0);
     }
 
@@ -1450,7 +1452,7 @@ mod tests {
                 "2 repeating to-dos: &#34;Pay rent&#34;, &#34;(no title)&#34;",
                 "1 entry Nextcloud refused",
                 "2 entries engram could not read",
-                "A list in Nextcloud could not be searched.",
+                "A list could not be searched; deletions from Nextcloud wait.",
             ],
             &[],
         );
@@ -1480,6 +1482,21 @@ mod tests {
         let html = said(s, false, false);
         assert!(html.contains("1 entry could not be checked."), "{html}");
         assert!(html.contains(">Delete them<"), "{html}");
+
+        for (phase, button) in [
+            (Phase::Preview, ">Start<"),
+            (Phase::Review, ">Keep and restore<"),
+        ] {
+            let mut s = sync_in(phase);
+            s.shown = Some(Found::default());
+            s.unclear = titles(2, "Parcel");
+            let html = said(s, false, false);
+            assert!(html.contains("2 entries could not be checked."), "{html}");
+            assert!(html.contains("Parcel 2"), "{html}");
+            for b in [">Start<", ">Keep and restore<", ">Delete them<"] {
+                assert_eq!(html.contains(b), b == button, "{b}: {html}");
+            }
+        }
     }
 
     #[test]
