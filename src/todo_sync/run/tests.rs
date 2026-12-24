@@ -84,6 +84,12 @@ async fn remind(core: &Core, title: &str) -> String {
     artifact_id
 }
 
+async fn start(core: &Core, account: &Account) -> Result<()> {
+    once(core, account, None).await?;
+    let digest = state(core, account).await?.digest;
+    answer(core, account, None, Answer::Start, &digest).await
+}
+
 /// The names of the open reminders.
 async fn open_in(core: &Core) -> Vec<String> {
     let rows = core.store.calendar_rows(i64::MAX).await.unwrap();
@@ -113,9 +119,35 @@ impl World {
         once(&self.core, &self.account().await, None).await.unwrap();
     }
 
+    /// As the page does it: what is answered was shown before.
     async fn answer(&self, a: Answer) {
+        let waits = matches!(
+            self.phase().await,
+            Phase::Preview | Phase::Held | Phase::Review
+        );
+        if waits && self.state().await.shown.is_none() {
+            self.once().await;
+        }
+        self.answer_to(a, &self.state().await.digest).await;
+    }
+
+    async fn answer_to(&self, a: Answer, digest: &str) {
         let account = self.account().await;
-        answer(&self.core, &account, None, a).await.unwrap();
+        answer(&self.core, &account, None, a, digest).await.unwrap();
+    }
+
+    /// The list `other` is there, not ticked, and cannot be searched, so nobody can say whether a
+    /// missing to-do was moved to it.
+    fn hide_other(&self) {
+        let href = self.nc.add_list("other", "Other");
+        self.nc.refuse(&href, 500);
+    }
+
+    /// How many requests one look takes.
+    async fn requests_of_a_look(&self) -> usize {
+        let before = self.nc.requests();
+        self.once().await;
+        self.nc.requests() - before
     }
 
     async fn state(&self) -> State {
@@ -406,8 +438,9 @@ async fn an_answer_stopped_anywhere_is_kept_to_or_asked_for_again() {
                 w.delete(6, in_engram).await;
                 w.once().await;
                 let account = w.account().await;
+                let digest = w.state().await.digest;
                 let mut left = turns;
-                let mut work = Box::pin(answer(&w.core, &account, None, a));
+                let mut work = Box::pin(answer(&w.core, &account, None, a, &digest));
                 let whole = std::future::poll_fn(|cx| {
                     if work.as_mut().poll(cx).is_ready() {
                         return Poll::Ready(true);
@@ -570,13 +603,20 @@ async fn a_refused_password_keeps_a_phase_that_waits() {
     }
 }
 
-/// The page stores the new password while a pass still asks with the old one.
+/// The page stores a new password while a pass still asks with the old one.
 #[tokio::test]
 async fn an_answer_to_an_old_password_does_not_stop_the_new_one() {
     let w = running(1).await;
-    let mut old = w.account().await;
-    old.password = "wrong".into();
-    once(&w.core, &old, None).await.unwrap();
+    let mut new = w.account().await;
+    new.password = "another".into();
+    let core = w.core.clone();
+    w.nc.before_request(1, |nc| async move {
+        let store = &core.store;
+        let set = store.control.set_nextcloud(&store.subject, Some(&new));
+        set.await.unwrap();
+        nc.fail_next(401);
+    });
+    w.once().await;
     let state = w.state().await;
     assert_eq!((state.phase, state.problem), (Phase::Running, None));
 }
@@ -648,7 +688,7 @@ async fn a_paused_account_is_not_contacted() {
         .unwrap();
     every_account(&tenants).await;
     once(&t.core, &account, None).await.unwrap();
-    answer(&t.core, &account, None, Answer::Start)
+    answer(&t.core, &account, None, Answer::Start, "")
         .await
         .unwrap();
     assert_eq!(nc.requests(), 0);
@@ -727,7 +767,7 @@ async fn start_does_not_pass_the_brake() {
     account.lists.push(w.nc.add_list("more", "More"));
     w.store_account(&account).await;
     w.delete(6, false).await;
-    w.answer(Answer::Start).await;
+    w.answer_to(Answer::Start, "").await;
     assert_eq!(w.phase().await, Phase::Preview, "these were not shown yet");
     w.answer(Answer::Start).await;
     assert_eq!((w.phase().await, w.open().await), (Phase::Held, 8));
@@ -837,7 +877,10 @@ async fn a_removed_password_is_erased() {
             .await
             .unwrap()
     };
-    every_account(&tenants).await;
+    control
+        .purge_removed_nextcloud(crate::store::now())
+        .await
+        .unwrap();
     assert!(stored().await.contains(PASSWORD), "it can still be undone");
     sqlx::query!(
         "UPDATE users SET nextcloud = json_set(nextcloud, '$.removed_at',
@@ -879,15 +922,11 @@ async fn two_users_do_not_mix() {
             .unwrap();
         servers.push((nc, account));
     }
-    answer(&a.core, &servers[0].1, None, Answer::Start)
-        .await
-        .unwrap();
+    start(&a.core, &servers[0].1).await.unwrap();
     every_account(&tenants).await;
     assert_eq!(open_in(&a.core).await, ["Apples", "Apples, mine"]);
     assert_eq!(open_in(&b.core).await, ["Bread, mine"], "not started");
-    answer(&b.core, &servers[1].1, None, Answer::Start)
-        .await
-        .unwrap();
+    start(&b.core, &servers[1].1).await.unwrap();
     every_account(&tenants).await;
     assert_eq!(open_in(&a.core).await, ["Apples", "Apples, mine"]);
     assert_eq!(open_in(&b.core).await, ["Bread", "Bread, mine"]);
@@ -944,10 +983,15 @@ async fn a_press_wakes_the_ticker_and_the_ticker_stops_on_shutdown() {
     .await
     .expect("looked before the minute was over");
 
-    // Also in the middle of a pass, here one that waits for the page's.
-    let _held = t.core.todo_lock.lock().await;
+    // Also in the middle of a pass.
+    let (arrived, arrives) = tokio::sync::oneshot::channel();
+    nc.before_request(1, |_| async move {
+        arrived.send(()).unwrap();
+        tokio::time::sleep(Duration::from_secs(20)).await;
+    });
+    account_stored(&t.core).await.unwrap();
     tenants.wake_todo_sync();
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    arrives.await.unwrap();
     stop.send(true).unwrap();
     tokio::time::timeout(Duration::from_secs(5), ticker)
         .await
@@ -975,12 +1019,378 @@ async fn a_page_action_and_the_ticker_take_turns() {
     let requests = w.nc.requests();
     let _held = w.core.todo_lock.lock().await;
     let short = Duration::from_millis(400);
-    let start = answer(&w.core, &account, None, Answer::Start);
+    let start = answer(&w.core, &account, None, Answer::Start, "");
     assert!(tokio::time::timeout(short, w.once()).await.is_err());
     assert!(tokio::time::timeout(short, start).await.is_err());
     let read = preview(&w.core, &account, None);
     assert!(tokio::time::timeout(short, read).await.is_err());
     assert_eq!(w.nc.requests(), requests);
+}
+
+#[tokio::test]
+async fn an_answer_to_an_older_list_does_nothing() {
+    for a in [Answer::DeleteThem, Answer::KeepAndRestore] {
+        let w = running(10).await;
+        w.delete(6, false).await;
+        w.once().await;
+        let older = w.state().await.digest;
+        w.once().await;
+        assert_eq!(w.state().await.digest, older, "the same list");
+        w.nc.delete("tasks", "u8");
+        // The ticker looks before the person presses.
+        w.once().await;
+        let writes = w.writes();
+        w.answer_to(a, &older).await;
+        assert_eq!((w.phase().await, w.open().await), (Phase::Held, 10));
+        assert_eq!(w.writes(), writes);
+        assert_eq!(w.shown().await.removed_here.len(), 7);
+        w.answer(a).await;
+        let left = if a == Answer::DeleteThem { 3 } else { 10 };
+        assert_eq!((w.phase().await, w.open().await), (Phase::Running, left));
+        assert_eq!(w.state().await.digest, "", "nothing is asked");
+    }
+}
+
+#[tokio::test]
+async fn start_from_an_old_tab_brings_in_nothing_unseen() {
+    let w = world().await;
+    w.put("tasks", 1);
+    w.once().await;
+    let older = w.state().await.digest;
+    let mut account = w.account().await;
+    account.lists.push(w.nc.add_list("more", "More"));
+    w.put("more", 2);
+    w.store_account(&account).await;
+    w.answer_to(Answer::Start, &older).await;
+    assert_eq!((w.phase().await, w.open().await), (Phase::Preview, 0));
+    assert_eq!(w.shown().await.added_here.len(), 2, "shown now");
+    w.answer_to(Answer::Start, &older).await;
+    assert_eq!((w.phase().await, w.open().await), (Phase::Preview, 0));
+    w.answer(Answer::Start).await;
+    assert_eq!((w.phase().await, w.open().await), (Phase::Running, 2));
+}
+
+#[tokio::test]
+async fn start_adds_only_what_was_shown() {
+    for in_engram in [false, true] {
+        let w = world().await;
+        w.put("tasks", 1);
+        w.once().await;
+        if in_engram {
+            remind(&w.core, "Pay rent").await;
+        } else {
+            w.put("tasks", 2);
+        }
+        w.answer(Answer::Start).await;
+        assert_eq!((w.phase().await, w.writes()), (Phase::Preview, 0));
+        assert!(w.links().await.is_empty(), "in engram: {in_engram}");
+        let shown = w.shown().await;
+        assert_eq!(shown.added_here.len() + shown.added_there.len(), 2);
+        w.answer(Answer::Start).await;
+        assert_eq!((w.phase().await, w.open().await), (Phase::Running, 2));
+    }
+}
+
+/// The lists were changed, and nobody has looked since: the stored list speaks of the old ones.
+#[tokio::test]
+async fn a_list_read_for_other_lists_is_not_shown() {
+    let w = world().await;
+    w.put("tasks", 1);
+    w.once().await;
+    let older = w.state().await.digest;
+    let mut account = w.account().await;
+    account.target = account.lists[1].clone();
+    let store = &w.core.store;
+    let set = store.control.set_nextcloud(&store.subject, Some(&account));
+    set.await.unwrap();
+    let state = w.state().await;
+    assert!(state.shown.is_none() && state.digest.is_empty());
+    w.answer_to(Answer::Start, &older).await;
+    assert_eq!((w.phase().await, w.open().await), (Phase::Preview, 0));
+}
+
+#[tokio::test]
+async fn pairs_that_cannot_be_placed_count_for_the_brake() {
+    let w = running(10).await;
+    w.hide_other();
+    w.delete(5, false).await;
+    w.once().await;
+    let state = w.state().await;
+    assert_eq!((state.phase, w.open().await), (Phase::Running, 10));
+    assert!(state.held_back, "five may go, and nobody knows whether");
+
+    w.nc.delete("tasks", "u5");
+    remind(&w.core, "Pay rent").await;
+    let writes = w.writes();
+    w.once().await;
+    assert_eq!((w.phase().await, w.open().await), (Phase::Held, 11));
+    assert_eq!(w.writes(), writes, "nothing else either");
+    assert!(w.state().await.held_back);
+    // One after the other they turn out to be gone: together they are too many all the same.
+    w.nc.remove_list("other");
+    w.once().await;
+    let state = w.state().await;
+    assert_eq!((state.phase, state.held_back), (Phase::Held, false));
+    assert_eq!(state.shown.unwrap().removed_here.len(), 6);
+    w.answer(Answer::DeleteThem).await;
+    assert_eq!((w.phase().await, w.open().await), (Phase::Running, 5));
+    w.is_quiet("deleted").await;
+}
+
+#[tokio::test]
+async fn a_hold_does_not_end_while_a_pair_cannot_be_placed() {
+    let w = running(8).await;
+    w.delete(6, false).await;
+    w.once().await;
+    for i in 0..5 {
+        w.put("tasks", i);
+    }
+    w.hide_other();
+    w.once().await;
+    assert_eq!(w.phase().await, Phase::Held);
+    assert!(w.shown().await.removed_here.is_empty());
+    assert!(w.state().await.held_back);
+    w.put("tasks", 5);
+    w.once().await;
+    assert!(!w.state().await.held_back);
+    w.is_quiet("all back").await;
+}
+
+/// "Keep" is meant for all that is gone, also where that only shows later.
+#[tokio::test]
+async fn keeping_waits_for_the_pairs_that_cannot_be_placed() {
+    let w = running(8).await;
+    w.hide_other();
+    w.delete(6, false).await;
+    w.once().await;
+    w.answer(Answer::KeepAndRestore).await;
+    assert_eq!((w.phase().await, w.open().await), (Phase::Held, 8));
+    w.nc.remove_list("other");
+    w.once().await;
+    w.answer(Answer::KeepAndRestore).await;
+    assert_eq!((w.open().await, w.nc.uids("tasks").len()), (8, 8));
+    w.is_quiet("kept").await;
+}
+
+/// A deletion that was not to be seen when the list was shown is not covered by the answer.
+#[tokio::test]
+async fn an_answer_does_not_cover_a_pair_that_could_not_be_placed() {
+    let w = running(8).await;
+    w.hide_other();
+    w.delete(6, false).await;
+    w.once().await;
+    w.nc.remove_list("other");
+    w.answer(Answer::DeleteThem).await;
+    assert_eq!((w.phase().await, w.open().await), (Phase::Held, 8));
+    assert_eq!(w.shown().await.removed_here.len(), 6);
+}
+
+/// Reminders put aside while their note is read again hide a deletion too.
+#[tokio::test]
+async fn reminders_that_are_put_aside_count_for_the_brake() {
+    let w = world().await;
+    let mut notes = Vec::new();
+    for i in 0..8 {
+        notes.push(remind(&w.core, &format!("Errand {i}")).await);
+    }
+    w.answer(Answer::Start).await;
+    for uid in w.nc.uids("tasks") {
+        w.nc.delete("tasks", &uid);
+    }
+    // All of them come from one source.
+    let note = w.core.store.get_artifact(&notes[0]).await.unwrap();
+    let corpus = note.corpus_id.unwrap();
+    assert_eq!(w.core.store.forget_derived_rows(&corpus).await.unwrap(), 8);
+    w.once().await;
+    assert_eq!((w.phase().await, w.open().await), (Phase::Held, 0));
+    assert!(!w.state().await.held_back, "no list is to blame");
+}
+
+#[tokio::test]
+async fn a_missing_list_stays_ticked_where_its_pairs_are_still_there() {
+    for fails in [true, false] {
+        let w = running(1).await;
+        w.put("home", 9);
+        w.once().await;
+        w.nc.remove_list("home");
+        w.once().await;
+        let look = w.requests_of_a_look().await;
+        let links = w.links().await;
+        let link = links.into_iter().find(|l| l.uid == "u9").unwrap();
+        let core = w.core.clone();
+        // The first request of the pass itself.
+        w.nc.before_request(look + 1, move |nc| async move {
+            if fails {
+                nc.fail_next(401);
+                return;
+            }
+            // A person moves the reminder, so its step is left out.
+            let moved = core.edit_reminder(&link.artifact_id, AT + 60, "Europe/Berlin", None);
+            moved.await.unwrap();
+        });
+        w.answer(Answer::DeleteThem).await;
+        assert_eq!(w.open().await, 2, "fails: {fails}");
+        assert_eq!(w.account().await.lists.len(), 2, "fails: {fails}");
+        if fails {
+            assert_eq!(w.phase().await, Phase::Stopped);
+            w.store_account(&w.account().await).await;
+        }
+        w.once().await;
+        assert_eq!(w.phase().await, Phase::Held, "asked again");
+        w.answer(Answer::DeleteThem).await;
+        assert_eq!(w.account().await.lists.len(), 1);
+        assert_eq!(w.open().await, 1);
+        w.is_quiet("deleted").await;
+    }
+}
+
+#[tokio::test]
+async fn a_pass_stops_when_the_account_is_paused_removed_or_changed() {
+    for how in ["pause", "remove", "password", "lists"] {
+        let w = running(0).await;
+        for i in 0..4 {
+            remind(&w.core, &format!("Errand {i}")).await;
+        }
+        let mut account = w.account().await;
+        match how {
+            "pause" => account.paused = true,
+            "password" => account.password = "another".into(),
+            _ => drop(account.lists.pop()),
+        }
+        let new = (how != "remove").then_some(account);
+        let core = w.core.clone();
+        w.nc.before_next_write(|_| async move {
+            let store = &core.store;
+            let set = store.control.set_nextcloud(&store.subject, new.as_ref());
+            set.await.unwrap();
+        });
+        w.once().await;
+        assert_eq!(w.nc.count("PUT"), 1, "{how}: the one on its way, no more");
+        let run = w.core.store.todo_run().await.unwrap();
+        assert_eq!((run.phase.as_str(), run.problem), ("running", None));
+        assert_eq!(run.failures, 0, "{how}: nothing went wrong");
+    }
+}
+
+#[tokio::test]
+async fn an_account_that_is_not_the_stored_one_is_not_used() {
+    for how in ["pause", "remove", "password"] {
+        let w = running(1).await;
+        let old = w.account().await;
+        let digest = w.state().await.digest;
+        let mut new = old.clone();
+        match how {
+            "pause" => new.paused = true,
+            _ => new.password = "another".into(),
+        }
+        let store = &w.core.store;
+        let new = (how != "remove").then_some(new);
+        let set = store.control.set_nextcloud(&store.subject, new.as_ref());
+        set.await.unwrap();
+        let requests = w.nc.requests();
+        once(&w.core, &old, None).await.unwrap();
+        for a in [Answer::Start, Answer::DeleteThem, Answer::KeepAndRestore] {
+            answer(&w.core, &old, None, a, &digest).await.unwrap();
+        }
+        assert!(preview(&w.core, &old, None).await.is_err());
+        assert_eq!(w.nc.requests(), requests, "{how}");
+    }
+}
+
+/// The second of two reminders on one note, pressed away together, was ticked in Nextcloud: it has
+/// ended, and only the first is brought back.
+#[tokio::test]
+async fn keeping_brings_back_only_what_would_be_deleted() {
+    let w = world().await;
+    let mut notes = Vec::new();
+    for i in 0..7 {
+        notes.push(remind(&w.core, &format!("Errand {i}")).await);
+    }
+    let second = NewMoment {
+        artifact_id: notes[0].clone(),
+        kind: Kind::Due,
+        at: Some(AT + 3_600),
+        tz: "Europe/Berlin".into(),
+        rule: None,
+        source: Source::Set,
+        span: None,
+        series_id: None,
+    };
+    let second = w.core.store.insert_moment(&second).await.unwrap();
+    w.answer(Answer::Start).await;
+    assert_eq!(w.nc.uids("tasks").len(), 8);
+    for note in &notes {
+        assert!(w.core.clear_reminder(note).await.unwrap());
+    }
+    w.tick(&format!("engram-{second}-0"));
+    w.once().await;
+    assert_eq!(w.shown().await.removed_there.len(), 7);
+    w.answer(Answer::KeepAndRestore).await;
+    assert_eq!(w.open().await, 7);
+    assert!(w.core.store.moment(&second).await.unwrap().is_none());
+    w.is_quiet("kept").await;
+}
+
+#[tokio::test]
+async fn a_busy_user_does_not_hold_up_the_others() {
+    let (tenants, a, b, _dir) = two_tenants().await;
+    let nc = FakeCalDav::start().await;
+    let mut account = nc.account();
+    account.lists = vec![nc.add_list("tasks", "Tasks")];
+    for t in [&a, &b] {
+        let set = tenants
+            .control()
+            .set_nextcloud(&t.user.subject, Some(&account));
+        set.await.unwrap();
+    }
+    let _busy = a.core.todo_lock.lock().await;
+    tokio::time::timeout(Duration::from_secs(10), every_account(&tenants))
+        .await
+        .expect("goes on without the busy one");
+    assert!(state(&b.core, &account).await.unwrap().shown.is_some());
+}
+
+#[tokio::test]
+async fn erasing_does_not_wait_for_a_pass() {
+    let (tenants, _, _, _dir) = two_tenants().await;
+    let nc = FakeCalDav::start().await;
+    let mut account = nc.account();
+    account.lists = vec![nc.add_list("tasks", "Tasks")];
+    let control = tenants.control();
+    let set = control.set_nextcloud("sub-a", Some(&account));
+    set.await.unwrap();
+    let (arrived, arrives) = tokio::sync::oneshot::channel();
+    nc.before_request(1, |_| async move {
+        arrived.send(()).unwrap();
+        tokio::time::sleep(Duration::from_secs(20)).await;
+    });
+    let (_stop, stopped) = watch::channel(false);
+    let ticker = super::ticker::spawn_every(Duration::from_millis(20), tenants.clone(), stopped);
+    arrives.await.unwrap();
+
+    let set = control.set_nextcloud("sub-b", Some(&account));
+    set.await.unwrap();
+    control.set_nextcloud("sub-b", None).await.unwrap();
+    sqlx::query!(
+        "UPDATE users SET nextcloud = json_set(nextcloud, '$.removed_at', 1)
+          WHERE subject = 'sub-b'"
+    )
+    .execute(&control.pool)
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !sqlx::query_scalar!("SELECT nextcloud FROM users WHERE subject = 'sub-b'")
+            .fetch_one(&control.pool)
+            .await
+            .unwrap()
+            .eq("{}")
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("erased while the pass hangs");
+    ticker.abort();
 }
 
 #[derive(Clone, Default)]

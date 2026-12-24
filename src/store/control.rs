@@ -449,6 +449,29 @@ impl Control {
         }
     }
 
+    /// `new` in place of `old`, only while `old` is still the connected one.
+    pub async fn replace_nextcloud(
+        &self,
+        subject: &str,
+        old: &Account,
+        new: &Account,
+    ) -> Result<bool> {
+        let old = serde_json::json!({ "account": old }).to_string();
+        let new = serde_json::json!({ "account": new }).to_string();
+        Ok(sqlx::query!(
+            "UPDATE users SET nextcloud = ?
+              WHERE subject = ?
+                AND json_extract(nextcloud, '$.account') = json_extract(?, '$.account')",
+            new,
+            subject,
+            old
+        )
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            > 0)
+    }
+
     /// Without an account nothing changes, so removing twice does not lose the kept one.
     async fn remove_nextcloud(&self, subject: &str, now: i64) -> Result<()> {
         sqlx::query!(
@@ -879,6 +902,24 @@ mod tests {
                 false
             )
         );
+    }
+
+    #[tokio::test]
+    async fn an_account_is_replaced_only_while_it_is_the_connected_one() {
+        let c = connected(&["u"]).await;
+        let old = c.nextcloud("u").await.unwrap().unwrap();
+        let mut new = old.clone();
+        new.lists.clear();
+        c.set_nextcloud("u", None).await.unwrap();
+        assert!(!c.replace_nextcloud("u", &old, &new).await.unwrap());
+        assert!(c.nextcloud("u").await.unwrap().is_none(), "still removed");
+
+        // Also as the undo wrote it.
+        assert!(c.undo_nextcloud_removal("u").await.unwrap());
+        assert!(c.replace_nextcloud("u", &old, &new).await.unwrap());
+        assert!(c.nextcloud("u").await.unwrap().unwrap() == new);
+        assert!(!c.replace_nextcloud("u", &old, &old).await.unwrap());
+        assert!(c.nextcloud("u").await.unwrap().unwrap() == new);
     }
 
     #[tokio::test]

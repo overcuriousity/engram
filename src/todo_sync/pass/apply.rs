@@ -4,7 +4,7 @@
 use chrono_tz::Tz;
 
 use super::local::Local;
-use super::{Entry, Export, Import, Outcome, Pair, Plan, Settings, Step, home_zone};
+use super::{Entry, Export, Import, Outcome, Pair, Plan, Settings, Step, home_zone, is_current};
 use crate::core::Core;
 use crate::store::todo_links::{Link, State};
 use crate::todo_sync::client::Client;
@@ -29,7 +29,8 @@ struct Applier<'a> {
     missing: Vec<String>,
 }
 
-/// Ends no pair while the plan names a missing list; see `Plan::missing_lists`.
+/// Ends no pair while the plan names a missing list; see `Plan::missing_lists`. Stops with
+/// `TodoError::Account` before the first step after a person changed, paused or removed the account.
 pub async fn apply(
     core: &Core,
     client: &Client,
@@ -46,6 +47,9 @@ pub async fn apply(
     let hold = !plan.missing_lists.is_empty();
     let mut out = Outcome::default();
     for step in plan.steps {
+        if !is_current(core, s.account).await? {
+            return Err(TodoError::Account);
+        }
         let did = match step {
             Step::ImportNew(i) => a.import(i).await?,
             Step::ExportNew(e) => a.export(e).await?,

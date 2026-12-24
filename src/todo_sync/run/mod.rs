@@ -8,9 +8,11 @@ mod tests;
 
 use std::collections::HashSet;
 
+use sha2::Digest as _;
+
 use super::client::Client;
 use super::merge::Verdict;
-use super::pass::{Pair, Plan, Settings, Step, apply, plan};
+use super::pass::{Pair, Plan, Settings, Step, apply, is_current, plan};
 use super::{Account, TodoError};
 use crate::core::Core;
 use crate::core::moments::default_zone_name;
@@ -82,8 +84,44 @@ pub struct Shown {
     pub removed_there: Vec<String>,
     /// How many of the ticked lists Nextcloud no longer has.
     pub missing_lists: usize,
-    /// The UIDs of the removed ones: a person's answer is about these and no others.
+    of: Of,
+}
+
+/// What the titles stand for: a person's answer is about these and no others.
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Of {
+    lists: Vec<String>,
+    target: String,
+    missing: Vec<String>,
+    added: Vec<String>,
     lost: Vec<String>,
+    unplaced: Vec<String>,
+}
+
+impl Of {
+    fn new(account: &Account, plan: &Plan) -> Of {
+        Of {
+            lists: account.lists.clone(),
+            target: account.target.clone(),
+            missing: plan.missing_lists.clone(),
+            added: plan.additions(),
+            lost: lost(plan).map(|p| p.link.uid.clone()).collect(),
+            unplaced: plan.unplaced.iter().map(|u| u.uid.clone()).collect(),
+        }
+    }
+
+    /// Whether a plan adds and loses nothing that was not shown.
+    fn covers(&self, now: &Of) -> bool {
+        let all = |now: &[String], seen: &[String]| {
+            let seen: HashSet<&String> = seen.iter().collect();
+            now.iter().all(|n| seen.contains(n))
+        };
+        let doubtful = [&self.lost[..], &self.unplaced[..]].concat();
+        all(&now.missing, &self.missing)
+            && all(&now.added, &self.added)
+            && all(&now.lost, &self.lost)
+            && all(&now.unplaced, &doubtful)
+    }
 }
 
 /// How the sync stands, for the page. Reading it contacts nobody.
@@ -102,6 +140,10 @@ pub struct State {
     pub refused: usize,
     /// Entries engram could not read.
     pub unreadable: usize,
+    /// Names what is shown; an answer hands it back. Empty where nothing is.
+    pub digest: String,
+    /// A list that is not ticked cannot be searched, and some of the missing to-dos may be there.
+    pub held_back: bool,
 }
 
 /// `Shown` as stored, with the phase it was found in: a restored base has changed its own since.
@@ -137,9 +179,15 @@ async fn stands(core: &Core, account: &Account) -> Result<(Run, Phase)> {
     Ok((run, phase))
 }
 
-fn shown_in(run: &Run, phase: Phase) -> Option<Shown> {
-    let stored: Stored = serde_json::from_str(run.shown.as_deref()?).ok()?;
-    (stored.phase == phase).then_some(stored.shown)
+/// What waits for an answer, and the digest that names it.
+fn shown_in(run: &Run, phase: Phase, account: &Account) -> Option<(Shown, String)> {
+    let raw = run.shown.as_deref()?;
+    let Stored { phase: of, shown } = serde_json::from_str(raw).ok()?;
+    let is_now = of == phase
+        && shown.of.lists == account.lists
+        && shown.of.target == account.target
+        && run.account.as_ref() == Some(&account.key());
+    is_now.then(|| (shown, hex::encode(sha2::Sha256::digest(raw.as_bytes()))))
 }
 
 fn is_refused(run: &Run) -> bool {
@@ -173,24 +221,45 @@ fn lost(plan: &Plan) -> impl Iterator<Item = &Pair> {
     })
 }
 
-/// Whether a person has to be asked first.
-fn is_too_much(plan: &Plan) -> bool {
-    let many = |n: usize| n > FREE_DELETIONS && 2 * n > plan.linked_open;
-    many(plan.removed_here().len())
-        || many(plan.removed_there().len())
-        || (!plan.missing_lists.is_empty() && lost(plan).next().is_some())
+/// Whether nothing is to be deleted and nothing may turn out to be.
+fn is_whole(plan: &Plan) -> bool {
+    plan.unplaced.is_empty() && lost(plan).next().is_none()
 }
 
-/// A look at both sides, and in `Running` a pass. An account that is paused is not contacted. What
-/// goes wrong with Nextcloud is noted for the page; an error is engram's own.
+/// Whether a person has to be asked first. What cannot be placed counts: found gone in one pass
+/// after another, too much would go in small parts.
+fn is_too_much(plan: &Plan) -> bool {
+    let many = |n: usize| n > FREE_DELETIONS && 2 * n > plan.linked_open;
+    let there = plan.unplaced.iter().filter(|u| u.there).count();
+    many(plan.removed_here().len() + plan.unplaced.len() - there)
+        || many(plan.removed_there().len() + there)
+        || (!plan.missing_lists.is_empty() && !is_whole(plan))
+}
+
+/// The missing lists that no pair depends on any more.
+fn emptied(plan: &Plan) -> Vec<String> {
+    let used: HashSet<&String> = lost(plan)
+        .map(|p| &p.link.list)
+        .chain(plan.unplaced.iter().map(|u| &u.list))
+        .collect();
+    let missing = plan.missing_lists.iter();
+    missing.filter(|l| !used.contains(l)).cloned().collect()
+}
+
+/// A look at both sides, and in `Running` a pass. Nothing is contacted for an account that is
+/// paused, or is not the stored one any more. What goes wrong with Nextcloud is noted for the page;
+/// an error is engram's own.
 pub async fn once(core: &Core, account: &Account, public_url: Option<&str>) -> Result<()> {
     let _one = core.todo_lock.lock().await;
     look(core, account, public_url).await
 }
 
-/// The ticker's `once`, with the account as it is stored now.
+/// The ticker's `once`, with the account as it is stored now. A user whose sync is busy is left
+/// for the next minute, so that the others need not wait.
 async fn if_due(core: &Core, public_url: Option<&str>) -> Result<()> {
-    let _one = core.todo_lock.lock().await;
+    let Ok(_one) = core.todo_lock.try_lock() else {
+        return Ok(());
+    };
     let Some(account) = core.store.control.nextcloud(&core.store.subject).await? else {
         return Ok(());
     };
@@ -203,7 +272,7 @@ async fn if_due(core: &Core, public_url: Option<&str>) -> Result<()> {
 
 async fn look(core: &Core, account: &Account, public_url: Option<&str>) -> Result<()> {
     let (run, phase) = stands(core, account).await?;
-    if account.paused || phase == Phase::Stopped {
+    if phase == Phase::Stopped || !is_current(core, account).await? {
         return Ok(());
     }
     let sync = Sync::new(core, account, public_url);
@@ -213,9 +282,9 @@ async fn look(core: &Core, account: &Account, public_url: Option<&str>) -> Resul
     };
     match phase {
         Phase::Running if is_too_much(&plan) => sync.wait(run, Phase::Held, &plan).await,
-        Phase::Running => sync.carry_out(run, plan).await,
+        Phase::Running => sync.carry_out(run, plan).await.map(drop),
         // They were put back.
-        Phase::Held if lost(&plan).next().is_none() => sync.carry_out(run, plan).await,
+        Phase::Held if is_whole(&plan) => sync.carry_out(run, plan).await.map(drop),
         _ => sync.wait(run, phase, &plan).await,
     }
 }
@@ -227,6 +296,9 @@ pub async fn preview(
     public_url: Option<&str>,
 ) -> std::result::Result<Plan, TodoError> {
     let _one = core.todo_lock.lock().await;
+    if !is_current(core, account).await? {
+        return Err(TodoError::Account);
+    }
     let (run, phase) = stands(core, account).await?;
     let waits = matches!(phase, Phase::Preview | Phase::Held | Phase::Review);
     let sync = Sync::new(core, account, public_url);
@@ -246,13 +318,15 @@ pub async fn preview(
     }
 }
 
-/// A person's word, carried out at once, which can take as long as a whole first sync. It holds
-/// for the deletions the person was shown: with others among them, those are shown first.
+/// A person's word, carried out at once, which can take as long as a whole first sync. `seen` is
+/// `State::digest` as the page had it. The word holds for what was shown then: if that is not what
+/// waits now, or more would be added or deleted, nothing is written and the list is shown again.
 pub async fn answer(
     core: &Core,
     account: &Account,
     public_url: Option<&str>,
     a: Answer,
+    seen: &str,
 ) -> Result<()> {
     let _one = core.todo_lock.lock().await;
     let (run, phase) = stands(core, account).await?;
@@ -262,7 +336,11 @@ pub async fn answer(
             matches!(phase, Phase::Held | Phase::Review)
         }
     };
-    if account.paused || !fits {
+    if !fits || !is_current(core, account).await? {
+        return Ok(());
+    }
+    let shown = shown_in(&run, phase, account);
+    if shown.as_ref().is_some_and(|(_, digest)| digest != seen) {
         return Ok(());
     }
     let mut sync = Sync::new(core, account, public_url);
@@ -270,29 +348,50 @@ pub async fn answer(
         Ok(plan) => plan,
         Err(e) => return sync.failed(run, phase, &e).await,
     };
-    let seen = shown_in(&run, phase).unwrap_or_default().lost;
-    let seen: HashSet<&str> = seen.iter().map(String::as_str).collect();
-    let unseen = lost(&plan).any(|p| !seen.contains(p.link.uid.as_str()));
+    let mut shown = match shown {
+        Some((shown, _)) if shown.of.covers(&Of::new(account, &plan)) => shown.of,
+        _ => return sync.wait(run, phase, &plan).await,
+    };
     match a {
-        Answer::Start | Answer::DeleteThem if unseen => sync.wait(run, phase, &plan).await,
         Answer::Start if is_too_much(&plan) => sync.wait(run, Phase::Held, &plan).await,
-        Answer::Start => sync.carry_out(run, plan).await,
+        Answer::Start => sync.carry_out(run, plan).await.map(drop),
         Answer::DeleteThem => {
             let missing = std::mem::take(&mut plan.missing_lists);
-            // Unticked only afterwards: else a pass that stops here would set the pairs aside.
-            sync.carry_out(run, plan).await?;
-            sync.untick(&missing).await
+            if !sync.carry_out(run, plan).await? || missing.is_empty() {
+                return Ok(());
+            }
+            // Only now, and only where it is done: else the pairs left would be set aside.
+            match sync.plan().await {
+                Ok(plan) => sync.untick(&emptied(&plan)).await.map(drop),
+                Err(e) => {
+                    let (run, phase) = stands(core, account).await?;
+                    sync.failed(run, phase, &e).await
+                }
+            }
         }
         Answer::KeepAndRestore => {
             // The phase stays until each is safe: a pass that ran meanwhile would delete the rest.
             if let Err(e) = sync.keep(&plan).await {
                 return sync.failed(run, phase, &e).await;
             }
-            sync.untick(&plan.missing_lists).await?;
-            match sync.plan().await {
-                // Gone since, and nobody's word covers that.
-                Ok(plan) if lost(&plan).next().is_some() => sync.wait(run, phase, &plan).await,
-                Ok(plan) => sync.carry_out(run, plan).await,
+            // What is kept goes out again.
+            let kept = lost(&plan).map(|p| format!("there {}", p.link.moment_id));
+            shown.added.extend(kept);
+            let mut now = sync.plan().await;
+            if let Ok(plan) = &now
+                && !plan.missing_lists.is_empty()
+            {
+                if !sync.untick(&emptied(plan)).await? {
+                    return Ok(());
+                }
+                now = sync.plan().await;
+            }
+            match now {
+                // Kept is all that is gone, so also what that is found out of only later.
+                Ok(plan) if !is_whole(&plan) || !shown.covers(&Of::new(&sync.account, &plan)) => {
+                    sync.wait(run, phase, &plan).await
+                }
+                Ok(plan) => sync.carry_out(run, plan).await.map(drop),
                 Err(e) => sync.failed(run, phase, &e).await,
             }
         }
@@ -311,12 +410,13 @@ pub async fn state(core: &Core, account: &Account) -> Result<State> {
     let key = account.key();
     let links = core.store.todo_links(&key).await?;
     let seen = core.store.todo_seen(&key).await?;
+    let (shown, digest) = shown_in(&run, phase, account).unzip();
     let retried = run.failures > 0 && phase != Phase::Stopped && !is_refused(&run);
     Ok(State {
         phase,
         last_ok: run.last_ok,
         next_try: retried.then_some(run.next_try),
-        shown: shown_in(&run, phase),
+        shown,
         problem: run.problem,
         unreadable: seen.iter().filter(|s| s.why == Why::Unreadable).count(),
         repeating: seen
@@ -325,6 +425,8 @@ pub async fn state(core: &Core, account: &Account) -> Result<State> {
             .map(|s| s.title.unwrap_or_default())
             .collect(),
         refused: links.iter().filter(|l| l.refused.is_some()).count(),
+        digest: digest.unwrap_or_default(),
+        held_back: run.held_back,
     })
 }
 
@@ -382,7 +484,7 @@ impl<'a> Sync<'a> {
             removed_here: owned(plan.removed_here()),
             removed_there: owned(plan.removed_there()),
             missing_lists: plan.missing_lists.len(),
-            lost: lost(plan).map(|p| p.link.uid.clone()).collect(),
+            of: Of::new(&self.account, plan),
         };
         if phase == Phase::Held && Phase::parse(&run.phase) != Phase::Held {
             tracing::warn!(
@@ -393,30 +495,37 @@ impl<'a> Sync<'a> {
             );
         }
         run.problem = self.advice(shown.missing_lists);
+        run.held_back = plan.unplaced.iter().any(|u| u.unsearched);
         run.shown = serde_json::to_string(&Stored { phase, shown }).ok();
         run.failures = 0;
         run.next_try = self.core.clock.now() + LONG;
         self.save(run, phase).await
     }
 
-    /// From here on it runs, also where this pass does not come to its end.
-    async fn carry_out(&self, mut run: Run, plan: Plan) -> Result<()> {
+    /// From here on it runs, also where this pass does not come to its end. True where it does.
+    async fn carry_out(&self, mut run: Run, plan: Plan) -> Result<bool> {
         let advice = self.advice(plan.missing_lists.len());
+        run.held_back = plan.unplaced.iter().any(|u| u.unsearched);
         run.shown = None;
         if Phase::parse(&run.phase) != Phase::Running {
             self.save(run.clone(), Phase::Running).await?;
         }
         if let Err(e) = self.apply(plan).await {
-            return self.failed(run, Phase::Running, &e).await;
+            self.failed(run, Phase::Running, &e).await?;
+            return Ok(false);
         }
         run.last_ok = Some(self.core.clock.now());
         run.problem = advice;
         run.failures = 0;
         run.next_try = 0;
-        self.save(run, Phase::Running).await
+        self.save(run, Phase::Running).await?;
+        Ok(true)
     }
 
     async fn failed(&self, mut run: Run, phase: Phase, e: &TodoError) -> Result<()> {
+        if *e == TodoError::Account {
+            return Ok(());
+        }
         run.failures += 1;
         run.next_try = self.core.clock.now() + pause(run.failures);
         run.problem = Some(e.to_string());
@@ -451,6 +560,9 @@ impl<'a> Sync<'a> {
     async fn keep(&self, plan: &Plan) -> std::result::Result<(), TodoError> {
         let store = &self.core.store;
         for p in lost(plan) {
+            if !is_current(self.core, &self.account).await? {
+                return Err(TodoError::Account);
+            }
             let Some(mut link) = store.todo_link(&p.link.account, &p.link.uid).await? else {
                 continue;
             };
@@ -486,7 +598,7 @@ impl<'a> Sync<'a> {
             self.core.restore_artifact(note).await?;
         }
         if moment.is_none() {
-            store.restore_dropped(&link.artifact_id).await?;
+            store.restore_removed(&link.moment_id).await?;
         }
         if store.moment(&link.moment_id).await?.is_none() {
             let tz = default_zone_name(&self.core.time.default_tz);
@@ -498,21 +610,22 @@ impl<'a> Sync<'a> {
     }
 
     /// A list that is gone is no longer the account's: else it would be missed on every pass. Where
-    /// it was the one for new reminders, the page asks for another.
-    async fn untick(&mut self, missing: &[String]) -> Result<()> {
-        if missing.is_empty() {
-            return Ok(());
+    /// it was the one for new reminders, the page asks for another. False where a person changed
+    /// the account meanwhile, which stands.
+    async fn untick(&mut self, lists: &[String]) -> Result<bool> {
+        if lists.is_empty() {
+            return Ok(true);
         }
+        let mut new = self.account.clone();
+        new.lists.retain(|l| !lists.contains(l));
         let store = &self.core.store;
-        let stored = store.control.nextcloud(&store.subject).await?;
-        let is_same = stored.is_some_and(|a| a == self.account);
-        self.account.lists.retain(|l| !missing.contains(l));
-        if is_same {
-            store
-                .control
-                .set_nextcloud(&store.subject, Some(&self.account))
-                .await?;
+        let control = &store.control;
+        let done = control
+            .replace_nextcloud(&store.subject, &self.account, &new)
+            .await?;
+        if done {
+            self.account = new;
         }
-        Ok(())
+        Ok(done)
     }
 }

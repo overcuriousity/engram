@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use chrono_tz::Tz;
 
 use super::local::{Local, unstored};
-use super::{Entry, Export, Import, Pair, Plan, Settings, Step, home_zone};
+use super::{Entry, Export, Import, Pair, Plan, Settings, Step, Unplaced, home_zone};
 use crate::core::Core;
 use crate::core::moments::default_zone_name;
 use crate::core::todo_note::text_of;
@@ -41,7 +41,8 @@ enum Place {
     At(usize),
     Elsewhere,
     Gone,
-    Unclear,
+    /// Nobody can say; true where a list could not be searched.
+    Unclear(bool),
 }
 
 /// The lists as they are now.
@@ -161,7 +162,7 @@ impl<'a> Remote<'a> {
             return Ok(Place::Elsewhere);
         }
         if self.may_be_hidden(link) {
-            return Ok(Place::Unclear);
+            return Ok(Place::Unclear(false));
         }
         self.look_for_others().await?;
         for list in self.others.iter().flatten() {
@@ -169,7 +170,7 @@ impl<'a> Remote<'a> {
                 Ok(true) => return Ok(Place::Elsewhere),
                 Ok(false) => {}
                 Err(e @ (TodoError::Auth | TodoError::Unreachable)) => return Err(e),
-                Err(_) => return Ok(Place::Unclear),
+                Err(_) => return Ok(Place::Unclear(true)),
             }
         }
         // Moved while the lists were read, it is in none of the answers.
@@ -177,7 +178,8 @@ impl<'a> Remote<'a> {
             match self.client.find_uid(list, &link.uid).await {
                 Ok(false) => {}
                 Err(e @ (TodoError::Auth | TodoError::Unreachable)) => return Err(e),
-                Ok(true) | Err(_) => return Ok(Place::Unclear),
+                Ok(true) => return Ok(Place::Unclear(false)),
+                Err(_) => return Ok(Place::Unclear(true)),
             }
         }
         Ok(Place::Gone)
@@ -196,6 +198,7 @@ struct Planner<'a> {
     account: String,
     tz: Tz,
     steps: Vec<Step>,
+    unplaced: Vec<Unplaced>,
     seen: Vec<Seen>,
 }
 
@@ -217,6 +220,7 @@ pub async fn plan(core: &Core, client: &Client, s: &Settings<'_>) -> Result<Plan
         account,
         tz,
         steps: Vec::new(),
+        unplaced: Vec::new(),
         seen: Vec::new(),
     };
     for (local, at) in locals.iter().zip(&at) {
@@ -244,6 +248,7 @@ pub async fn plan(core: &Core, client: &Client, s: &Settings<'_>) -> Result<Plan
     let open = |l: &&Local| l.link.state == State::Linked && !l.link.base.done;
     Ok(Plan {
         steps: p.steps,
+        unplaced: p.unplaced,
         linked_open: locals.iter().filter(open).count(),
         known_missing: remote.missing.clone(),
         missing_lists: remote.missing,
@@ -415,7 +420,15 @@ impl Planner<'_> {
         at: Option<usize>,
     ) -> Result<(), TodoError> {
         let link = &local.link;
+        let unanswered = at.is_some_and(|n| {
+            let content = &remote.entries[n].content;
+            matches!(content, Content::Unanswered)
+        });
         let Some(here) = local.here(self.s.public_url) else {
+            // Put aside for now. Its to-do may be gone all the same, and would be deleted later.
+            if at.is_none() || unanswered {
+                self.note_unplaced(local, None, false);
+            }
             return Ok(());
         };
         let place = match (at, link.state) {
@@ -432,13 +445,19 @@ impl Planner<'_> {
             (None, State::Linked) => remote.place_of_lost(link).await?,
         };
         let (there, entry) = match place {
-            Place::Unclear => return Ok(()),
+            Place::Unclear(unsearched) => {
+                self.note_unplaced(local, Some(&here), unsearched);
+                return Ok(());
+            }
             Place::Elsewhere => (There::Elsewhere, None),
             Place::Gone => (There::Gone, None),
             Place::At(n) => {
                 let e = &remote.entries[n];
                 match &e.content {
-                    Content::Unanswered => return Ok(()),
+                    Content::Unanswered => {
+                        self.note_unplaced(local, Some(&here), false);
+                        return Ok(());
+                    }
                     Content::Unreadable(_) => {
                         self.note_seen(e, Why::Unreadable, None);
                         return Ok(());
@@ -484,6 +503,23 @@ impl Planner<'_> {
             self.steps.push(Step::Pair(pair));
         }
         Ok(())
+    }
+
+    /// A pair that may turn out to be a removal, where one of an open reminder would count.
+    fn note_unplaced(&mut self, local: &Local, here: Option<&Here>, unsearched: bool) {
+        let link = &local.link;
+        let there = here == Some(&Here::Removed);
+        let ended = link.state != State::Linked || link.base.done || local.is_done();
+        // Removed here, it can only be in the list that is not searched, or gone as well.
+        if ended || here == Some(&Here::Hidden) || there && unsearched {
+            return;
+        }
+        self.unplaced.push(Unplaced {
+            uid: link.uid.clone(),
+            list: link.list.clone(),
+            there,
+            unsearched,
+        });
     }
 
     /// `None` where Nextcloud would refuse the same again.

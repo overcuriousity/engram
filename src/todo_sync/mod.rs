@@ -70,6 +70,9 @@ pub enum TodoError {
     Unreadable,
     #[error("No to-do list was found for this account.")]
     NoLists,
+    /// Nothing went wrong: a person changed something while the pass ran, so it ends.
+    #[error("The account was changed, paused or removed meanwhile.")]
+    Account,
     #[error("engram could not read or write its own notes.")]
     Own,
 }

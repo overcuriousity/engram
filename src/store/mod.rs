@@ -128,7 +128,7 @@ impl Store {
         let mut missing = missing_columns(&self.pool, SCHEMA).await?;
         // Columns safe to add in place: their default (or NULL) is true of every existing row.
         // Named one by one; any other missing column still refuses.
-        const ADDITIVE: [(&str, &str, &str); 46] = [
+        const ADDITIVE: [(&str, &str, &str); 47] = [
             (
                 "artifacts",
                 "trashed_at",
@@ -377,6 +377,12 @@ impl Store {
                 "todo_sync",
                 "shown",
                 "ALTER TABLE todo_sync ADD COLUMN shown TEXT",
+            ),
+            // 0: said anew by every look.
+            (
+                "todo_sync",
+                "held_back",
+                "ALTER TABLE todo_sync ADD COLUMN held_back INTEGER NOT NULL DEFAULT 0",
             ),
         ];
         apply_additive(&self.pool, &ADDITIVE, &mut missing).await?;

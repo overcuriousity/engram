@@ -33,8 +33,21 @@ pub struct Plan {
     /// Ticked lists Nextcloud no longer has. What was in them is planned as deleted, and `apply`
     /// ends no pair while one is named here: the caller empties it on a person's word.
     pub missing_lists: Vec<String>,
+    /// Open pairs whose to-do was not where it was, and nobody can say where it is. Nothing is
+    /// done for them; a caller counts them with the removals, which they may turn out to be.
+    pub unplaced: Vec<Unplaced>,
     /// The same, and still known once a person has said to go on.
     known_missing: Vec<String>,
+}
+
+pub struct Unplaced {
+    pub uid: String,
+    /// Where the to-do was.
+    pub list: String,
+    /// The reminder was removed in engram, so it is the to-do that may go.
+    pub there: bool,
+    /// A list could not be searched for it.
+    pub unsearched: bool,
 }
 
 pub enum Step {
@@ -95,6 +108,11 @@ impl Pair {
         }
     }
 
+    /// Removed in engram, and there again because Nextcloud changed it.
+    fn comes_back(&self) -> bool {
+        self.here == Here::Removed && matches!(self.verdict, Verdict::Write { .. })
+    }
+
     /// What it is called in engram.
     fn title(&self) -> &str {
         match &self.here {
@@ -120,14 +138,26 @@ impl Plan {
         })
     }
 
+    /// What names each addition in the next plan too, on both sides.
+    pub fn additions(&self) -> Vec<String> {
+        let one = |s: &Step| match s {
+            Step::ImportNew(i) => Some(format!("here {}", i.link.uid)),
+            // Its UID may be another one next time.
+            Step::ExportNew(e) => Some(format!("there {}", e.link.moment_id)),
+            Step::Link(p) | Step::Pair(p) if p.comes_back() => Some(format!("here {}", p.link.uid)),
+            Step::Link(_) | Step::Pair(_) => None,
+        };
+        self.steps.iter().filter_map(one).collect()
+    }
+
     /// The titles of what engram gains, a removed reminder that changed in Nextcloud included.
     pub fn added_here(&self) -> Vec<&str> {
         let new = self.steps.iter().filter_map(|s| match s {
             Step::ImportNew(i) => Some(i.link.base.title.as_str()),
             _ => None,
         });
-        let back = self.pairs().filter_map(|p| match (&p.here, &p.verdict) {
-            (Here::Removed, Verdict::Write { base, .. }) => Some(base.title.as_str()),
+        let back = self.pairs().filter_map(|p| match &p.verdict {
+            Verdict::Write { base, .. } if p.comes_back() => Some(base.title.as_str()),
             _ => None,
         });
         new.chain(back).collect()
@@ -163,6 +193,13 @@ impl Plan {
 pub struct Outcome {
     pub written: usize,
     pub refused: usize,
+}
+
+/// Whether a person still has this account connected, as it is here and not paused.
+pub async fn is_current(core: &Core, account: &Account) -> crate::error::Result<bool> {
+    let store = &core.store;
+    let stored = store.control.nextcloud(&store.subject).await?;
+    Ok(!account.paused && stored.as_ref() == Some(account))
 }
 
 /// The zone of a day without an hour, and of a time that names none.

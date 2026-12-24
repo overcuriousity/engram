@@ -180,6 +180,7 @@ pub struct Run {
     /// JSON, as `todo_sync::run` writes it; so is `shown`.
     pub lists: Option<String>,
     pub shown: Option<String>,
+    pub held_back: bool,
 }
 
 impl Default for Run {
@@ -193,6 +194,7 @@ impl Default for Run {
             account: None,
             lists: None,
             shown: None,
+            held_back: false,
         }
     }
 }
@@ -533,7 +535,8 @@ impl Store {
 
     pub async fn todo_run(&self) -> Result<Run> {
         Ok(sqlx::query!(
-            "SELECT phase, last_ok, failures, next_try, problem, account, lists, shown
+            "SELECT phase, last_ok, failures, next_try, problem, account, lists, shown,
+                    held_back
                FROM todo_sync WHERE id = 1"
         )
         .fetch_optional(&self.pool)
@@ -547,6 +550,7 @@ impl Store {
             account: r.account,
             lists: r.lists,
             shown: r.shown,
+            held_back: r.held_back != 0,
         })
         .unwrap_or_default())
     }
@@ -554,8 +558,8 @@ impl Store {
     pub async fn save_todo_run(&self, r: &Run) -> Result<()> {
         sqlx::query!(
             "INSERT OR REPLACE INTO todo_sync (id, phase, last_ok, failures, next_try, problem,
-                                               account, lists, shown)
-             VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                               account, lists, shown, held_back)
+             VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             &r.phase,
             r.last_ok,
             r.failures,
@@ -563,7 +567,8 @@ impl Store {
             &r.problem,
             &r.account,
             &r.lists,
-            &r.shown
+            &r.shown,
+            r.held_back
         )
         .execute(&self.pool)
         .await?;
@@ -1074,6 +1079,7 @@ pub(crate) mod tests {
             account: Some(ACCOUNT.into()),
             lists: Some("[]".into()),
             shown: Some("{}".into()),
+            held_back: true,
         };
         core.store.save_todo_run(&r).await.unwrap();
         r.failures = 3;
@@ -1094,6 +1100,7 @@ pub(crate) mod tests {
                 account: Some(ACCOUNT.into()),
                 lists: Some("[]".into()),
                 shown: Some("{}".into()),
+                held_back: false,
             };
             core.store.save_todo_run(&r).await.unwrap();
             core.store.renew_todo_run().await.unwrap();

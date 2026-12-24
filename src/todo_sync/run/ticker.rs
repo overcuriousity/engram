@@ -13,10 +13,32 @@ use crate::tenants::Tenants;
 const PERIOD: Duration = Duration::from_secs(60);
 
 /// Shutdown does not wait for a pass: one that stops anywhere is made up for by the next.
-pub fn spawn_ticker(tenants: Arc<Tenants>, mut shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
+pub fn spawn_ticker(tenants: Arc<Tenants>, shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
+    spawn_every(PERIOD, tenants, shutdown)
+}
+
+pub(super) fn spawn_every(
+    period: Duration,
+    tenants: Arc<Tenants>,
+    mut shutdown: watch::Receiver<bool>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(PERIOD);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let interval = || {
+            let mut tick = tokio::time::interval(period);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick
+        };
+        let (mut tick, mut erase) = (interval(), interval());
+        // By itself: nothing else erases a removed password, and a pass can take long.
+        let erasing = async {
+            loop {
+                erase.tick().await;
+                let control = tenants.control();
+                if let Err(e) = control.purge_removed_nextcloud(crate::store::now()).await {
+                    tracing::warn!(error = %e, "could not erase the removed Nextcloud accounts");
+                }
+            }
+        };
         let run = async {
             loop {
                 tokio::select! {
@@ -30,18 +52,15 @@ pub fn spawn_ticker(tenants: Arc<Tenants>, mut shutdown: watch::Receiver<bool>) 
             // A sender that is gone counts as a shutdown too.
             _ = shutdown.wait_for(|s| *s) => {}
             () = run => {}
+            () = erasing => {}
         }
         tracing::info!("to-do sync ticker stopped");
     })
 }
 
-/// One user after the other. The erasing of removed accounts depends on this call alone, so it
-/// comes first and waits for no account.
+/// One user after the other.
 pub(super) async fn every_account(tenants: &Tenants) {
     let control = tenants.control();
-    if let Err(e) = control.purge_removed_nextcloud(crate::store::now()).await {
-        tracing::warn!(error = %e, "could not erase the removed Nextcloud accounts");
-    }
     let subjects = match control.nextcloud_subjects().await {
         Ok(subjects) => subjects,
         Err(e) => {
