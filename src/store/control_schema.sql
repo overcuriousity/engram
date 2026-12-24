@@ -22,6 +22,11 @@ CREATE TABLE IF NOT EXISTS users (
   -- is a registration from before Web Push, and it is pushed to in
   -- plaintext — see `jobs::remind::push`.
   notify       TEXT NOT NULL DEFAULT '{}',
+  -- The Nextcloud whose to-dos are kept the same as the reminders:
+  -- {"account": `todo_sync::Account`}, or for ten minutes after its removal
+  -- {"removed": the same, "removed_at"}, so that Undo can bring it back. '{}'
+  -- means none. Holds the app password, as `notify` holds Gotify's token.
+  nextcloud    TEXT NOT NULL DEFAULT '{}',
   -- Which of the ten languages this account's captures are read in. '' means
   -- automatic: the browser's Accept-Language decides, per capture, which is
   -- what an account that has never opened Settings gets. The resolved value is

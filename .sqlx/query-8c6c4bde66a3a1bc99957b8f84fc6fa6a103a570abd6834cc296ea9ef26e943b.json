@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT subject AS \"subject!\" FROM users\n                WHERE CASE WHEN json_valid(nextcloud)\n                           THEN json_extract(nextcloud, '$.account.paused') = 0 END\n                ORDER BY created_at, subject",
+  "describe": {
+    "columns": [
+      {
+        "name": "subject!",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "users",
+            "name": "subject"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "8c6c4bde66a3a1bc99957b8f84fc6fa6a103a570abd6834cc296ea9ef26e943b"
+}

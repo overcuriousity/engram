@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT json_extract(nextcloud, '$.account') AS \"account?: String\"\n                 FROM users WHERE subject = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "account?: String",
+        "ordinal": 0,
+        "type_info": "Null",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "24616d33ee57fd5c7770a36a1a4dd860252a39580750a46ff5688b9143dfd33b"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE users\n                SET nextcloud = json_object('removed', json_extract(nextcloud, '$.account'),\n                                            'removed_at', ?)\n              WHERE subject = ? AND json_extract(nextcloud, '$.account') IS NOT NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "c85d2cf3ae55bf56de05a876377a9c79c70ead20d39d42c02fb6c9acde448b95"
+}
