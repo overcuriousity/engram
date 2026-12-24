@@ -57,6 +57,10 @@ pub async fn apply(
             Step::ExportNew(e) => a.export(e).await?,
             Step::Link(p) | Step::Pair(p) if hold && p.ends() => Did::Nothing,
             Step::Link(p) | Step::Pair(p) => a.pair(p).await?,
+            Step::Found(l) => {
+                core.store.keep_todo_link(&l.account, &l.uid, false).await?;
+                Did::Nothing
+            }
         };
         match did {
             Did::Wrote => out.written += 1,
@@ -132,7 +136,13 @@ impl Applier<'_> {
         }
         // One of the two would be too many.
         let before = e.renews.as_ref().unwrap_or(&e.link.uid);
-        if e.twin != Twin::Nowhere && !self.is_lost(before, e.twin == Twin::Everywhere).await? {
+        let is_free = match &e.twin {
+            Twin::Nowhere => true,
+            Twin::Ticked => self.is_lost(before, false).await?,
+            Twin::Everywhere => self.is_lost(before, true).await?,
+            Twin::Repeats { list, href } => self.repeats(list, href).await?,
+        };
+        if !is_free {
             return Ok(Did::Nothing);
         }
         let mut link = e.link;
@@ -208,16 +218,18 @@ impl Applier<'_> {
         Ok(true)
     }
 
+    /// Whether the entry is there now and has a rule.
+    async fn repeats(&self, list: &str, href: &str) -> Result<bool, TodoError> {
+        let entry = self.client.fetch(list, &[href.to_owned()]).await?.pop();
+        let todo = entry.and_then(|e| ical::read(&e.ics, self.tz));
+        Ok(todo.is_some_and(|t| t.repeats))
+    }
+
     /// Whether what ends a pair for its to-do's sake is still so.
     async fn still_ends(&self, p: &Pair) -> Result<bool, TodoError> {
         let here_only = matches!(p.here, Here::Done(_)) || p.local.link.state == State::Removed;
         match &p.verdict {
-            Verdict::RemoveHere if p.repeats => {
-                let hrefs = [p.link.href.clone()];
-                let entry = self.client.fetch(&p.link.list, &hrefs).await?.pop();
-                let todo = entry.and_then(|e| ical::read(&e.ics, self.tz));
-                Ok(todo.is_some_and(|t| t.repeats))
-            }
+            Verdict::RemoveHere if p.repeats => self.repeats(&p.link.list, &p.link.href).await,
             // Forgotten while it is still somewhere, it would come back as if restored.
             Verdict::Forget if p.there.is_some() || here_only => Ok(true),
             Verdict::RemoveHere | Verdict::Forget => self.is_lost(&p.local.link.uid, true).await,

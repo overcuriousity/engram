@@ -631,7 +631,7 @@ impl<'a> Sync<'a> {
                 self.bring_back(link).await?;
             }
             // Only now: a note made anew has its link stored anew.
-            store.keep_todo_link(&account, uid).await?;
+            store.keep_todo_link(&account, uid, true).await?;
             kept.extend(store.todo_link(&account, uid).await?);
         }
         store.rearm_remind().await?;

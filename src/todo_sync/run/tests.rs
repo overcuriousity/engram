@@ -1369,6 +1369,50 @@ async fn keeping_sends_out_again_what_repeats_in_nextcloud() {
     w.is_quiet("kept").await;
 }
 
+/// The rule is taken away while the first of them is written: the to-do is the pair's own again.
+#[tokio::test]
+async fn a_kept_to_do_that_no_longer_repeats_is_not_doubled() {
+    let w = running(8).await;
+    for i in 0..6 {
+        let ics = w.nc.get("tasks", &format!("u{i}")).unwrap();
+        let ics = ics.replace("END:VTODO", "RRULE:FREQ=MONTHLY\r\nEND:VTODO");
+        w.nc.put("tasks", &format!("u{i}"), &ics);
+    }
+    w.once().await;
+    w.nc.before_next_write(|nc| async move { put(&nc, "tasks", "u5", "Errand 5") });
+    w.answer(Answer::KeepAndRestore).await;
+    assert_eq!((w.phase().await, w.open().await), (Phase::Running, 8));
+    assert_eq!(w.nc.uids("tasks").len(), 13, "five beside their old ones");
+    w.once().await;
+    let links = w.links().await;
+    assert!(links.iter().any(|l| l.uid == "u5" && !l.keep));
+    w.is_quiet("kept").await;
+}
+
+#[tokio::test]
+async fn a_kept_to_do_is_found_also_where_nothing_can_be_done_with_it() {
+    for unreadable in [true, false] {
+        let case = format!("unreadable: {unreadable}");
+        let w = running(1).await;
+        let l = w.links().await.remove(0);
+        if unreadable {
+            w.nc.put("tasks", "u0", "BEGIN:VTODO nonsense");
+        } else {
+            w.nc.refuse(&l.href, 403);
+            w.move_in_engram("u0").await;
+        }
+        w.once().await;
+        let before = w.links().await.remove(0);
+        assert_eq!(before.refused.is_some(), !unreadable, "{case}");
+        let store = &w.core.store;
+        let mark = store.keep_todo_link(&l.account, &l.uid, true);
+        mark.await.unwrap();
+        w.once().await;
+        assert_eq!(w.links().await, [before], "{case}: only the mark is gone");
+        w.is_quiet(&case).await;
+    }
+}
+
 #[tokio::test]
 async fn what_would_change_is_shown_where_the_sync_waits() {
     let w = running(8).await;
