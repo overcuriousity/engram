@@ -249,7 +249,8 @@ the same title and time on both sides is linked, not doubled.
 - Deleting an open to-do in Nextcloud removes the reminder; a note made from it goes to Trash,
   unless you edited it or it carries another date or reminder. Removing the reminder or its note
   in engram deletes the to-do. Nothing engram does by itself deletes in Nextcloud.
-- Entries engram creates carry an alarm at the due time, so a calendar app can ring. engram still
+- Entries engram creates carry an alarm at the due time, so a calendar app can ring; one that is
+  undated or already due gets it once engram moves the due time ahead. engram still
   pushes as for any reminder.
 - A repeating reminder of engram goes out one occurrence at a time. Moving that entry in
   Nextcloud moves this occurrence only; deleting it while open ends the series.

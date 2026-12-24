@@ -290,6 +290,10 @@ impl FakeCalDav {
         self.state().refused.insert(decode(href), status);
     }
 
+    pub fn accept(&self, href: &str) {
+        self.state().refused.remove(&decode(href));
+    }
+
     /// The entry at `href` is listed, and missing from the answer when asked for.
     pub fn withhold(&self, href: &str) {
         self.state().withheld.push(decode(href));

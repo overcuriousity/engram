@@ -33,6 +33,7 @@ struct Applier<'a> {
 
 /// Ends no pair while the plan names a missing list; see `Plan::missing_lists`. Stops with
 /// `TodoError::Account` before the first step after a person changed, paused or removed the account.
+/// One entry Nextcloud fails on is left for the next pass; with a second one it is Nextcloud itself.
 pub async fn apply(
     core: &Core,
     client: &Client,
@@ -53,25 +54,28 @@ pub async fn apply(
             return Err(TodoError::Account);
         }
         let did = match step {
-            Step::ImportNew(i) => a.import(i).await?,
-            Step::ExportNew(e) => a.export(e).await?,
-            Step::Link(p) | Step::Pair(p) if hold && p.ends() => Did::Nothing,
-            Step::Link(p) | Step::Pair(p) => a.pair(p).await?,
+            Step::ImportNew(i) => a.import(i).await,
+            Step::ExportNew(e) => a.export(e).await,
+            Step::Link(p) | Step::Pair(p) if hold && p.ends() => Ok(Did::Nothing),
+            Step::Link(p) | Step::Pair(p) => a.pair(p).await,
             Step::Found(l) => {
                 core.store.keep_todo_link(&l.account, &l.uid, false).await?;
-                Did::Nothing
+                Ok(Did::Nothing)
             }
         };
         match did {
-            Did::Wrote => out.written += 1,
-            Did::Refused => out.refused += 1,
-            Did::Nothing => {}
+            Ok(Did::Wrote) => out.written += 1,
+            Ok(Did::Refused) => out.refused += 1,
+            Ok(Did::Nothing) => {}
+            Err(TodoError::Status(500..)) if out.skipped == 0 => out.skipped = 1,
+            Err(e) => return Err(e),
         }
     }
     if out != Outcome::default() {
         tracing::info!(
             written = out.written,
             refused = out.refused,
+            skipped = out.skipped,
             "synced reminders with Nextcloud"
         );
     }

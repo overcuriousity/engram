@@ -2,7 +2,7 @@
 
 use crate::core::todo_note::ORIGIN_TODO;
 use crate::error::Result;
-use crate::store::todo_links::{follow_moments, mark_moment_gone};
+use crate::store::todo_links::{follow_moments, mark_moment_gone, mark_trashed_gone};
 use crate::store::{Store, new_id};
 use sqlx::Row;
 use std::collections::HashMap;
@@ -526,6 +526,7 @@ impl Store {
     pub async fn forget_derived_rows(&self, corpus_id: &str) -> Result<u64> {
         let now = super::now();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        mark_trashed_gone(&mut tx, corpus_id).await?;
         let held = sqlx::query!(
             "INSERT INTO held_moments (id, corpus_id, kind, at, until, tz, rule, source, span,
                                        done_at, snoozed_until, notified_at, moved_from, moved_at,
@@ -538,7 +539,9 @@ impl Store {
                 AND (m.source IN ('set', 'armed') OR m.done_at IS NOT NULL
                      OR m.notified_at IS NOT NULL OR m.snoozed_until IS NOT NULL
                      OR m.moved_at IS NOT NULL OR m.label IS NOT NULL
-                     OR EXISTS (SELECT 1 FROM todo_links l WHERE l.moment_id = m.id))",
+                     OR EXISTS (SELECT 1 FROM todo_links l WHERE l.moment_id = m.id))
+                AND NOT EXISTS (SELECT 1 FROM todo_links l
+                                 WHERE l.moment_id = m.id AND l.dropped IS NOT NULL)",
             corpus_id
         )
         .execute(&mut *tx)

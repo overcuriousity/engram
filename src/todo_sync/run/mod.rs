@@ -12,7 +12,7 @@ use sha2::Digest as _;
 
 use super::client::Client;
 use super::merge::Verdict;
-use super::pass::{Pair, Plan, Settings, Step, Unplaced, apply, is_current, plan};
+use super::pass::{Outcome, Pair, Plan, Settings, Step, Unplaced, apply, is_current, plan};
 use super::{Account, TodoError};
 use crate::core::Core;
 use crate::core::moments::default_zone_name;
@@ -150,7 +150,7 @@ pub struct State {
     pub shown: Option<Shown>,
     /// The titles of the repeating to-dos, which are not synced.
     pub repeating: Vec<String>,
-    /// Entries Nextcloud would not take.
+    /// Entries Nextcloud would not take, or failed on in the last pass.
     pub refused: usize,
     /// Entries engram could not read.
     pub unreadable: usize,
@@ -470,7 +470,8 @@ pub async fn state(core: &Core, account: &Account) -> Result<State> {
             .filter(|s| s.why == Why::Repeats)
             .map(|s| s.title.unwrap_or_default())
             .collect(),
-        refused: links.iter().filter(|l| l.refused.is_some()).count(),
+        refused: links.iter().filter(|l| l.refused.is_some()).count()
+            + usize::try_from(run.skipped).unwrap_or(0),
         digest: digest.unwrap_or_default(),
         held_back: run.held_back,
         unclear,
@@ -507,10 +508,9 @@ impl<'a> Sync<'a> {
         plan(self.core, &client, &self.settings()).await
     }
 
-    async fn apply(&self, plan: Plan) -> std::result::Result<(), TodoError> {
+    async fn apply(&self, plan: Plan) -> std::result::Result<Outcome, TodoError> {
         let client = Client::new(&self.account)?;
-        apply(self.core, &client, &self.settings(), plan).await?;
-        Ok(())
+        apply(self.core, &client, &self.settings(), plan).await
     }
 
     /// What a person has to put right although the sync works.
@@ -563,9 +563,12 @@ impl<'a> Sync<'a> {
         if Phase::parse(&run.phase) != Phase::Running {
             self.save(run.clone(), Phase::Running).await?;
         }
-        if let Err(e) = self.apply(plan).await {
-            self.failed(run, Phase::Running, &e).await?;
-            return Ok(false);
+        match self.apply(plan).await {
+            Ok(out) => run.skipped = i64::try_from(out.skipped).unwrap_or(0),
+            Err(e) => {
+                self.failed(run, Phase::Running, &e).await?;
+                return Ok(false);
+            }
         }
         run.last_ok = Some(self.core.clock.now());
         run.problem = advice;

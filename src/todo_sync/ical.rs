@@ -336,12 +336,34 @@ fn timed(at: i64, zone: Option<(Tz, &str)>) -> (String, String) {
     (String::new(), utc(at))
 }
 
+/// The moment a UID of engram's own names, `engram-<moment id>-<n>`, and its `n`.
+pub(super) fn own_uid(uid: &str) -> Option<(&str, u64)> {
+    let (id, n) = uid.strip_prefix("engram-")?.rsplit_once('-')?;
+    Some((id, n.parse().ok()?))
+}
+
+fn alarm(title: &str, (head, value): (&str, &str), eol: &str) -> String {
+    [
+        ("BEGIN", "VALARM"),
+        ("ACTION", "DISPLAY"),
+        ("DESCRIPTION", &escape(title)),
+        (head, value),
+        ("END", "VALARM"),
+    ]
+    .map(|(head, value)| written(head, value, eol))
+    .concat()
+}
+
+const AT_DUE: (&str, &str) = ("TRIGGER;RELATED=END", "PT0S");
+
 /// The lines of the file as they will be: an empty string is a removed line.
 struct Edit<'a> {
     lines: &'a [Line],
     todo: &'a Component,
     out: Vec<String>,
     added: String,
+    /// Goes after every property.
+    alarm: String,
     eol: &'static str,
 }
 
@@ -463,6 +485,26 @@ impl Edit<'_> {
         }
     }
 
+    /// engram's own entry went out without an alarm where it had no due, or one that was past: it
+    /// gets one with a due ahead. Any other without one is a person's.
+    fn ring_at(&mut self, at: i64, title: Option<&str>, default_tz: Tz, now: i64) {
+        let (lines, todo) = (self.lines, self.todo);
+        let is_own = todo
+            .find(lines, "UID")
+            .is_some_and(|l| own_uid(l.value.trim()).is_some());
+        let created = todo
+            .find(lines, "CREATED")
+            .and_then(|l| when(l, default_tz));
+        let went_without = due_of(todo, lines, default_tz)
+            .is_none_or(|due| created.is_some_and(|c| due.at <= c.at));
+        if !is_own || !went_without || !todo.triggers.is_empty() || at <= now {
+            return;
+        }
+        let old = || todo.find(lines, "SUMMARY").map(|l| unescape(&l.value));
+        let title = title.map(str::to_owned).or_else(old).unwrap_or_default();
+        self.alarm = alarm(&title, AT_DUE, self.eol);
+    }
+
     /// Alarms counted from a due that is going, or from nothing at all without a start.
     fn remove_orphaned_alarms(&mut self) {
         let lines = self.lines;
@@ -505,7 +547,7 @@ impl Edit<'_> {
 
     fn finish(mut self) -> String {
         let at = self.todo.insert.min(self.todo.end);
-        self.out[at].insert_str(0, &self.added);
+        self.out[at].insert_str(0, &(self.added + &self.alarm));
         self.out.concat()
     }
 }
@@ -520,6 +562,7 @@ pub fn edit(ics: &str, change: &Change, default_tz: Tz, now: i64) -> Option<Stri
         lines: &lines,
         todo,
         added: String::new(),
+        alarm: String::new(),
         eol: if ics.contains("\r\n") { "\r\n" } else { "\n" },
     };
     if let Some(title) = &change.title {
@@ -530,6 +573,9 @@ pub fn edit(ics: &str, change: &Change, default_tz: Tz, now: i64) -> Option<Stri
     }
     if let Some(due) = change.due {
         e.set_due(due, default_tz);
+        if let Some(at) = due {
+            e.ring_at(at, change.title.as_deref(), default_tz, now);
+        }
     }
     if let Some(done) = change.done {
         e.set_done(done, now);
@@ -545,7 +591,8 @@ pub fn edit(ics: &str, change: &Change, default_tz: Tz, now: i64) -> Option<Stri
     Some(e.finish())
 }
 
-/// A whole new entry, with an alarm at its due time.
+/// A whole new entry, with an alarm at its due time unless that is past: a calendar app could ring
+/// for every overdue one at once.
 pub fn create(uid: &str, side: &Side, link: Option<&str>, tz: Tz, now: i64) -> String {
     let mut out = String::new();
     let mut line = |head: &str, value: &str| out.push_str(&written(head, value, "\r\n"));
@@ -581,19 +628,18 @@ pub fn create(uid: &str, side: &Side, link: Option<&str>, tz: Tz, now: i64) -> S
     } else {
         line("STATUS", "NEEDS-ACTION");
     }
-    if side.due.is_some() {
-        line("BEGIN", "VALARM");
-        line("ACTION", "DISPLAY");
-        line("DESCRIPTION", &escape(&side.title));
+    if let Some(at) = side.due.filter(|&at| at > now) {
+        let day = utc(at);
         // A day has no hour to count from: ring at the instant engram means by it.
-        match side.due {
-            Some(at) if side.all_day => line("TRIGGER;VALUE=DATE-TIME", &utc(at)),
-            _ => line("TRIGGER;RELATED=END", "PT0S"),
-        }
-        line("END", "VALARM");
+        let trigger = match side.all_day {
+            true => ("TRIGGER;VALUE=DATE-TIME", day.as_str()),
+            false => AT_DUE,
+        };
+        out.push_str(&alarm(&side.title, trigger, "\r\n"));
     }
-    line("END", "VTODO");
-    line("END", "VCALENDAR");
+    for part in ["VTODO", "VCALENDAR"] {
+        out.push_str(&written("END", part, "\r\n"));
+    }
     out
 }
 
@@ -938,6 +984,48 @@ mod tests {
             assert_eq!(ics.contains("BEGIN:VALARM"), other.due.is_some());
             assert_eq!(read_berlin(&ics).side, other);
         }
+    }
+
+    #[test]
+    fn a_new_todo_that_is_overdue_has_no_alarm() {
+        for all_day in [false, true] {
+            let side = Side {
+                title: "Pay rent".into(),
+                due: Some(AT),
+                all_day,
+                ..Side::default()
+            };
+            let of = |now| create("engram-m1-0", &side, None, BERLIN, now);
+            assert!(of(AT - 1).contains("BEGIN:VALARM"));
+            assert!(!of(AT).contains("VALARM"));
+        }
+    }
+
+    #[test]
+    fn only_engrams_own_entry_gets_an_alarm_with_a_new_time() {
+        let new = |uid: &str, due| {
+            let side = Side {
+                title: "Pay, rent".into(),
+                due,
+                ..Side::default()
+            };
+            create(uid, &side, None, BERLIN, NOW)
+        };
+        let to = |ics: &str, at| edit(ics, &due_to(at), BERLIN, NOW).unwrap();
+        for due in [None, Some(NOW - 60)] {
+            let out = to(&new("engram-m1-0", due), AT);
+            let alarm = "BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Pay\\, rent\r\n\
+                         TRIGGER;RELATED=END:PT0S\r\nEND:VALARM\r\nEND:VTODO\r\n";
+            assert!(out.contains(alarm), "{out}");
+            assert_eq!(to(&out, AT + 60).matches("BEGIN:VALARM").count(), 1);
+            assert!(!to(&new("engram-m1-0", due), NOW - 30).contains("VALARM"));
+            assert!(!to(&new("u1", due), AT).contains("VALARM"));
+        }
+        // A person took this one out.
+        let with = new("engram-m1-0", Some(AT));
+        let (head, rest) = with.split_once("BEGIN:VALARM").unwrap();
+        let without = format!("{head}{}", rest.split_once("END:VALARM\r\n").unwrap().1);
+        assert!(!to(&without, AT + 60).contains("VALARM"));
     }
 
     #[test]

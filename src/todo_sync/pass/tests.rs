@@ -859,7 +859,7 @@ async fn a_todo_whose_deletion_did_not_go_through_brings_nothing_back() {
     let l = w.arrived().await;
     w.core.trash_artifact(&l.artifact_id).await.unwrap();
     w.nc.before_next_write(|nc| async move { nc.fail_next(500) });
-    assert_eq!(w.try_pass().await, Err(TodoError::Status(500)));
+    assert_eq!(w.pass().await.skipped, 1);
     assert_eq!(w.nc.uids("tasks"), ["u1"]);
     w.pass().await;
     assert!(w.nc.uids("tasks").is_empty() && w.open().await.is_empty());
@@ -974,11 +974,7 @@ async fn what_nextcloud_objects_to_in_one_entry_stops_no_other() {
         assert_eq!((did.written, did.refused), (1, 1), "{status}");
         w.is_quiet("refused").await;
     }
-    for (status, error) in [
-        (401, TodoError::Auth),
-        (429, TodoError::Status(429)),
-        (503, TodoError::Status(503)),
-    ] {
+    for (status, error) in [(401, TodoError::Auth), (429, TodoError::Status(429))] {
         let w = world().await;
         let l = w.arrived().await;
         w.retitle(&l.artifact_id, "Feed the cat").await;
@@ -986,6 +982,80 @@ async fn what_nextcloud_objects_to_in_one_entry_stops_no_other() {
         assert_eq!(w.try_pass().await, Err(error));
         assert_eq!(w.link().await.refused, None);
     }
+}
+
+#[tokio::test]
+async fn an_entry_nextcloud_fails_on_stops_the_pass_only_with_a_second_one() {
+    for removed in [false, true] {
+        let w = world().await;
+        let l = w.arrived().await;
+        w.put("u2", &["SUMMARY:Call home"]);
+        w.pass().await;
+        w.nc.refuse(&l.href, 500);
+        if removed {
+            w.core.trash_artifact(&l.artifact_id).await.unwrap();
+        } else {
+            w.retitle(&l.artifact_id, "Feed the cat").await;
+        }
+        w.written("Pay rent", None).await;
+        let want = |written| Outcome {
+            written,
+            refused: 0,
+            skipped: 1,
+        };
+        assert_eq!(w.pass().await, want(1), "the others are not held up");
+        assert_eq!(w.pass().await, want(0), "tried again");
+
+        let links = w.links().await;
+        let other = links.iter().find(|l| l.uid == "u2").unwrap();
+        w.nc.refuse(&other.href, 503);
+        w.retitle(&other.artifact_id, "Call them").await;
+        assert!(matches!(w.try_pass().await, Err(TodoError::Status(_))));
+
+        w.nc.accept(&l.href);
+        w.nc.accept(&other.href);
+        assert_eq!(w.pass().await.written, 2);
+        w.is_quiet("taken at last").await;
+    }
+}
+
+#[tokio::test]
+async fn an_entry_of_engrams_rings_once_it_has_a_time_ahead() {
+    let rings = |w: &World, uid: &str| {
+        let ics = w.nc.get("tasks", uid).unwrap();
+        ics.matches("BEGIN:VALARM").count()
+    };
+    let w = world().await;
+    let undated = w.written("Pay rent", None).await;
+    w.core.store.undate(&undated.id).await.unwrap();
+    let overdue = w.written("Tax", None).await;
+    let store = &w.core.store;
+    store
+        .move_moment(&overdue.id, NOW - HOUR, "Europe/Berlin")
+        .await
+        .unwrap();
+    w.put("u1", &["SUMMARY:Water the plants"]);
+    w.pass().await;
+    let theirs = w.links().await.into_iter().find(|l| l.uid == "u1");
+    let theirs = theirs.unwrap().artifact_id;
+    let uid = |m: &Moment| format!("engram-{}-0", m.id);
+    for m in [&undated, &overdue] {
+        assert_eq!(rings(&w, &uid(m)), 0);
+    }
+    for (aid, uid, alarms) in [
+        (&undated.artifact_id, uid(&undated), 1),
+        (&overdue.artifact_id, uid(&overdue), 1),
+        (&theirs, "u1".to_owned(), 0),
+    ] {
+        for at in [AT, AT + HOUR] {
+            let moved = w.core.edit_reminder(aid, at, "Europe/Berlin", None);
+            moved.await.unwrap();
+            w.pass().await;
+            assert_eq!(w.there(&uid).due, Some(at));
+            assert_eq!(rings(&w, &uid), alarms, "{uid}");
+        }
+    }
+    w.is_quiet("dated").await;
 }
 
 #[tokio::test]

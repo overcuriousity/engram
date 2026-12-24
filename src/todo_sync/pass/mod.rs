@@ -237,11 +237,13 @@ impl Plan {
     }
 }
 
-/// How many entries were written, on either side, and how many Nextcloud would not take.
+/// How many entries were written, on either side, how many Nextcloud would not take, and how many
+/// it failed on, which the next pass tries again.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Outcome {
     pub written: usize,
     pub refused: usize,
+    pub skipped: usize,
 }
 
 /// Whether a person still has this account connected, as it is here and not paused.

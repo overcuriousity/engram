@@ -1047,7 +1047,9 @@ CREATE TABLE IF NOT EXISTS todo_sync (
   -- `todo_sync::run::Shown` as JSON: what waits for a person's word.
   shown    TEXT,
   -- 1: a list that cannot be searched keeps some of the missing to-dos from being deleted here.
-  held_back INTEGER NOT NULL DEFAULT 0
+  held_back INTEGER NOT NULL DEFAULT 0,
+  -- Entries the last pass left out because Nextcloud failed on them.
+  skipped   INTEGER NOT NULL DEFAULT 0
 );
 
 -- Where a reaped artifact's text goes. Never read by search, FTS, or the

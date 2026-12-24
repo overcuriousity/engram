@@ -186,6 +186,8 @@ pub struct Run {
     pub lists: Option<String>,
     pub shown: Option<String>,
     pub held_back: bool,
+    /// Entries the last pass left out because Nextcloud failed on them.
+    pub skipped: i64,
 }
 
 impl Default for Run {
@@ -200,6 +202,7 @@ impl Default for Run {
             lists: None,
             shown: None,
             held_back: false,
+            skipped: 0,
         }
     }
 }
@@ -366,6 +369,25 @@ pub(super) async fn mark_artifact_gone(
              OR (dropped IS NOT NULL AND artifact_id = ?2)",
         GONE,
         artifact_id
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Before a source is read again: the reminders that went to Trash with their note would come back
+/// on a live one. Finished ones do not count.
+pub(super) async fn mark_trashed_gone(
+    conn: &mut sqlx::SqliteConnection,
+    corpus_id: &str,
+) -> Result<()> {
+    sqlx::query!(
+        "UPDATE todo_links SET dropped = ?
+          WHERE moment_id IN (SELECT m.id FROM moments m JOIN artifacts a ON a.id = m.artifact_id
+                               WHERE a.corpus_id = ? AND a.provenance != 'note'
+                                 AND a.status = 'trashed' AND m.done_at IS NULL)",
+        GONE,
+        corpus_id
     )
     .execute(&mut *conn)
     .await?;
@@ -555,7 +577,7 @@ impl Store {
     pub async fn todo_run(&self) -> Result<Run> {
         Ok(sqlx::query!(
             "SELECT phase, last_ok, failures, next_try, problem, account, lists, shown,
-                    held_back
+                    held_back, skipped
                FROM todo_sync WHERE id = 1"
         )
         .fetch_optional(&self.pool)
@@ -570,6 +592,7 @@ impl Store {
             lists: r.lists,
             shown: r.shown,
             held_back: r.held_back != 0,
+            skipped: r.skipped,
         })
         .unwrap_or_default())
     }
@@ -577,8 +600,9 @@ impl Store {
     pub async fn save_todo_run(&self, r: &Run) -> Result<()> {
         sqlx::query!(
             "INSERT OR REPLACE INTO todo_sync (id, phase, last_ok, failures, next_try, problem,
-                                               account, lists, shown, held_back)
-             VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                               account, lists, shown, held_back,
+                                               skipped)
+             VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             &r.phase,
             r.last_ok,
             r.failures,
@@ -587,7 +611,8 @@ impl Store {
             &r.account,
             &r.lists,
             &r.shown,
-            r.held_back
+            r.held_back,
+            r.skipped
         )
         .execute(&self.pool)
         .await?;
@@ -1100,6 +1125,7 @@ pub(crate) mod tests {
             lists: Some("[]".into()),
             shown: Some("{}".into()),
             held_back: true,
+            skipped: 1,
         };
         core.store.save_todo_run(&r).await.unwrap();
         r.failures = 3;
@@ -1121,6 +1147,7 @@ pub(crate) mod tests {
                 lists: Some("[]".into()),
                 shown: Some("{}".into()),
                 held_back: false,
+                skipped: 0,
             };
             core.store.save_todo_run(&r).await.unwrap();
             core.store.renew_todo_run().await.unwrap();
@@ -1372,6 +1399,26 @@ pub(crate) mod tests {
         assert_eq!(core.store.forget_derived_rows(&cid).await.unwrap(), 1);
         core.delete_corpus(&cid).await.unwrap();
         assert_eq!(only_link(&core).await.dropped.as_deref(), Some("{}"));
+    }
+
+    #[tokio::test]
+    async fn a_re_read_leaves_the_open_linked_reminder_of_a_note_in_trash_behind() {
+        let core = test_core().await;
+        let (cid, aid) = note(&core, "Water the plants").await;
+        let open = linked(&core, &aid, Source::Set, None).await;
+        let done = linked(&core, &aid, Source::Set, None).await;
+        let unlinked = remind(&core, &aid, Source::Set, None).await;
+        assert!(core.store.mark_done(&done.id, AT).await.unwrap());
+        core.trash_artifact(&aid).await.unwrap();
+
+        assert_eq!(core.store.forget_derived_rows(&cid).await.unwrap(), 2);
+        for (m, held, dropped) in [(&open, false, Some("{}")), (&done, true, None)] {
+            assert_eq!(core.store.is_moment_held(&m.id).await.unwrap(), held);
+            let links = core.store.todo_links(ACCOUNT).await.unwrap();
+            let l = links.iter().find(|l| l.moment_id == m.id).unwrap();
+            assert_eq!(l.dropped.as_deref(), dropped);
+        }
+        assert!(core.store.is_moment_held(&unlinked.id).await.unwrap());
     }
 
     #[tokio::test]

@@ -825,6 +825,21 @@ async fn the_page_reads_what_is_not_synced() {
     let state = w.state().await;
     assert_eq!(state.repeating, ["Pay rent"]);
     assert_eq!((state.unreadable, state.refused), (1, 1));
+
+    // One it always fails on is counted with them, for as long as it does.
+    let w = running(2).await;
+    let l = w.links().await.remove(0);
+    w.nc.refuse(&l.href, 500);
+    w.core.complete_moment(&l.moment_id).await.unwrap();
+    for _ in 0..2 {
+        w.once().await;
+        let state = w.state().await;
+        assert_eq!((state.phase, state.refused), (Phase::Running, 1));
+        assert_eq!(state.problem, None);
+    }
+    w.nc.accept(&l.href);
+    w.once().await;
+    assert_eq!(w.state().await.refused, 0);
 }
 
 #[tokio::test]
@@ -1507,6 +1522,25 @@ async fn an_answer_does_not_cover_a_pair_that_could_not_be_placed() {
     w.answer(Answer::KeepAndRestore).await;
     assert_eq!((w.phase().await, w.open().await), (Phase::Running, 8));
     assert_eq!(w.nc.uids("tasks").len(), 8);
+}
+
+/// Of the answers offered then, the page has this one.
+#[tokio::test]
+async fn keeping_after_a_restore_is_possible_where_everything_is_unclear() {
+    for n in [1, 6] {
+        let w = running(8).await;
+        w.hide(true);
+        w.delete(n, false).await;
+        let mut run = w.core.store.todo_run().await.unwrap();
+        run.phase = "review".into();
+        w.core.store.save_todo_run(&run).await.unwrap();
+        w.once().await;
+        let state = w.state().await;
+        assert_eq!((state.phase, state.unclear.len()), (Phase::Review, n));
+        assert!(state.shown.unwrap().removed_here.is_empty());
+        w.answer(Answer::KeepAndRestore).await;
+        assert_eq!((w.phase().await, w.open().await), (Phase::Running, 8));
+    }
 }
 
 /// Reminders put aside while their note is read again hide a deletion too.

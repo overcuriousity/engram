@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE todo_links SET dropped = ?\n          WHERE moment_id IN (SELECT m.id FROM moments m JOIN artifacts a ON a.id = m.artifact_id\n                               WHERE a.corpus_id = ? AND a.provenance != 'note'\n                                 AND a.status = 'trashed' AND m.done_at IS NULL)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "3de4cc0572683cd52713f4118157a3ba4ea0d937882bcb750fd3026e4ce674df"
+}

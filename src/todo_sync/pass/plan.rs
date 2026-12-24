@@ -406,12 +406,6 @@ fn series_list(
     remote.ticked.contains(list).then(|| list.clone())
 }
 
-/// The moment a UID of engram's own names, `engram-<moment id>-<n>`, and its `n`.
-fn own_uid(uid: &str) -> Option<(&str, u64)> {
-    let (id, n) = uid.strip_prefix("engram-")?.rsplit_once('-')?;
-    Some((id, n.parse().ok()?))
-}
-
 fn changes(verdict: &Verdict) -> bool {
     match verdict {
         Verdict::Same => false,
@@ -697,7 +691,7 @@ impl Planner<'_> {
             return;
         }
         if let Some(old) = &renews {
-            let n = own_uid(old).filter(|(id, _)| *id == link.moment_id);
+            let n = ical::own_uid(old).filter(|(id, _)| *id == link.moment_id);
             let n = n.map_or(0, |(_, n)| n + 1);
             link.uid = format!("engram-{}-{n}", link.moment_id);
         }
@@ -775,7 +769,7 @@ impl Planner<'_> {
                 self.note_seen(e, Why::Done, None);
                 continue;
             }
-            let ours = own_uid(&todo.uid).map(|(id, _)| id);
+            let ours = ical::own_uid(&todo.uid).map(|(id, _)| id);
             if ours.is_some_and(|id| linked.contains(id)) || !uids.insert(todo.uid.clone()) {
                 self.note_seen(e, Why::Twice, title);
                 continue;

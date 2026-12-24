@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT phase, last_ok, failures, next_try, problem, account, lists, shown,\n                    held_back\n               FROM todo_sync WHERE id = 1",
+  "query": "SELECT phase, last_ok, failures, next_try, problem, account, lists, shown,\n                    held_back, skipped\n               FROM todo_sync WHERE id = 1",
   "describe": {
     "columns": [
       {
@@ -101,6 +101,17 @@
             "name": "held_back"
           }
         }
+      },
+      {
+        "name": "skipped",
+        "ordinal": 9,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "todo_sync",
+            "name": "skipped"
+          }
+        }
       }
     ],
     "parameters": {
@@ -115,8 +126,9 @@
       true,
       true,
       true,
+      false,
       false
     ]
   },
-  "hash": "f5ddc3c242eb3c7b73224229441a3a6a48abf195d4bee9a791e5ccdef1931118"
+  "hash": "e9035998cef7171f577483c881874e7fc894db8978941fbd737c6ef59438e7bc"
 }
