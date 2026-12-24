@@ -793,9 +793,8 @@ impl Store {
 }
 
 async fn adopt_into_own_series_on(conn: &mut sqlx::SqliteConnection, id: &str) -> Result<()> {
-    {
-        sqlx::query!(
-            "UPDATE moments SET series_id = ?
+    sqlx::query!(
+        "UPDATE moments SET series_id = ?
               WHERE series_id IS NULL
                 AND (id = ?
                      OR (kind = 'due'
@@ -803,21 +802,19 @@ async fn adopt_into_own_series_on(conn: &mut sqlx::SqliteConnection, id: &str) -
                                              WHERE id = ? AND series_id IS NULL)
                          AND rule = (SELECT rule FROM moments
                                       WHERE id = ? AND series_id IS NULL)))",
-            id,
-            id,
-            id,
-            id
-        )
-        .execute(&mut *conn)
-        .await?;
-        Ok(())
-    }
+        id,
+        id,
+        id,
+        id
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
-/// `source = 'armed'` and untouched only: a row this completion did not create, or with a
-/// history or a name of its own, is not the undo's to delete. Nor is one linked to a repeating
-/// to-do where `reopened` has a to-do of its own: that link could not move to it, and both dates
-/// stay open. `label` is the finished row's.
+/// Only an untouched row that this completion armed is the undo's to delete. Nor one linked to a
+/// repeating to-do where `reopened` has a to-do of its own: that link could not move there, so both
+/// dates stay open. `label` is the finished row's.
 async fn delete_armed_occurrence(
     conn: &mut sqlx::SqliteConnection,
     reopened: &str,
@@ -857,10 +854,9 @@ async fn has_later_in_series(conn: &mut sqlx::SqliteConnection, id: &str) -> Res
     Ok(n > 0)
 }
 
-/// `delete_armed_occurrence` within the row's own series. First the row at `reckoned`, even if it
-/// was moved there, unless one written before it was finished since: that one armed it. Else the
-/// row written next, whatever date it was given, if nobody touched it and this one was done. Where
-/// the to-do repeats on a server too, a notification does not spare it: there is one open date there.
+/// `delete_armed_occurrence` within the row's own series: the row at `reckoned`, unless one finished
+/// since armed it, else the untouched row written next, if this one was done. A notification does
+/// not spare it where the to-do repeats on a server, which has one open date.
 async fn delete_armed_successor(
     conn: &mut sqlx::SqliteConnection,
     id: &str,
@@ -1189,14 +1185,24 @@ impl Store {
             .fetch_one(&mut *tx)
             .await?;
             // A to-do that repeats on a server has one open date there, so one that was put back
-            // beside a later one arms no third.
+            // beside a later one arms no third. That one may head a series of its own by now, given
+            // anew in the form after `d` had armed it.
             let later: i64 = sqlx::query_scalar!(
-                "SELECT COUNT(*) FROM moments d JOIN moments o ON o.series_id = d.series_id
+                "SELECT COUNT(*) FROM moments d JOIN moments o
+                     ON o.series_id = d.series_id OR o.artifact_id = d.artifact_id
                   WHERE d.id = ? AND o.kind = 'due' AND o.done_at IS NULL
                     AND COALESCE(o.slot, o.at) > COALESCE(d.slot, d.at)
-                    AND EXISTS (SELECT 1 FROM todo_links l JOIN moments r ON r.id = l.moment_id
-                                 WHERE r.series_id = d.series_id AND l.series IS NOT NULL
-                                   AND l.dropped IS NULL)",
+                    AND ((o.series_id = d.series_id
+                          AND EXISTS (SELECT 1 FROM todo_links l JOIN moments r ON r.id = l.moment_id
+                                       WHERE r.series_id = d.series_id AND l.series IS NOT NULL
+                                         AND l.dropped IS NULL))
+                         OR EXISTS (SELECT 1 FROM todo_links l JOIN moments h
+                                       ON h.id = o.series_id
+                                     WHERE l.moment_id = o.id AND l.series IS NOT NULL
+                                       AND l.dropped IS NULL AND h.source = 'armed'
+                                       AND h.series_id <> d.series_id
+                                       AND h.artifact_id = d.artifact_id AND h.label IS d.label
+                                       AND (h.created_at, h.id) > (d.created_at, d.id)))",
                 id
             )
             .fetch_one(&mut *tx)
@@ -1431,10 +1437,9 @@ impl Store {
         next_linked_on(&mut *self.pool.acquire().await?, id, Some(account)).await
     }
 
-    /// `next` after a row that is done already, where its completion armed nothing. `None`, and
-    /// nothing written, where the row is open again. An open row that stands for that date, or for
-    /// one the server leaves out before it, is taken over as it is. Also `None` where such a row, or
-    /// a later one, has a to-do of its own: see `is_next_linked`.
+    /// `next` after a row done already, whose completion armed nothing. An open row for that date, or
+    /// for one the server leaves out before it, is taken over as it is. `None`, and nothing written,
+    /// where the row is open again or a later one has a to-do of its own: see `is_next_linked`.
     pub async fn arm_after(&self, id: &str, next: &NewMoment) -> Result<Option<String>> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if moment_on(&mut tx, id)

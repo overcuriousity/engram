@@ -228,7 +228,7 @@ async fn moved_and_ticked_at_once_is_as_with_a_pass_between() {
 /// Mondays undone on the evening after, day by day. The next date had been announced, or put off.
 #[tokio::test]
 async fn an_undo_after_the_next_date_was_announced_leaves_one_series() {
-    for touch in ["nothing", "announced", "put off"] {
+    for touch in ["nothing", "announced", "put off", "moved in the form"] {
         for between in [true, false] {
             let case = format!("{touch}, a pass between: {between}");
             let mut w = world().await;
@@ -258,6 +258,11 @@ async fn an_undo_after_the_next_date_was_announced_leaves_one_series() {
                     store.mark_notified(&ids, day(0) + 12 * HOUR).await.unwrap();
                 }
                 "put off" => assert!(store.snooze(&second.id, day(1) + HOUR).await.unwrap()),
+                "moved in the form" => {
+                    let (aid, rule) = (&second.artifact_id, second.rule.as_deref());
+                    let edit = w.core.edit_reminder(aid, day(1) + HOUR, &second.tz, rule);
+                    edit.await.unwrap();
+                }
                 _ => {}
             }
             w.core.uncomplete_moment(&first.id).await.unwrap();
@@ -265,14 +270,17 @@ async fn an_undo_after_the_next_date_was_announced_leaves_one_series() {
                 w.pass().await;
             }
             w.is_quiet(&format!("{case}: undone")).await;
-            let is_spared = touch == "put off";
+            let is_moved = touch == "moved in the form";
+            let is_spared = is_moved || touch == "put off";
+            // Every day an hour later, from the one that was moved on.
+            let day_of = |n: i64| day(n) + if is_moved && n > 0 { HOUR } else { 0 };
             assert_eq!(w.open().await.len(), 1 + usize::from(is_spared), "{case}");
             // From here on every reminder is ticked on its day.
             for n in 0..4 {
                 w.core.clock = Clock::Fixed(day(n) + 2 * HOUR);
                 let rows = w.core.store.calendar_rows(i64::MAX).await.unwrap();
                 for r in rows.iter().map(|r| &r.moment) {
-                    if r.slot.or(r.at) == Some(day(n)) {
+                    if r.slot.or(r.at) == Some(day_of(n)) {
                         assert!(w.core.complete_moment(&r.id).await.unwrap(), "{case}");
                     }
                 }
@@ -285,11 +293,11 @@ async fn an_undo_after_the_next_date_was_announced_leaves_one_series() {
                 let due = if n == 0 && is_spared {
                     day(1) + HOUR
                 } else {
-                    day(n + 1)
+                    day_of(n + 1)
                 };
                 assert_eq!(open, [("Vitamins".into(), Some(due))], "{case}");
                 // The one put off had gone out by itself: the entry waits until that is done.
-                let is_waiting = n == 0 && is_spared && !between;
+                let is_waiting = n == 0 && touch == "put off" && !between;
                 let there = if is_waiting { day(0) } else { due };
                 assert_eq!(w.there("s1").due, Some(there), "{case}");
                 let uids = w.nc.uids("tasks");

@@ -65,7 +65,7 @@ pub struct Link {
     /// `keep_todo_link`, and over once the to-do is found or written again.
     pub keep: bool,
     /// Where the to-do itself repeats. `moment_id` is then the row of its open date; see
-    /// `follow_series`. `None` for what only engram repeats: there each date has its own link.
+    /// `follow_open_rows`. `None` for what only engram repeats: there each date has its own link.
     pub series: Option<Series>,
 }
 
@@ -325,11 +325,9 @@ async fn withdraw_refusal(conn: &mut sqlx::SqliteConnection, corpus_id: &str) ->
     Ok(())
 }
 
-/// A date ticked in engram opens the next row at once, and the link follows at the next pass. What
-/// a person does between the two is about the open row, so it follows now: before anything that
-/// marks links or changes their rows, in the same transaction. Never to an earlier date, which is
-/// one reopened. After the last date there is no open
-/// row, and the finished one keeps the link.
+/// A date ticked in engram opens the next row at once, and what a person does before the next pass is
+/// about that one: so links follow before anything marks them or changes their rows, in the same
+/// transaction. Never to an earlier date, which is one reopened; after the last one they stay.
 async fn follow_open_rows(conn: &mut sqlx::SqliteConnection) -> Result<()> {
     // `MIN` picks the row that `open` is read from.
     let behind = sqlx::query!(
@@ -406,10 +404,8 @@ pub(super) async fn move_linked_on(
 }
 
 /// After a reopening deleted the row its completion had armed. The to-do of that one date goes for
-/// good; a to-do that repeats itself is still there, and its link goes back to the reopened row.
-/// Its `series` stays, which tells the pass that the date was put back. It never gets the mark,
-/// which would end the whole to-do: where the reopened row has a link of its own, `reopen` deletes
-/// nothing.
+/// good; the link of one that repeats goes back to the reopened row, never marked, which would end
+/// the whole to-do. Its `series` stays and tells the pass that the date was put back.
 pub(super) async fn take_back_armed(
     conn: &mut sqlx::SqliteConnection,
     gone: &str,
@@ -493,11 +489,9 @@ pub(super) async fn mark_corpus_gone(
     Ok(())
 }
 
-/// An upsert, except that `dropped` stands while the link names the same moment: a person may
-/// have removed the reminder after the pass read the link. `restore_dropped` clears it, and so
-/// does a link given another moment. Of `edited` only `settled` goes, for the same reason. The link
-/// of a series may have moved on since, so it is given another moment only where that one is open:
-/// what is finished or gone is what the pass read before. Within a transaction.
+/// An upsert, within a transaction, that keeps what a person did after the pass read the link:
+/// `dropped` stands while the moment is the same, and of `edited` only `settled` goes. The link of a
+/// series is given another moment only where that one is open, as it may have moved on since.
 pub(super) async fn save_on(
     conn: &mut sqlx::SqliteConnection,
     l: &Link,
@@ -630,39 +624,6 @@ impl Store {
         follow_moments(&mut tx).await?;
         tx.commit().await?;
         Ok(())
-    }
-
-    /// The link points at the row now open, and `series` says which date that is; `None` where the
-    /// repetition ended. False, and nothing changed, where the row is gone again: a link to nothing
-    /// would tell neither a removal nor a date.
-    pub async fn follow_series(
-        &self,
-        account: &str,
-        uid: &str,
-        moment_id: &str,
-        series: Option<&Series>,
-    ) -> Result<bool> {
-        let series = json_of_series(series)?;
-        // As in `save_on`: a removal stands for the moment it was about.
-        let n = sqlx::query!(
-            "UPDATE todo_links
-                SET dropped = CASE WHEN moment_id = ?1 THEN dropped END,
-                    moment_id = ?1, series = ?2,
-                    artifact_id = COALESCE((SELECT artifact_id FROM moments WHERE id = ?1),
-                                           artifact_id)
-              WHERE account = ?3 AND uid = ?4
-                AND (moment_id = ?1
-                     OR EXISTS (SELECT 1 FROM moments WHERE id = ?1)
-                     OR EXISTS (SELECT 1 FROM held_moments WHERE id = ?1))",
-            moment_id,
-            series,
-            account,
-            uid
-        )
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        Ok(n > 0)
     }
 
     pub async fn delete_todo_link(&self, account: &str, uid: &str) -> Result<()> {
@@ -1224,14 +1185,16 @@ pub(crate) mod tests {
             .unwrap()
     }
 
+    /// As a pass leaves the link.
     async fn follow(core: &Core, m: &Moment) {
-        let s = Series {
+        let mut l = only_link(core).await;
+        l.moment_id.clone_from(&m.id);
+        l.series = Some(Series {
             slot: m.at.unwrap(),
             left: Some(3),
             ..series()
-        };
-        let follows = core.store.follow_series(ACCOUNT, "u1", &m.id, Some(&s));
-        assert!(follows.await.unwrap());
+        });
+        core.store.settle_todo_link(&l).await.unwrap();
     }
 
     async fn is_refused(core: &Core, corpus_id: &str) -> bool {
@@ -1859,12 +1822,14 @@ pub(crate) mod tests {
         assert_eq!((Some(s.slot), s.left), (next.at, Some(3)));
         assert_eq!(s.lines, series().lines);
 
-        let store = &core.store;
-        let gone = store.follow_series(ACCOUNT, "u1", "nothing", None);
-        assert!(!gone.await.unwrap());
+        // A link to nothing would tell neither a removal nor a date.
+        let mut l = only_link(&core).await;
+        l.moment_id = "nothing".into();
+        core.store.settle_todo_link(&l).await.unwrap();
         assert_eq!(only_link(&core).await.moment_id, next.id);
-        let ended = store.follow_series(ACCOUNT, "u1", &next.id, None);
-        assert!(ended.await.unwrap());
+        l.moment_id.clone_from(&next.id);
+        l.series = None;
+        core.store.settle_todo_link(&l).await.unwrap();
         assert_eq!(only_link(&core).await.series, None);
     }
 
@@ -1928,6 +1893,37 @@ pub(crate) mod tests {
         let l = only_link(&core).await;
         assert_eq!((&l.moment_id, l.dropped.as_ref()), (&second.id, None));
         assert_eq!(l.series, before.series, "what the server has is known yet");
+    }
+
+    /// The one open date of the server is no reason to end a reminder of engram's own.
+    #[tokio::test]
+    async fn an_own_reminder_beside_a_series_goes_on() {
+        for restated in [false, true] {
+            let core = test_core().await;
+            let (_, aid) = note(&core, "Water the plants").await;
+            let first = in_series(&core, &aid).await;
+            let next = tick(&core, &first).await;
+            let later = next.at.unwrap() + 30 * 86_400;
+            core.store
+                .move_moment(&next.id, later, "UTC")
+                .await
+                .unwrap();
+            if restated {
+                let rule = Some("FREQ=DAILY");
+                assert!(core.store.restate_rule(&next.id, rule).await.unwrap());
+            }
+            let own = remind(&core, &aid, Source::Set, Some("FREQ=WEEKLY")).await;
+            assert!(core.complete_moment(&own.id).await.unwrap());
+            let rows = core.store.calendar_rows(i64::MAX).await.unwrap();
+            let weekly = |r: &&crate::store::moments::DueRow| {
+                r.moment.rule.as_deref() == Some("FREQ=WEEKLY") && r.moment.done_at.is_none()
+            };
+            assert_eq!(
+                rows.iter().filter(weekly).count(),
+                1,
+                "restated: {restated}"
+            );
+        }
     }
 
     #[tokio::test]
