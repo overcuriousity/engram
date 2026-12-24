@@ -2,7 +2,8 @@
 //! only where it is still as it was read.
 //!
 //! Nothing leaves for another origin than the account's, and errors carry no address, name or
-//! entry.
+//! entry. A gone entry deletes its reminder, so an answer that is not whole is an error and never
+//! a shorter list.
 
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ use crate::web::dav::xml::{CALDAV, DAV, escape};
 const MAX_BODY: usize = 64 * 1024 * 1024;
 const BATCH: usize = 50;
 const MAX_REDIRECTS: usize = 5;
+const NEXTCLOUD: &str = "http://nextcloud.com/ns";
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// Somebody waits on the page while the address is first tried.
 const FIRST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -39,6 +41,8 @@ pub struct Entry {
 
 pub struct Client {
     http: reqwest::Client,
+    /// Follows no redirect: a write lands where it was aimed or not at all.
+    writer: reqwest::Client,
     /// The address as entered, without user info.
     base: Url,
     user: String,
@@ -51,9 +55,11 @@ impl std::fmt::Debug for Client {
     }
 }
 
-/// One `<response>` of a multistatus: its href and the properties that were found.
+/// One `<response>` of a multistatus: its href, a status of its own where it has one, and the
+/// properties that were found.
 struct Item<'a, 'i> {
-    href: &'a str,
+    href: Option<&'a str>,
+    status: Option<u16>,
     props: Vec<roxmltree::Node<'a, 'i>>,
 }
 
@@ -94,11 +100,18 @@ fn items<'a, 'i>(doc: &'a roxmltree::Document<'i>) -> impl Iterator<Item = Item<
     let responses = doc.root_element().children();
     responses
         .filter(|n| n.has_tag_name((DAV, "response")))
-        .filter_map(|response| {
+        .map(|response| {
             let child = |n: roxmltree::Node<'a, 'i>, name| {
                 n.children().find(|c| c.has_tag_name((DAV, name)))
             };
-            let href = child(response, "href")?.text()?.trim();
+            let href = child(response, "href")
+                .and_then(|h| h.text())
+                .map(str::trim);
+            // Unreadable as a number counts as a failure, not as no status.
+            let status = child(response, "status").map(|s| {
+                let code = s.text().and_then(|t| t.split_whitespace().nth(1));
+                code.and_then(|c| c.parse().ok()).unwrap_or(0)
+            });
             let props = response
                 .children()
                 .filter(|n| n.has_tag_name((DAV, "propstat")))
@@ -110,7 +123,11 @@ fn items<'a, 'i>(doc: &'a roxmltree::Document<'i>) -> impl Iterator<Item = Item<
                 .filter_map(|ps| child(ps, "prop"))
                 .flat_map(|p| p.children().filter(|c| c.is_element()))
                 .collect();
-            Some(Item { href, props })
+            Item {
+                href,
+                status,
+                props,
+            }
         })
 }
 
@@ -140,7 +157,8 @@ fn check(status: StatusCode) -> Result<(), TodoError> {
 
 fn etag_of(resp: &Response) -> Option<String> {
     let etag = resp.headers().get(header::ETAG)?.to_str().ok()?;
-    Some(etag.to_owned())
+    // `If-Match` never matches a weak one.
+    (!etag.is_empty() && !etag.starts_with("W/")).then(|| etag.to_owned())
 }
 
 /// The UID where it is safe in a path; else what is safe of it, and a digest to keep it apart.
@@ -170,21 +188,26 @@ impl Client {
         base.set_query(None);
         base.set_fragment(None);
         let origin = base.clone();
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(TIMEOUT)
-            .user_agent("engram")
-            .redirect(redirect::Policy::custom(move |hop| {
-                if hop.previous().len() > MAX_REDIRECTS || !same_origin(hop.url(), &origin) {
-                    hop.error("redirect refused")
-                } else {
-                    hop.follow()
-                }
-            }))
-            .build()
-            .map_err(|_| TodoError::Unreachable)?;
+        let build = |policy| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(TIMEOUT)
+                .user_agent("engram")
+                .redirect(policy)
+                .build()
+                .map_err(|_| TodoError::Unreachable)
+        };
+        let http = build(redirect::Policy::custom(move |hop| {
+            if hop.previous().len() > MAX_REDIRECTS || !same_origin(hop.url(), &origin) {
+                hop.error("redirect refused")
+            } else {
+                hop.follow()
+            }
+        }))?;
+        let writer = build(redirect::Policy::none())?;
         Ok(Client {
             http,
+            writer,
             base,
             user: a.user.clone(),
             password: a.password.clone(),
@@ -200,15 +223,23 @@ impl Client {
         Ok(url)
     }
 
-    /// An href out of an answer as a path, as the server wrote it; `None` for another origin.
+    /// An href out of an answer as a path, as the server wrote it; `None` for another server.
+    /// A proxy may leave the other of `http` and `https` in it; only the path is used.
     fn path_of(&self, from: &Url, href: &str) -> Option<String> {
         let url = from.join(href.trim()).ok()?;
-        same_origin(&url, &self.base).then(|| url.path().to_owned())
+        let web = matches!(url.scheme(), "http" | "https");
+        let ours = web && url.host() == self.base.host() && url.port() == self.base.port();
+        ours.then(|| url.path().to_owned())
     }
 
-    fn request(&self, method: &str, url: Url) -> Result<RequestBuilder, TodoError> {
+    fn request(
+        &self,
+        http: &reqwest::Client,
+        method: &str,
+        url: Url,
+    ) -> Result<RequestBuilder, TodoError> {
         let method = Method::from_bytes(method.as_bytes()).map_err(|_| TodoError::Unreadable)?;
-        let request = self.http.request(method, url);
+        let request = http.request(method, url);
         Ok(request.basic_auth(&self.user, Some(&self.password)))
     }
 
@@ -223,7 +254,7 @@ impl Client {
         timeout: Duration,
     ) -> Result<(Url, String), TodoError> {
         let mut resp = self
-            .request(method, url)?
+            .request(&self.http, method, url)?
             .header("Depth", depth)
             .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
             .timeout(timeout)
@@ -308,7 +339,7 @@ impl Client {
 
     /// The calendars that take to-dos.
     pub async fn lists(&self) -> Result<Vec<List>, TodoError> {
-        const BODY: &str = r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:resourcetype/><d:displayname/><c:supported-calendar-component-set/><d:current-user-privilege-set/></d:prop></d:propfind>"#;
+        const BODY: &str = r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:resourcetype/><d:displayname/><c:supported-calendar-component-set/><d:current-user-privilege-set/><x:deleted-calendar xmlns:x="http://nextcloud.com/ns"/></d:prop></d:propfind>"#;
         let home = self.home().await?;
         let (from, text) = self
             .multistatus("PROPFIND", home, "1", BODY.into(), TIMEOUT)
@@ -316,6 +347,12 @@ impl Client {
         let doc = parse(&text)?;
         let lists: Vec<List> = items(&doc)
             .filter(|item| item.holds(DAV, "resourcetype", (CALDAV, "calendar")))
+            // Nextcloud lists a deleted calendar while it is in the trash bin.
+            .filter(|item| {
+                let mark = "deleted-calendar";
+                item.prop(NEXTCLOUD, mark).is_none()
+                    && !item.holds(DAV, "resourcetype", (NEXTCLOUD, mark))
+            })
             // A calendar that names no components takes all of them.
             .filter(|item| {
                 item.prop(CALDAV, "supported-calendar-component-set")
@@ -327,7 +364,7 @@ impl Client {
                     })
             })
             .filter_map(|item| {
-                let href = self.path_of(&from, item.href)?;
+                let href = self.path_of(&from, item.href?)?;
                 let name = item
                     .text(DAV, "displayname")
                     .filter(|n| !n.trim().is_empty())
@@ -372,19 +409,39 @@ impl Client {
         self.multistatus("REPORT", url, "1", body, TIMEOUT).await
     }
 
+    /// The entries a REPORT answered with, by path. Only one the server calls gone is left out;
+    /// whatever else is not a whole entry fails the answer.
+    fn answered<'a, 'i>(
+        &self,
+        list: &str,
+        from: &Url,
+        doc: &'a roxmltree::Document<'i>,
+    ) -> Result<Vec<(String, Item<'a, 'i>)>, TodoError> {
+        let list = self.url_of(list)?;
+        let mut answered = Vec::new();
+        for item in items(doc) {
+            let path = item.href.and_then(|h| self.path_of(from, h));
+            let path = path.ok_or(TodoError::Unreadable)?;
+            match item.status {
+                None | Some(200) => answered.push((path, item)),
+                Some(404) if path.trim_end_matches('/') != list.path().trim_end_matches('/') => {}
+                // Among them 507 on the list: Nextcloud cut the answer short.
+                Some(_) => return Err(TodoError::Unreadable),
+            }
+        }
+        Ok(answered)
+    }
+
     /// Href and ETag of every to-do in the list. Events in the same calendar are not asked for.
     pub async fn etags(&self, list: &str) -> Result<Vec<(String, String)>, TodoError> {
         const FILTER: &str = r#"<c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VTODO"/></c:comp-filter></c:filter>"#;
         let (from, text) = self.report(list, "calendar-query", "", FILTER).await?;
         let doc = parse(&text)?;
-        items(&doc)
-            .filter_map(|item| {
-                let href = self.path_of(&from, item.href)?;
-                // An entry left out would look deleted, so one without an ETag fails the whole.
-                Some(match item.text(DAV, "getetag") {
-                    Some(etag) => Ok((href, etag.to_owned())),
-                    None => Err(TodoError::Unreadable),
-                })
+        let answered = self.answered(list, &from, &doc)?.into_iter();
+        answered
+            .map(|(href, item)| {
+                let etag = item.text(DAV, "getetag").ok_or(TodoError::Unreadable)?;
+                Ok((href, etag.to_owned()))
             })
             .collect()
     }
@@ -401,17 +458,28 @@ impl Client {
                 .report(list, "calendar-multiget", "<c:calendar-data/>", &named)
                 .await?;
             let doc = parse(&text)?;
-            entries.extend(items(&doc).filter_map(|item| self.entry(&from, &item)));
+            entries.extend(self.entries(list, &from, &doc)?);
         }
         Ok(entries)
     }
 
-    fn entry(&self, from: &Url, item: &Item<'_, '_>) -> Option<Entry> {
-        Some(Entry {
-            href: self.path_of(from, item.href)?,
-            etag: item.text(DAV, "getetag")?.to_owned(),
-            ics: item.text(CALDAV, "calendar-data")?.to_owned(),
-        })
+    fn entries(
+        &self,
+        list: &str,
+        from: &Url,
+        doc: &roxmltree::Document<'_>,
+    ) -> Result<Vec<Entry>, TodoError> {
+        let answered = self.answered(list, from, doc)?.into_iter();
+        answered
+            .map(|(href, item)| {
+                let text = |ns, name| item.text(ns, name).map(str::to_owned);
+                Ok(Entry {
+                    href,
+                    etag: text(DAV, "getetag").ok_or(TodoError::Unreadable)?,
+                    ics: text(CALDAV, "calendar-data").ok_or(TodoError::Unreadable)?,
+                })
+            })
+            .collect()
     }
 
     /// Whether the list holds a to-do with this UID.
@@ -425,8 +493,9 @@ impl Client {
             .await?;
         let doc = parse(&text)?;
         // `text-match` also finds a UID that only holds this one.
-        Ok(items(&doc)
-            .filter_map(|item| self.entry(&from, &item))
+        Ok(self
+            .entries(list, &from, &doc)?
+            .iter()
             .any(|e| ical::read(&e.ics, Tz::UTC).is_some_and(|t| t.uid == uid)))
     }
 
@@ -437,7 +506,7 @@ impl Client {
         ics: &str,
     ) -> Result<Option<String>, TodoError> {
         let resp = self
-            .request("PUT", url)?
+            .request(&self.writer, "PUT", url)?
             .header(condition.0, condition.1)
             .header(header::CONTENT_TYPE, "text/calendar; charset=utf-8")
             .body(ics.to_owned())
@@ -469,15 +538,22 @@ impl Client {
         etag: &str,
         ics: &str,
     ) -> Result<Option<String>, TodoError> {
+        // An empty `If-Match` may pass as none at all.
+        if etag.is_empty() {
+            return Err(TodoError::Changed);
+        }
         let url = self.url_of(href)?;
         self.put(url, (header::IF_MATCH, etag), ics).await
     }
 
     /// Done too where the entry is gone already.
     pub async fn delete(&self, href: &str, etag: &str) -> Result<(), TodoError> {
+        if etag.is_empty() {
+            return Err(TodoError::Changed);
+        }
         let url = self.url_of(href)?;
         let resp = self
-            .request("DELETE", url.clone())?
+            .request(&self.writer, "DELETE", url.clone())?
             .header(header::IF_MATCH, etag)
             .send()
             .await
@@ -486,7 +562,8 @@ impl Client {
             Err(TodoError::NotFound) => Ok(()),
             // SabreDAV fails `If-Match` on a gone entry before it would say 404.
             Err(TodoError::Changed) => {
-                let there = self.request("GET", url)?.send().await.map_err(sent)?;
+                let get = self.request(&self.writer, "GET", url)?;
+                let there = get.send().await.map_err(sent)?;
                 match check(there.status()) {
                     Err(TodoError::NotFound) => Ok(()),
                     Ok(()) => Err(TodoError::Changed),
@@ -779,5 +856,157 @@ mod tests {
             }
         }
         assert_eq!(account.key(), format!("{USER}@{}", nc.url()));
+    }
+
+    /// A `<response>` as the fake writes it; `rest` follows the href.
+    fn answered(href: &str, rest: &str) -> String {
+        format!("<d:response><d:href>{href}</d:href>{rest}</d:response>")
+    }
+
+    fn found(props: &str) -> String {
+        format!(
+            "<d:propstat><d:prop>{props}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"
+        )
+    }
+
+    fn status(line: &str) -> String {
+        format!("<d:status>HTTP/1.1 {line}</d:status>")
+    }
+
+    /// What `etags`, `fetch` and `find_uid` make of a REPORT answer with `extra` in it.
+    async fn reads(extra: &str) -> [Result<usize, TodoError>; 3] {
+        let (nc, client, list) = server().await;
+        let href = nc.put("tasks", "u1", &todo("u1", "a"));
+        nc.extra_response(extra);
+        [
+            client.etags(&list).await.map(|e| e.len()),
+            client.fetch(&list, &[href]).await.map(|e| e.len()),
+            client.find_uid(&list, "u1").await.map(usize::from),
+        ]
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_answer_is_unreadable_not_a_shorter_one() {
+        let list = FakeCalDav::start().await.list_href("tasks");
+        let entry = format!("{list}u2.ics");
+        let data = found("<d:getetag>\"2\"</d:getetag><cal:calendar-data>x</cal:calendar-data>");
+        let mut cases = vec![
+            // Cut short: Nextcloud says so on the collection.
+            answered(&list, &status("507 Insufficient Storage")),
+            answered(&entry, &status("403 Forbidden")),
+            answered(&entry, &status("500 Internal Server Error")),
+            answered(
+                &entry,
+                &found("<d:getcontenttype>text/calendar</d:getcontenttype>"),
+            ),
+            answered("http://elsewhere.invalid/u2.ics", &data),
+            answered("https://127.0.0.1:1/u2.ics", &data),
+            format!("<d:response>{data}</d:response>"),
+        ];
+        for case in cases.drain(..) {
+            let unreadable = Err(TodoError::Unreadable);
+            assert_eq!(
+                reads(&case).await,
+                [unreadable.clone(), unreadable.clone(), unreadable],
+                "{case}"
+            );
+        }
+        let gone = answered(&entry, &status("404 Not Found"));
+        assert_eq!(reads(&gone).await, [Ok(1), Ok(1), Ok(1)]);
+    }
+
+    #[tokio::test]
+    async fn an_entry_without_its_data_is_unreadable() {
+        let (nc, client, list) = server().await;
+        let entry = format!("{list}u2.ics");
+        let refused = "<d:propstat><d:prop><cal:calendar-data/></d:prop><d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat>";
+        nc.extra_response(&answered(
+            &entry,
+            &format!("{}{refused}", found("<d:getetag>\"2\"</d:getetag>")),
+        ));
+        let hrefs = [entry];
+        assert_eq!(
+            client.fetch(&list, &hrefs).await,
+            Err(TodoError::Unreadable)
+        );
+        assert_eq!(
+            client.find_uid(&list, "u1").await,
+            Err(TodoError::Unreadable)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_proxy_that_writes_the_other_scheme_is_understood() {
+        let (nc, client, list) = server().await;
+        let abroad = nc.url().replace("http:", "https:");
+        nc.extra_response(&answered(
+            &format!("{abroad}{list}u2.ics"),
+            &found("<d:getetag>\"2\"</d:getetag>"),
+        ));
+        assert_eq!(
+            client.etags(&list).await.unwrap(),
+            [(format!("{list}u2.ics"), "\"2\"".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn nothing_is_written_without_an_etag() {
+        let (nc, client, _) = server().await;
+        let href = nc.put("tasks", "u1", &todo("u1", "a"));
+        assert_eq!(
+            client.update(&href, "", &todo("u1", "b")).await,
+            Err(TodoError::Changed)
+        );
+        assert_eq!(client.delete(&href, "").await, Err(TodoError::Changed));
+        assert_eq!(nc.requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_write_follows_no_redirect() {
+        let (nc, client, list) = server().await;
+        let href = nc.put("tasks", "u1", &todo("u1", "a"));
+        let (_, etag) = client.etags(&list).await.unwrap().remove(0);
+        for status in [301, 302, 303, 307, 308] {
+            nc.redirect_next(status);
+            assert_eq!(
+                client.update(&href, &etag, &todo("u1", "b")).await,
+                Err(TodoError::Redirect)
+            );
+            nc.redirect_next(status);
+            assert_eq!(client.delete(&href, &etag).await, Err(TodoError::Redirect));
+            nc.redirect_next(status);
+            assert_eq!(
+                client.create(&list, "u2", &todo("u2", "b")).await,
+                Err(TodoError::Redirect)
+            );
+        }
+        assert_eq!(nc.get("tasks", "u1").unwrap(), todo("u1", "a"));
+        assert_eq!(nc.uids("tasks"), ["u1"]);
+    }
+
+    #[tokio::test]
+    async fn an_etag_that_cannot_be_matched_is_none() {
+        let (nc, client, list) = server().await;
+        for (uid, etag) in [("u1", "W/\"1\""), ("u2", "")] {
+            nc.answer_puts_with_etag(etag);
+            let (_, got) = client.create(&list, uid, &todo(uid, "a")).await.unwrap();
+            assert_eq!(got, None, "{etag}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_calendar_in_the_trash_bin_is_no_list() {
+        let (nc, client, tasks) = server().await;
+        nc.add_list("old", "Old");
+        nc.trash_list("old");
+        // The mark as a property of its own, too.
+        nc.extra_response(&answered(
+            &nc.list_href("older"),
+            &found(
+                "<d:resourcetype><cal:calendar/></d:resourcetype><x:deleted-calendar xmlns:x=\"http://nextcloud.com/ns\"/>",
+            ),
+        ));
+        let lists = client.lists().await.unwrap();
+        assert_eq!(lists.iter().map(|l| &l.href).collect::<Vec<_>>(), [&tasks]);
     }
 }

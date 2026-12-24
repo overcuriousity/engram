@@ -39,12 +39,17 @@ struct State {
     before_write: Option<Hook>,
     redirect: Option<String>,
     stray: Option<String>,
+    extra: String,
+    redirect_next: Option<u16>,
+    put_etag: Option<String>,
 }
 
 struct List {
     name: String,
     components: Vec<String>,
     read_only: bool,
+    /// In Nextcloud's calendar trash bin.
+    deleted: bool,
     /// By file name.
     entries: BTreeMap<String, Stored>,
 }
@@ -164,6 +169,7 @@ impl FakeCalDav {
                 name: name.into(),
                 components: components.iter().map(|c| c.to_string()).collect(),
                 read_only: false,
+                deleted: false,
                 entries: BTreeMap::new(),
             },
         );
@@ -180,6 +186,26 @@ impl FakeCalDav {
 
     pub fn read_only(&self, id: &str) {
         self.state().lists.get_mut(id).unwrap().read_only = true;
+    }
+
+    /// Nextcloud goes on listing a calendar that was deleted, marked as such.
+    pub fn trash_list(&self, id: &str) {
+        self.state().lists.get_mut(id).unwrap().deleted = true;
+    }
+
+    /// Adds these `<d:response>` elements, as given, to every multistatus.
+    pub fn extra_response(&self, xml: &str) {
+        self.state().extra = xml.into();
+    }
+
+    /// The next request is redirected to its own path, so that following it would succeed.
+    pub fn redirect_next(&self, status: u16) {
+        self.state().redirect_next = Some(status);
+    }
+
+    /// The `ETag` header of every later PUT answer.
+    pub fn answer_puts_with_etag(&self, etag: &str) {
+        self.state().put_etag = Some(etag.into());
     }
 
     /// Adds an entry, or replaces the one with this UID, as another program would.
@@ -323,6 +349,9 @@ impl FakeCalDav {
         if let Some(status) = state.fail_next.take() {
             return Answer::status(status);
         }
+        if let Some(status) = state.redirect_next.take() {
+            return Answer::status(status).with("Location", r.path.clone());
+        }
         if let Some(to) = &state.redirect {
             let location = format!("{to}{}", r.path);
             return Answer::status(301).with("Location", location);
@@ -339,12 +368,26 @@ impl FakeCalDav {
             let location = encode(&state.root);
             return Answer::status(301).with("Location", location);
         }
-        match r.method.as_str() {
+        let mut answer = match r.method.as_str() {
             "PROPFIND" => propfind(&state, &path, r.header("depth") == Some("1")),
             "REPORT" => report(&mut state, &path, &r.body),
             "GET" | "PUT" | "DELETE" => object(&mut state, &path, r),
             _ => Answer::status(405),
+        };
+        if answer.status == 207 {
+            let end = "</d:multistatus>";
+            answer.body = answer.body.replace(end, &format!("{}{end}", state.extra));
         }
+        if r.method == "PUT"
+            && let Some(etag) = &state.put_etag
+        {
+            for (name, value) in &mut answer.headers {
+                if *name == "ETag" {
+                    value.clone_from(etag);
+                }
+            }
+        }
+        answer
     }
 }
 
@@ -459,8 +502,13 @@ fn calendar_props(list: &List) -> String {
         .iter()
         .map(|p| format!("<d:privilege><d:{p}/></d:privilege>"))
         .collect();
+    let trashed = if list.deleted {
+        "<nc:deleted-calendar xmlns:nc=\"http://nextcloud.com/ns\"/>"
+    } else {
+        ""
+    };
     format!(
-        "<d:resourcetype><d:collection/><cal:calendar/></d:resourcetype><d:displayname>{}</d:displayname>\
+        "<d:resourcetype><d:collection/><cal:calendar/>{trashed}</d:resourcetype><d:displayname>{}</d:displayname>\
          <cal:supported-calendar-component-set>{comps}</cal:supported-calendar-component-set>\
          <d:current-user-privilege-set>{privileges}</d:current-user-privilege-set>",
         escape(&list.name)
@@ -504,6 +552,7 @@ fn propfind(state: &State, path: &str, deep: bool) -> Answer {
                 name: "Stray".into(),
                 components: vec!["VTODO".into()],
                 read_only: false,
+                deleted: false,
                 entries: BTreeMap::new(),
             };
             out.push_str(&response(href, &calendar_props(&list)));
