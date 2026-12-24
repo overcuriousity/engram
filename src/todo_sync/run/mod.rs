@@ -107,6 +107,12 @@ pub struct State {
     pub digest: String,
     /// Whether a list that cannot be searched holds back deletions. Stand-in: never.
     pub held_back: bool,
+    /// The titles of pairs whose to-do could not be checked. Stand-in: none, as in the next two.
+    pub unclear: Vec<String>,
+    /// The titles of reminders that would change in engram.
+    pub changed_here: Vec<String>,
+    /// The titles of to-dos that would change in Nextcloud.
+    pub changed_there: Vec<String>,
 }
 
 /// `Shown` as stored, with the phase it was found in: a restored base has changed its own since.
@@ -333,6 +339,9 @@ pub async fn state(core: &Core, account: &Account) -> Result<State> {
         refused: links.iter().filter(|l| l.refused.is_some()).count(),
         digest: String::new(),
         held_back: false,
+        unclear: Vec::new(),
+        changed_here: Vec::new(),
+        changed_there: Vec::new(),
     })
 }
 
