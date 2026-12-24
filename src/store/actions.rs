@@ -307,28 +307,6 @@ impl Store {
         .is_some())
     }
 
-    /// What the journal holds as hidden for another note since this source was retired, and still
-    /// is; notes in Trash left out.
-    pub async fn superseded_since_retired(&self, corpus_id: &str) -> Result<Vec<Action>> {
-        sqlx::query_as!(
-            crate::store::actions::ActionRow,
-            r#"SELECT ca.id AS "id!", ca.at AS "at!", ca.job AS "job!", ca.kind AS "kind!", ca.subject_id AS "subject_id!", ca.survivor_id AS "survivor_id?", ca.detail AS "detail?", ca.evidence_json AS "evidence_json!", ca.pair_score AS "pair_score?", ca.undone_at AS "undone_at?", ca.undone_by AS "undone_by?", ca.undone_reason AS "undone_reason?"
-                 FROM corpus_actions ca
-                 JOIN artifacts a ON a.id = ca.subject_id
-                 JOIN corpora c ON c.id = a.corpus_id
-                WHERE c.id = ? AND ca.kind = 'supersede' AND ca.undone_at IS NULL
-                  AND ca.at >= c.retired_at
-                  AND a.superseded_by IS NOT NULL AND a.status <> 'trashed'
-                ORDER BY ca.at, ca.id"#,
-            corpus_id
-        )
-        .fetch_all(&self.pool)
-        .await?
-        .into_iter()
-        .map(read)
-        .collect()
-    }
-
     pub async fn undo_action_on(
         &self,
         subject_id: &str,

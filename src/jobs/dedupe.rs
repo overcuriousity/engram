@@ -69,10 +69,8 @@ pub(crate) const PROTECTED: &str = "protected";
 /// hidden with something only it says.
 pub(crate) const TODO: &str = "one of these is a to-do's note; both stay as they are";
 
-/// Whether hiding `hidden` behind `kept` loses no command, name or number: the checks a rewrite is
-/// held to. Prose is the judge's.
+/// Whether hiding `hidden` behind `kept` loses no command and no number. Prose is the judge's.
 pub(crate) fn covers(kept: &Chunk, hidden: &Chunk) -> bool {
-    use crate::infer::verify::{missing_machine_literals, missing_numbers};
     let says = |c: &Chunk| {
         let mut s = c.title.clone().unwrap_or_default();
         for part in std::iter::once(&c.text).chain(&c.caveats) {
@@ -81,9 +79,7 @@ pub(crate) fn covers(kept: &Chunk, hidden: &Chunk) -> bool {
         }
         s
     };
-    let (kept, all) = (says(kept), says(hidden));
-    missing_machine_literals(&all, &[], &kept).is_empty()
-        && missing_numbers(&all, &[], &kept).is_empty()
+    crate::infer::verify::holds_whole(&says(kept), &says(hidden))
 }
 
 /// What finished reminders say about which of two notes gives way, before any judging.
@@ -3150,53 +3146,67 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn opening_one_again_shows_every_note_of_its_source_hidden_since() {
+    async fn opening_one_again_leaves_a_sibling_replaced_since() {
         let mut core = test_core().await;
-        let texts = ["Order the part.", "Call the workshop.", "Pay the bill."];
-        let rows: Vec<_> = texts.iter().map(|t| (None, *t, [1.0, 0.0])).collect();
-        let mine = crate::jobs::consolidate::tests::seed_rows(&core, "a capture", &rows).await;
-        let theirs = crate::jobs::consolidate::tests::seed_rows(&core, "others", &rows).await;
-        // The third goes while a reminder is still open.
-        let replaced = queue_pair(&core, &mine[2], &theirs[2]).await;
-        let pick = hides(&core, replaced, &mine[2]).await;
-        deciding(&mut core, pick, 0.95);
-        run(&core, &replaced.to_string()).await.unwrap();
-        sqlx::query!("UPDATE corpus_actions SET at = at - 60")
-            .execute(&core.store.pool)
-            .await
-            .unwrap();
-
-        let first = finish(&core, &mine[0]).await;
-        finish(&core, &mine[1]).await;
+        let old = ["Order the part.", "The wifi password is fern."];
+        let new = ["Order the part.", "The wifi password is moss."];
+        let rows = |t: [&'static str; 2]| t.map(|t| (None, t, [1.0, 0.0]));
+        let mine = crate::jobs::consolidate::tests::seed_rows(&core, "a capture", &rows(old)).await;
+        let theirs = crate::jobs::consolidate::tests::seed_rows(&core, "newer", &rows(new)).await;
+        let reminder = finish(&core, &mine[0]).await;
+        let own = queue_pair(&core, &mine[0], &theirs[0]).await;
         deciding(&mut core, "duplicate", 0.95);
-        for i in [0, 1] {
-            let pair = queue_pair(&core, &mine[i], &theirs[i]).await;
-            run(&core, &pair.to_string()).await.unwrap();
-        }
+        run(&core, &own.to_string()).await.unwrap();
+        let sibling = queue_pair(&core, &mine[1], &theirs[1]).await;
+        let pick = hides(&core, sibling, &mine[1]).await;
+        deciding(&mut core, pick, 0.95);
+        run(&core, &sibling.to_string()).await.unwrap();
         for id in &mine {
             assert!(!core.store.get_artifact(id).await.unwrap().in_results());
         }
 
-        core.uncomplete_moment(&first).await.unwrap();
-        for id in &mine[..2] {
-            assert!(core.store.get_artifact(id).await.unwrap().in_results());
-            assert!(
-                core.store
-                    .open_action_on(id, Kind::Supersede)
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
-        }
+        core.uncomplete_moment(&reminder).await.unwrap();
         assert!(
-            !core
-                .store
-                .get_artifact(&mine[2])
+            core.store
+                .get_artifact(&mine[0])
                 .await
                 .unwrap()
-                .in_results(),
-            "hidden before, so not for being finished"
+                .in_results()
         );
+        assert_eq!(
+            superseded_by(&core, &mine[1]).await.as_deref(),
+            Some(theirs[1].as_str())
+        );
+        assert!(
+            core.store
+                .open_action_on(&mine[1], Kind::Supersede)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_note_covers_another_by_whole_numbers_and_commands() {
+        let core = test_core().await;
+        for (kept, hidden, covered) in [
+            ("Buy 12 pots.", "Buy 2 pots.", false),
+            ("Buy 2 pots, or 12.", "Pots to buy: 2", true),
+            ("Rust 1.30.01 is needed.", "Rust 1.30.0 is needed.", false),
+            ("Rust 1.30.0 is needed.", "Needs Rust (1.30.0).", true),
+            ("It takes 116GB.", "It takes 16GB.", false),
+            ("Run `rm -r /mnt/ab`.", "Run `rm -r /mnt/a`.", false),
+            (
+                "First run `rm -r /mnt/a` there.",
+                "Run `rm -r /mnt/a`.",
+                true,
+            ),
+        ] {
+            let ids = seed(&core, &[(kept, [1.0, 0.0]), (hidden, [0.0, 1.0])]).await;
+            let k = core.store.get_artifact(&ids[0]).await.unwrap();
+            let h = core.store.get_artifact(&ids[1]).await.unwrap();
+            assert_eq!(covers(&k, &h), covered, "{kept} / {hidden}");
+        }
     }
 
     #[tokio::test]

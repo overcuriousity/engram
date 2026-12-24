@@ -123,6 +123,29 @@ pub fn missing_numbers(artifact_text: &str, caveats: &[String], rewritten: &str)
     absent(extract_numbers, artifact_text, caveats, rewritten)
 }
 
+/// Whether every command and every word with a digit in `text` stands whole in `kept`: `2` is not in
+/// `12`. Stricter than the checks above, for a text that is hidden rather than rewritten.
+pub fn holds_whole(kept: &str, text: &str) -> bool {
+    fn words(s: &str) -> Vec<&str> {
+        s.split_whitespace()
+            .map(|t| t.trim_matches(|c: char| TRIM.contains(&c) || "`!?[]".contains(c)))
+            .filter(|t| !t.is_empty())
+            .collect()
+    }
+    let kept = words(kept);
+    let holds = |lit: &str| {
+        let lit = words(lit);
+        lit.is_empty() || kept.windows(lit.len()).any(|w| w == lit)
+    };
+    words(text)
+        .into_iter()
+        .filter(|w| w.chars().any(|c| c.is_ascii_digit()))
+        .all(|w| kept.contains(&w))
+        && extract_machine_literals(text)
+            .iter()
+            .all(|lit| holds(lit) || without_label(lit).is_some_and(holds))
+}
+
 fn absent(
     extract: fn(&str) -> Vec<String>,
     artifact_text: &str,

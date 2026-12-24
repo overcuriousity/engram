@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE todo_sync SET phase = 'review' WHERE phase IN ('running', 'held', 'stopped')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "da75613f4cffc0fc2f858254bce842ae70ccb839fe736c7ba75853a6434f6b90"
+}

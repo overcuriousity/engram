@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT nextcloud FROM users WHERE subject = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "nextcloud",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "users",
+            "name": "nextcloud"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "8e4d8ff575194fa297863f7174245e254b35555b5c8e6b1d6a7d3d7fe4ac6849"
+}
