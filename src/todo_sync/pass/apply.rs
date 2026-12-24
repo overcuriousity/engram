@@ -445,7 +445,7 @@ impl Applier<'_> {
             return Ok(Sent::Changed);
         }
         let now = self.core.clock.now();
-        let Some(new) = ical::edit(&ics, change, self.tz, now) else {
+        let Ok(new) = ical::edit(&ics, change, self.tz, now) else {
             return Ok(Sent::Changed);
         };
         match self.client.update(&link.href, &entry.etag, &new).await {

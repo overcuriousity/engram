@@ -36,6 +36,16 @@ pub struct Change {
     pub done: Option<bool>,
 }
 
+/// Why an entry was not written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// There is no to-do in it, or no series where one was to be moved: read it again.
+    Unreadable,
+    /// A series engram could not follow, or not at that date, once written. It stays so however
+    /// often it is tried.
+    Unfollowable,
+}
+
 const PRODID: &str = "-//engram//todo sync//EN";
 
 /// How the BOOX calendar signs. It writes an entry anew, without its rule and its start.
@@ -534,6 +544,21 @@ fn last_day(until: &str, first: NaiveDateTime, on_days: bool, zone: Tz) -> Optio
     }
 }
 
+/// A yearly rule that names its own date, for the date it is moved to.
+fn with_date(rule: String, old: NaiveDate, new: NaiveDate) -> String {
+    let is = |key, n: u32| part(&rule, key).map(|v| v.trim().parse() == Ok(n));
+    let is_yearly = part(&rule, "FREQ").is_some_and(|f| f.trim().eq_ignore_ascii_case("YEARLY"));
+    let is_day = is("BYMONTHDAY", old.day());
+    if !is_yearly || is("BYMONTH", old.month()) != Some(true) || is_day == Some(false) {
+        return rule;
+    }
+    let moved = with_part(&rule, "BYMONTH", Some(&new.month().to_string()));
+    match is_day {
+        Some(_) => with_part(&moved, "BYMONTHDAY", Some(&new.day().to_string())),
+        None => moved,
+    }
+}
+
 /// The starts' rule as one for the dues. Where these fall on other days, only a rule that says the
 /// same of both will do: "every Monday" is not when a thing begun on Mondays is due.
 fn for_dues(mut rule: String, start: NaiveDate, due: NaiveDate) -> Option<String> {
@@ -555,10 +580,17 @@ fn for_dues(mut rule: String, start: NaiveDate, due: NaiveDate) -> Option<String
     if matches!(freq.as_str(), "DAILY" | "WEEKLY") {
         return Some(rule);
     }
-    // Both days must be there each time, or one of the two skips where the other does not.
-    let same_month = (start.year(), start.month()) == (due.year(), due.month());
-    let always = start.day().max(due.day()) <= 28 || (freq == "YEARLY" && start.month() != 2);
-    (same_month && always).then_some(rule)
+    // Both days must be there each time, as far apart, or one skips where the other does not.
+    let is_steady = if freq == "YEARLY" {
+        (1..=4).all(|n| {
+            let later = |day: NaiveDate| day.with_year(day.year() + n);
+            later(start).is_some_and(|s| later(due) == s.checked_add_signed(due - start))
+        })
+    } else {
+        let same_month = (start.year(), start.month()) == (due.year(), due.month());
+        same_month && start.day().max(due.day()) <= 28
+    };
+    is_steady.then_some(rule)
 }
 
 /// Where a series stands.
@@ -649,22 +681,45 @@ impl Standing {
         })
     }
 
+    /// Start and due of the open date once a person has moved it to be due at `to`.
+    fn moved_by_hand(&self, to: i64) -> Option<(NaiveDateTime, NaiveDateTime)> {
+        let count = &self.count;
+        let due = local_in(to, count.zone)?;
+        let start = self.day.and_time(count.first.time());
+        let is_one_day = start.date() == start.checked_add_signed(count.distance)?.date();
+        match is_one_day || start > due {
+            true => Some((due.checked_sub_signed(count.distance)?, due)),
+            false => Some((start, due)),
+        }
+    }
+
     fn is_left_out(&self, day: NaiveDate) -> bool {
         self.left_out.iter().any(|(d, _)| *d == day)
     }
 
     /// `to` where it is not left out, else the next date that is not, and how many lie between.
+    /// Counted from `to` with `left` dates to go, as the entry may stand at a moved date. The inner
     /// `None` where none follows.
-    fn step_over(&self, to: i64) -> Option<(i64, u32)> {
-        let start = self.count.start_for(to)?;
-        let at = resolve_local(start, self.count.zone)?;
+    fn step_over(&self, to: i64, left: Option<u32>) -> Option<Option<(i64, u32)>> {
+        let count = &self.count;
+        let start = count.start_for(to)?;
+        let at = resolve_local(start, count.zone)?;
         let is_out = |&(d, left_out): &(NaiveDate, i64)| d == start.date() && at <= left_out;
         if !self.left_out.iter().any(is_out) {
-            return Some((to, 0));
+            return Some(Some((to, 0)));
         }
-        let ahead = self.count.starts().skip_while(|&day| day < start.date());
-        let (n, day) = ahead.enumerate().find(|&(_, day)| !self.is_left_out(day))?;
-        Some((self.count.due(day)?, u32::try_from(n).ok()?))
+        let anchor = resolve_local(count.first, count.zone);
+        let ahead = std::iter::successors(Some(at), |&at| {
+            next_after_anchored(&count.by_start, at, count.zone, anchor)
+        });
+        let dates = left.map_or(MAX_DATES, |n| MAX_DATES.min(n as usize));
+        for (n, at) in ahead.take(dates).enumerate().skip(1) {
+            let day = local_in(at, count.zone)?.date();
+            if !self.is_left_out(day) {
+                return Some(Some((count.due(day)?, u32::try_from(n).ok()?)));
+            }
+        }
+        Some(None)
     }
 
     fn left(&self) -> Option<u32> {
@@ -808,7 +863,13 @@ struct Edit<'a> {
     eol: &'static str,
 }
 
-impl Edit<'_> {
+impl<'a> Edit<'a> {
+    /// On to another VTODO of the file.
+    fn turn_to(&mut self, todo: &'a Component) {
+        self.settle();
+        self.todo = todo;
+    }
+
     fn indices(&self, name: &str) -> Vec<usize> {
         let props = self.todo.props.iter().copied();
         props.filter(|&i| self.lines[i].name == name).collect()
@@ -1003,25 +1064,26 @@ impl Edit<'_> {
         }
     }
 
-    /// The whole series on to a date due at `to`, start and due at their distance and each in its
-    /// own zone. `keeps_days`: a day stays one, else it gets the hour of `to`. `rang`: the due the
-    /// alarms were set for.
+    /// The whole series on to a date from `start` to `due`, by the clock it is counted in, each
+    /// written in its own zone. `keeps_days`: a day stays one, else it gets the hour. `rang`: the
+    /// due the alarms were set for.
     fn move_series(
         &mut self,
         count: &Count,
-        to: i64,
+        (start, due): (NaiveDateTime, NaiveDateTime),
         left: Option<u32>,
         keeps_days: bool,
         rang: i64,
     ) -> Option<()> {
         let (lines, todo) = (self.lines, self.todo);
-        let start = match keeps_days {
-            true => count.start_for(to)?,
-            false => local_in(to, count.zone)?.checked_sub_signed(count.distance)?,
-        };
-        let due = start.checked_add_signed(count.distance)?;
-        let dates = [("DTSTART", start), ("DUE", due)]
-            .map(|(name, local)| (name, local, todo.find(lines, name)));
+        let start_line = todo.find(lines, "DTSTART");
+        // A length does for a due only while it stays the same.
+        let has_length = todo.find(lines, "DURATION").is_some();
+        let due_line = todo.find(lines, "DUE").or_else(|| {
+            let is_new = has_length && due - start != count.distance;
+            start_line.filter(|_| is_new)
+        });
+        let dates = [("DTSTART", start, start_line), ("DUE", due, due_line)];
         let timed = dates.iter().find_map(|(_, _, l)| l.filter(|l| !is_day(l)));
         for (name, local, line) in dates {
             let Some(line) = line else { continue };
@@ -1044,13 +1106,23 @@ impl Edit<'_> {
             let params = like.map_or_else(String::new, |l| l.params.concat());
             self.set(name, &params, &value);
         }
+        if has_length && due_line.is_some() {
+            self.remove("DURATION");
+        }
         if let Some(rule) = todo.find(lines, "RRULE") {
             let left = left.map(|n| n.to_string());
             let value = with_part(&rule.value, "COUNT", left.as_deref());
+            let value = with_date(value, count.first.date(), start.date());
             if value != rule.value {
                 self.set("RRULE", &rule.params.concat(), &value);
             }
         }
+        let zone = if count.due_on_days && keeps_days {
+            count.default_tz
+        } else {
+            count.zone
+        };
+        let to = resolve_local(due, zone)?;
         self.move_alarms(rang, to, to.saturating_sub(rang));
         Some(())
     }
@@ -1068,19 +1140,25 @@ impl Edit<'_> {
         }
     }
 
-    fn finish(mut self) -> String {
+    /// What was added goes into its place.
+    fn settle(&mut self) {
         let at = self.todo.insert.min(self.todo.end);
-        self.out[at].insert_str(0, &(self.added + &self.alarm));
+        let new = std::mem::take(&mut self.added) + &std::mem::take(&mut self.alarm);
+        self.out[at].insert_str(0, &new);
+    }
+
+    fn finish(mut self) -> String {
+        self.settle();
         self.out.concat()
     }
 }
 
 /// The file with `change` made to one of its VTODOs, every other line as it was.
-fn rewrite<T>(
+fn rewrite<'a, T>(
     ics: &str,
-    lines: &[Line],
-    todo: &Component,
-    change: impl FnOnce(&mut Edit<'_>) -> T,
+    lines: &'a [Line],
+    todo: &'a Component,
+    change: impl FnOnce(&mut Edit<'a>) -> T,
 ) -> (String, T) {
     let mut e = Edit {
         out: lines.iter().map(|l| l.raw.clone()).collect(),
@@ -1094,23 +1172,38 @@ fn rewrite<T>(
     (e.finish(), result)
 }
 
-/// The entry with `change` made to it, every other line as it was. `None` where there is no VTODO,
-/// or where a series cannot be moved to that due.
+/// The entry with `change` made to it, every other line as it was.
 ///
-/// Of a series, title and description are the whole one's. A due moves the open date and the
-/// following with it, or that date alone where it already has a VTODO of its own.
-pub fn edit(ics: &str, change: &Change, default_tz: Tz, now: i64) -> Option<String> {
+/// Of a series, title and description are the whole one's. A due moves the open date, or that one
+/// alone where it already has a VTODO of its own. The start goes along where both are on one day,
+/// or it would come after the due. What this does to the later dates, see `Series::moved_to`;
+/// `COUNT` stays as it was.
+pub fn edit(ics: &str, change: &Change, default_tz: Tz, now: i64) -> Result<String, Refusal> {
     let lines = content_lines(ics);
     let todos = vtodos(&lines);
-    let todo = master(&todos, &lines)?;
+    let todo = master(&todos, &lines).ok_or(Refusal::Unreadable)?;
     let standing = match todo.find(&lines, "RRULE") {
-        Some(_) => Standing::of(&todos, &lines, default_tz).filter(|s| !s.is_over),
+        Some(_) => Standing::of(&todos, &lines, default_tz),
         None => None,
     };
-    if let Some(s) = &standing
-        && let Some(alone) = s.alone
+    // A series has no date to take away, and one that is over none to move.
+    if let (Some(s), Some(due)) = (&standing, change.due)
+        && (due.is_none() || s.is_over)
     {
-        return edit_alone(ics, change, (s.master, alone), default_tz, now);
+        return Err(Refusal::Unfollowable);
+    }
+    if let Some(s) = &standing
+        && let Some(alone) = s.alone.filter(|_| !s.is_over)
+    {
+        let alone = &todos[alone];
+        return Ok(edit_alone(
+            ics,
+            &lines,
+            (todo, alone),
+            change,
+            default_tz,
+            now,
+        ));
     }
     let (new, moved) = rewrite(ics, &lines, todo, |e| {
         if let Some(title) = &change.title {
@@ -1124,7 +1217,9 @@ pub fn edit(ics: &str, change: &Change, default_tz: Tz, now: i64) -> Option<Stri
             match (&standing, due) {
                 (Some(s), Some(at)) => {
                     let rang = date_of(todo, &lines, default_tz).map_or(at, |d| d.at);
-                    moved = e.move_series(&s.count, at, s.left(), false, rang);
+                    moved = s
+                        .moved_by_hand(at)
+                        .and_then(|dates| e.move_series(&s.count, dates, s.left(), false, rang));
                 }
                 _ => e.set_due(due, default_tz),
             }
@@ -1138,9 +1233,11 @@ pub fn edit(ics: &str, change: &Change, default_tz: Tz, now: i64) -> Option<Stri
         e.stamp(now);
         moved
     });
-    moved?;
-    let is_moved = standing.is_some() && matches!(change.due, Some(Some(_)));
-    (!is_moved || is_at_its_own(&new, default_tz)).then_some(new)
+    let is_moved = standing.is_some() && change.due.is_some();
+    if moved.is_none() || (is_moved && !is_at_its_own(&new, default_tz)) {
+        return Err(Refusal::Unfollowable);
+    }
+    Ok(new)
 }
 
 /// Whether the open date is the entry's own, no tick or exception having passed it.
@@ -1153,52 +1250,51 @@ fn is_at_its_own(ics: &str, default_tz: Tz) -> bool {
 /// date would go on saying the old ones.
 fn edit_alone(
     ics: &str,
+    lines: &[Line],
+    (master, alone): (&Component, &Component),
     change: &Change,
-    (master, alone): (usize, usize),
     default_tz: Tz,
     now: i64,
-) -> Option<String> {
-    let mut out = ics.to_owned();
-    for n in [master, alone] {
-        let lines = content_lines(&out);
-        let todos = vtodos(&lines);
-        let todo = todos.get(n)?;
-        let texts: Vec<_> = [
-            ("SUMMARY", &change.title),
-            ("DESCRIPTION", &change.description),
-        ]
-        .into_iter()
-        .filter_map(|(name, text)| Some((name, text.as_ref()?)))
-        .filter(|(name, _)| n == master || todo.find(&lines, name).is_some())
-        .collect();
-        let due = change.due.filter(|_| n == alone);
-        let done = change.done.filter(|_| n == master);
-        if texts.is_empty() && due.is_none() && done.is_none() {
-            continue;
+) -> String {
+    let texts = [
+        ("SUMMARY", &change.title),
+        ("DESCRIPTION", &change.description),
+    ];
+    let texts = texts
+        .iter()
+        .filter_map(|(name, text)| Some((*name, text.as_ref()?)));
+    let (new, ()) = rewrite(ics, lines, master, |e| {
+        for (name, text) in texts.clone() {
+            e.set_text(name, text);
         }
-        let (new, ()) = rewrite(&out, &lines, todo, |e| {
-            for (name, text) in texts {
-                e.set_text(name, text);
-            }
-            if let Some(due) = due {
-                e.set_due(due, default_tz);
-            }
-            if let Some(done) = done {
-                e.set_done(done, now);
-            }
+        if let Some(done) = change.done {
+            e.set_done(done, now);
+        }
+        if texts.clone().next().is_some() || change.done.is_some() {
             e.stamp(now);
-        });
-        out = new;
-    }
-    Some(out)
+        }
+        e.turn_to(alone);
+        let own = texts.filter(|(name, _)| alone.find(lines, name).is_some());
+        let mut is_changed = change.due.is_some();
+        for (name, text) in own {
+            e.set_text(name, text);
+            is_changed = true;
+        }
+        if let Some(due) = change.due {
+            e.set_due(due, default_tz);
+        }
+        if is_changed {
+            e.stamp(now);
+        }
+    });
+    new
 }
 
 /// The entry moved on to `to`: DTSTART and DUE (their distance kept), COUNT, open again.
 /// `restore`: lines to put back first. `to` is a due, as `Series::slot`; without one the entry is
-/// completed.
+/// completed. `left`: the dates left from `to` on, whatever the entry itself says.
 ///
 /// A date left out by `EXDATE` is stepped over and counted, so read the result for where it stands.
-/// `None` where there is no rule engram can follow.
 pub fn advance(
     ics: &str,
     to: Option<i64>,
@@ -1206,10 +1302,10 @@ pub fn advance(
     restore: Option<&Series>,
     tz: Tz,
     now: i64,
-) -> Option<String> {
+) -> Result<String, Refusal> {
     let lines = content_lines(ics);
     let todos = vtodos(&lines);
-    let todo = master(&todos, &lines)?;
+    let todo = master(&todos, &lines).ok_or(Refusal::Unreadable)?;
     let old = date_of(todo, &lines, tz);
     let restored = match restore {
         Some(series) => rewrite(ics, &lines, todo, |e| e.put_back(series)).0,
@@ -1217,55 +1313,74 @@ pub fn advance(
     };
     let lines = content_lines(&restored);
     let todos = vtodos(&lines);
-    let s = Standing::of(&todos, &lines, tz)?;
+    if master(&todos, &lines).is_none_or(|c| c.find(&lines, "RRULE").is_none()) {
+        return Err(Refusal::Unreadable);
+    }
+    let s = Standing::of(&todos, &lines, tz).ok_or(Refusal::Unfollowable)?;
     let todo = &todos[s.master];
     // The alarms belong to the due the entry came with.
-    let rang = old.or_else(|| date_of(todo, &lines, tz))?.at;
+    let rang = old.or_else(|| date_of(todo, &lines, tz));
+    let rang = rang.ok_or(Refusal::Unfollowable)?.at;
 
-    let to = to.and_then(|to| s.step_over(to));
-    let Some((to, skipped)) = to else {
-        // Dates missed before the end are passed over: only at its last one does it read as done.
-        let days: Vec<NaiveDate> = match s.has_more {
-            true => s.count.starts().collect(),
-            false => Vec::new(),
-        };
-        let last = days.iter().rfind(|&&day| !s.is_left_out(day));
-        let last = last.filter(|_| days.len() < MAX_DATES);
-        let last = last.and_then(|&day| s.count.due(day));
-        let (new, moved) = rewrite(&restored, &lines, todo, |e| {
-            e.set_done(true, now);
-            e.stamp(now);
-            let left = s.count.count.map(|_| 1);
-            last.is_none_or(|last| e.move_series(&s.count, last, left, true, rang).is_some())
-        });
-        return moved.then_some(new);
+    let to = match to {
+        Some(to) => s.step_over(to, left).ok_or(Refusal::Unfollowable)?,
+        None => None,
     };
-
+    let Some((to, skipped)) = to else {
+        return complete(&restored, &lines, todo, &s, rang, now).ok_or(Refusal::Unfollowable);
+    };
     let left = left.map(|n| n.saturating_sub(skipped));
-    let (mut new, moved) = rewrite(&restored, &lines, todo, |e| {
+    let start = s.count.start_for(to).ok_or(Refusal::Unfollowable)?;
+    let (new, moved) = rewrite(&restored, &lines, todo, |e| {
         e.set_done(false, now);
         e.stamp(now);
-        e.move_series(&s.count, to, left, true, rang)
-    });
-    moved?;
-    // Back to a date that was ticked by itself: that tick is taken back too.
-    let day = s.count.start_for(to)?.date();
-    for n in 0..todos.len() {
-        let lines = content_lines(&new);
-        let todos = vtodos(&lines);
-        let todo = todos.get(n)?;
-        let date = todo
-            .find(&lines, "RECURRENCE-ID")
-            .and_then(|l| s.count.named_by(l, &l.value));
-        if date.is_some_and(|(d, _)| d >= day) && is_done(todo, &lines) {
-            let opened = rewrite(&new, &lines, todo, |e| {
+        let due = start.checked_add_signed(s.count.distance)?;
+        e.move_series(&s.count, (start, due), left, true, rang)?;
+        // Back to a date that was ticked by itself: that tick is taken back too.
+        for other in &todos {
+            let id = other.find(&lines, "RECURRENCE-ID");
+            let date = id.and_then(|l| s.count.named_by(l, &l.value));
+            if date.is_some_and(|(day, _)| day >= start.date()) && is_done(other, &lines) {
+                e.turn_to(other);
                 e.set_done(false, now);
                 e.stamp(now);
-            });
-            new = opened.0;
+            }
         }
+        Some(())
+    });
+    if moved.is_none() || !is_at_its_own(&new, tz) {
+        return Err(Refusal::Unfollowable);
     }
-    is_at_its_own(&new, tz).then_some(new)
+    Ok(new)
+}
+
+/// The entry completed for good. Dates missed before the end are passed over: only at its last one
+/// does it read as done. `None` where the rule has no end.
+fn complete(
+    ics: &str,
+    lines: &[Line],
+    todo: &Component,
+    s: &Standing,
+    rang: i64,
+    now: i64,
+) -> Option<String> {
+    let mut last = None;
+    if s.has_more {
+        let days: Vec<NaiveDate> = s.count.starts().collect();
+        if days.len() >= MAX_DATES {
+            return None;
+        }
+        let day = days.into_iter().rfind(|&day| !s.is_left_out(day))?;
+        let start = day.and_time(s.count.first.time());
+        last = Some((start, start.checked_add_signed(s.count.distance)?));
+    }
+    let (new, moved) = rewrite(ics, lines, todo, |e| {
+        e.set_done(true, now);
+        e.stamp(now);
+        let left = s.count.count.map(|_| 1);
+        last.is_none_or(|dates| e.move_series(&s.count, dates, left, true, rang).is_some())
+    });
+    moved.then_some(new)
 }
 
 /// A whole new entry, with an alarm at its due time unless that is past: a calendar app could ring
@@ -1624,9 +1739,17 @@ mod tests {
         }
         assert_eq!(
             edit(&ticked, &due_to(AT - 86_400), BERLIN, NOW),
-            None,
+            Err(Refusal::Unfollowable),
             "it would read as passed"
         );
+        let undated = Change {
+            due: Some(None),
+            ..Change::default()
+        };
+        for ics in [&ticked, &todo(&WEEKLY)] {
+            let out = edit(ics, &undated, BERLIN, NOW);
+            assert_eq!(out, Err(Refusal::Unfollowable));
+        }
         // A day given an hour keeps to the reader's clock, not to UTC's.
         let days = todo(&[
             "DTSTART;VALUE=DATE:20260901",
@@ -1918,6 +2041,201 @@ mod tests {
     }
 
     #[test]
+    fn a_due_moves_away_from_its_start() {
+        for (start, due, rule, to, next) in [
+            // Begun on Mondays; the start only goes along where the due would be before it.
+            ("0907", "0908", "FREQ=WEEKLY;BYDAY=MO", "0909", "0916"),
+            ("0901", "0905", "FREQ=MONTHLY;BYMONTHDAY=1", "0906", "1006"),
+            ("0928", "0930", "FREQ=YEARLY;BYMONTH=9", "1001", ""),
+        ] {
+            let day = |name: &str, d: &str| format!("{name};VALUE=DATE:2026{d}");
+            let rule = format!("RRULE:{rule}");
+            let ics = todo(&[&day("DTSTART", start), &day("DUE", due), &rule]);
+            let at_nine = |d: &str| {
+                let (m, d) = d.split_at(2);
+                at(
+                    BERLIN,
+                    (2026, m.parse().unwrap(), d.parse().unwrap()),
+                    (9, 0),
+                )
+            };
+            let out = edit(&ics, &due_to(at_nine(to)), BERLIN, NOW).unwrap();
+            assert!(has(&out, &format!("DTSTART:2026{start}T090000")), "{out}");
+            assert!(has(&out, &format!("DUE:2026{to}T090000")), "{out}");
+            assert!(has(&out, &rule), "{out}");
+            let t = read_berlin(&out);
+            assert_eq!(series_of(&t).slot, at_nine(to));
+            let after =
+                crate::core::moments::next_after(&series_of(&t).rule, series_of(&t).slot, BERLIN);
+            let next = match next {
+                "" => at(BERLIN, (2027, 10, 1), (9, 0)),
+                next => at_nine(next),
+            };
+            assert_eq!(after, Some(next), "{out}");
+            let out = advance(&out, after, None, None, BERLIN, NOW).unwrap();
+            assert_eq!(read_berlin(&out).side.due, after, "{out}");
+        }
+        let ics = todo(&[
+            "DTSTART:20260907T070000Z",
+            "DUE:20260908T070000Z",
+            "RRULE:FREQ=WEEKLY",
+        ]);
+        let out = edit(&ics, &due_to(AT), BERLIN, NOW).unwrap();
+        assert!(has(&out, "DTSTART:20260831T070000Z"), "{out}");
+        // "Every Monday" due on the Sunday before: engram cannot say what it means.
+        let ics = ics.replace("WEEKLY", "WEEKLY;BYDAY=MO");
+        let out = edit(&ics, &due_to(AT + 5 * 86_400), BERLIN, NOW);
+        assert_eq!(out, Err(Refusal::Unfollowable));
+        // A length becomes a due once it changes.
+        let ics = todo(&[
+            "DTSTART:20260907T070000Z",
+            "DURATION:P1D",
+            "RRULE:FREQ=WEEKLY",
+        ]);
+        let out = edit(&ics, &due_to(AT + 8 * 86_400), BERLIN, NOW).unwrap();
+        assert!(has(&out, "DTSTART:20260907T070000Z"), "{out}");
+        assert!(has(&out, "DUE:20260909T070000Z"), "{out}");
+        assert!(!out.contains("DURATION"), "{out}");
+    }
+
+    #[test]
+    fn a_yearly_rule_that_names_its_date_goes_with_it() {
+        for (rule, moved) in [
+            ("FREQ=YEARLY;BYMONTH=9", "FREQ=YEARLY;BYMONTH=10"),
+            (
+                "FREQ=YEARLY;BYMONTHDAY=30;BYMONTH=9",
+                "FREQ=YEARLY;BYMONTHDAY=1;BYMONTH=10",
+            ),
+        ] {
+            let ics = todo(&[
+                "DUE;TZID=Europe/Berlin:20260930T090000",
+                &format!("RRULE:{rule}"),
+            ]);
+            let to = at(BERLIN, (2026, 10, 1), (9, 0));
+            let out = edit(&ics, &due_to(to), BERLIN, NOW).unwrap();
+            assert!(has(&out, &format!("RRULE:{moved}")), "{out}");
+            let t = read_berlin(&out);
+            assert_eq!((series_of(&t).slot, t.side.due), (to, Some(to)));
+            assert_eq!(series_of(&t).rule, "FREQ=YEARLY");
+        }
+    }
+
+    #[test]
+    fn a_moved_date_keeps_its_place_where_the_rule_names_days() {
+        let next = |s: &Series| {
+            crate::core::moments::next_after(&s.rule, s.slot, BERLIN).expect("a next date")
+        };
+        let nine = |m, d| at(BERLIN, (2026, m, d), (9, 0));
+        for (due, rule, to, slot, after, left) in [
+            // Tuesday to the Monday before, to that evening, and to the day after.
+            (
+                "20260908",
+                "FREQ=WEEKLY;BYDAY=TU",
+                nine(9, 7),
+                (9, 8),
+                (9, 15),
+                4,
+            ),
+            (
+                "20260908",
+                "FREQ=WEEKLY;BYDAY=TU",
+                nine(9, 8) + 36_000,
+                (9, 8),
+                (9, 15),
+                4,
+            ),
+            (
+                "20260908",
+                "FREQ=WEEKLY;BYDAY=TU",
+                nine(9, 9),
+                (9, 8),
+                (9, 15),
+                4,
+            ),
+            (
+                "20261001",
+                "FREQ=MONTHLY;BYMONTHDAY=1",
+                nine(9, 30),
+                (10, 1),
+                (11, 1),
+                4,
+            ),
+            // Onto the next date, and past it: that one is skipped, no more.
+            (
+                "20260908",
+                "FREQ=WEEKLY;BYDAY=TU",
+                nine(9, 15),
+                (9, 15),
+                (9, 22),
+                3,
+            ),
+            (
+                "20260908",
+                "FREQ=WEEKLY;BYDAY=TU",
+                nine(9, 17),
+                (9, 15),
+                (9, 22),
+                3,
+            ),
+            // Nothing named: the series goes along.
+            ("20260908", "FREQ=WEEKLY", nine(9, 7), (9, 7), (9, 14), 4),
+            ("20260908", "FREQ=WEEKLY", nine(9, 17), (9, 17), (9, 24), 4),
+        ] {
+            let due = format!("DUE;TZID=Europe/Berlin:{due}T090000");
+            let ics = todo(&[&due, &format!("RRULE:{rule};COUNT=5")]);
+            let s = read_berlin(&ics).series.unwrap().moved_to(to, BERLIN);
+            assert_eq!(s.slot, nine(slot.0, slot.1), "{rule} {to}");
+            assert_eq!(next(&s), nine(after.0, after.1), "{rule} {to}");
+            assert_eq!(s.left, Some(left + 1), "{rule} {to}");
+
+            let moved = edit(&ics, &due_to(to), BERLIN, NOW).unwrap();
+            assert_eq!(read_berlin(&moved).side.due, Some(to));
+            let ticked = advance(&moved, Some(next(&s)), Some(left), None, BERLIN, NOW).unwrap();
+            let t = read_berlin(&ticked);
+            assert_eq!(t.side.due, Some(next(&s)), "{ticked}");
+            assert_eq!(series_of(&t).left, Some(left));
+            assert!(
+                has(&ticked, &format!("RRULE:{rule};COUNT={left}")),
+                "{ticked}"
+            );
+        }
+        // The last one, though the moved date counts as one by itself in the entry.
+        let ics = todo(&["DUE:20260907T070000Z", "RRULE:FREQ=WEEKLY;BYDAY=TU;COUNT=2"]);
+        let to = at(Tz::UTC, (2026, 9, 15), (7, 0));
+        let out = advance(&ics, Some(to), Some(1), None, BERLIN, NOW).unwrap();
+        let t = read_berlin(&out);
+        assert!(!t.side.done);
+        assert_eq!((t.side.due, series_of(&t).left), (Some(to), Some(1)));
+    }
+
+    #[test]
+    fn a_rule_without_an_end_has_no_last_date() {
+        let out = advance(
+            &todo(&["DUE:20260901T070000Z", "RRULE:FREQ=DAILY"]),
+            None,
+            None,
+            None,
+            BERLIN,
+            NOW,
+        );
+        assert_eq!(out, Err(Refusal::Unfollowable));
+    }
+
+    #[test]
+    fn what_the_boox_calendar_wrote_in_utc_gets_its_own_clock_back() {
+        let ics = todo(&[
+            "DUE;TZID=Europe/Berlin:20261020T090000",
+            "RRULE:FREQ=WEEKLY",
+        ]);
+        let series = read_berlin(&ics).series.unwrap();
+        let tablet = todo(&["DUE:20261020T070000Z", "COMPLETED:20261020T071000Z"]);
+        let to = at(BERLIN, (2026, 10, 27), (9, 0));
+        let out = advance(&tablet, Some(to), None, Some(&series), BERLIN, NOW).unwrap();
+        assert!(has(&out, "DUE;TZID=Europe/Berlin:20261027T090000"), "{out}");
+        assert_eq!(read_berlin(&out).tz.as_deref(), Some("Europe/Berlin"));
+    }
+
+    #[test]
     fn lost_lines_are_put_back() {
         let ics = todo(&[
             "DTSTART;TZID=Europe/Berlin:20260831T080000",
@@ -1940,7 +2258,8 @@ mod tests {
             assert!(has(&out, line), "{line} in {out}");
         }
         assert_eq!(out.matches("DUE").count(), 1);
-        assert_eq!(advance(&left, to, None, None, BERLIN, NOW), None);
+        let none = advance(&left, to, None, None, BERLIN, NOW);
+        assert_eq!(none, Err(Refusal::Unreadable));
     }
 
     #[test]
@@ -2036,7 +2355,8 @@ mod tests {
         ] {
             assert_eq!(read(&ics, BERLIN), None, "{ics:?}");
         }
-        assert_eq!(edit("", &done(true), BERLIN, NOW), None);
+        let none = edit("", &done(true), BERLIN, NOW);
+        assert_eq!(none, Err(Refusal::Unreadable));
     }
 
     #[test]

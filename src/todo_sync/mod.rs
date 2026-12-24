@@ -32,6 +32,33 @@ pub struct Series {
     pub lines: Vec<String>,
 }
 
+impl Series {
+    /// The series once its open date was moved to `due`; `tz` is the zone it is counted in.
+    ///
+    /// Where the rule names days ("every Tuesday"), the others stay: the moved date keeps the slot it
+    /// had. Moved to the next date or past it, it takes the place of the last one it reached, and
+    /// those before are passed. A rule that only counts ("every week") goes along.
+    pub fn moved_to(&self, due: i64, tz: chrono_tz::Tz) -> Series {
+        let mut moved = self.clone();
+        if !["BYDAY=", "BYMONTHDAY="]
+            .iter()
+            .any(|p| self.rule.contains(p))
+        {
+            moved.slot = due;
+            return moved;
+        }
+        let next =
+            |at| crate::core::moments::next_after_anchored(&self.rule, at, tz, Some(self.slot));
+        while moved.left != Some(1)
+            && let Some(at) = next(moved.slot).filter(|&at| at <= due)
+        {
+            moved.slot = at;
+            moved.left = moved.left.map(|n| n.saturating_sub(1));
+        }
+        moved
+    }
+}
+
 /// One person's Nextcloud, as entered in Settings, and what takes part.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Account {
