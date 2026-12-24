@@ -35,6 +35,7 @@ struct State {
     log: Vec<String>,
     fail_next: Option<u16>,
     refused: BTreeMap<String, u16>,
+    withheld: Vec<String>,
     drop_answer: bool,
     before_write: Option<Hook>,
     /// Requests still to come before the hook's.
@@ -287,6 +288,11 @@ impl FakeCalDav {
     /// Every request for this href is answered with `status`.
     pub fn refuse(&self, href: &str, status: u16) {
         self.state().refused.insert(decode(href), status);
+    }
+
+    /// The entry at `href` is listed, and missing from the answer when asked for.
+    pub fn withhold(&self, href: &str) {
+        self.state().withheld.push(decode(href));
     }
 
     /// The next write that succeeds gets no answer: the connection is closed.
@@ -627,7 +633,8 @@ fn report(state: &mut State, path: &str, body: &str) -> Answer {
             .map(|href| {
                 let wanted = decode(href);
                 let name = wanted.strip_prefix(path);
-                match name.and_then(|n| list.entries.get(n)) {
+                let withheld = state.withheld.contains(&wanted);
+                match name.and_then(|n| list.entries.get(n)).filter(|_| !withheld) {
                     Some(e) => one(&encode(&wanted), e),
                     None => format!(
                         "<d:response><d:href>{}</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>",

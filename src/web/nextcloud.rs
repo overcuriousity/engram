@@ -34,6 +34,7 @@ struct Section {
     error: Option<String>,
     /// What a test found.
     said: Option<String>,
+    back: bool,
     /// The answer to an undo, whose button swaps nothing itself.
     oob: bool,
 }
@@ -107,7 +108,8 @@ struct Standing {
     ask: Ask,
     digest: String,
     unsynced: Vec<String>,
-    /// The digest an answer was given to, as it goes into an address.
+    phase: Phase,
+    /// What an answer was given to, as it goes into an address: see `asked`.
     seen: Option<String>,
     /// Of what is shown, so that the same is not swapped in again.
     mark: String,
@@ -245,6 +247,7 @@ fn standing(s: Sync, now: i64, paused: bool, pending: bool) -> Standing {
         ask: Ask::Nothing,
         unsynced: unsynced_of(&s),
         digest: s.digest,
+        phase: s.phase,
         seen: None,
         mark: String::new(),
         once_more: false,
@@ -515,14 +518,20 @@ struct Shown {
     /// The form in place of the account.
     #[serde(default)]
     change: bool,
-    /// The digest an answer was given to.
+    /// From that form, so the button that opened it takes the focus again.
+    #[serde(default)]
+    back: bool,
+    /// `asked`, once an answer was given.
     seen: Option<String>,
     /// `Standing::mark` of what the page has.
     state: Option<String>,
 }
 
-fn encoded(seen: &str) -> String {
-    url::form_urlencoded::byte_serialize(seen.as_bytes()).collect()
+/// The phase and the digest of what was answered. A Start can end in Held, which is another list
+/// but not a changed one.
+fn asked(phase: Phase, digest: &str) -> String {
+    let digest: String = url::form_urlencoded::byte_serialize(digest.as_bytes()).collect();
+    format!("{phase:?}.{digest}")
 }
 
 async fn show(_here: InBrowser, tenant: Tenant, Query(q): Query<Shown>) -> UiResult<Response> {
@@ -541,12 +550,15 @@ async fn show(_here: InBrowser, tenant: Tenant, Query(q): Query<Shown>) -> UiRes
         .page());
     }
     let mut nc = section(&tenant).await?;
+    nc.back = q.back;
     if let Some(s) = nc.standing() {
         if let Some(seen) = q.seen {
             // Still asking, and about something else than was answered.
-            s.changed = s.ask != Ask::Nothing && s.digest != seen;
+            let was = seen.split_once('.');
+            s.changed = s.ask != Ask::Nothing
+                && was.is_some_and(|(p, d)| p == format!("{:?}", s.phase) && d != s.digest);
             if s.changed || s.ask == Ask::Nothing {
-                s.seen = Some(encoded(&seen));
+                s.seen = Some(url::form_urlencoded::byte_serialize(seen.as_bytes()).collect());
             }
         }
         s.seal()?;
@@ -760,7 +772,7 @@ async fn answered(
     let Some(s) = nc.standing().filter(|s| s.ask != Ask::Nothing) else {
         return Ok(nc.page());
     };
-    s.seen = Some(encoded(&seen));
+    s.seen = Some(asked(s.phase, &seen));
     if s.digest != seen {
         s.changed = true;
         return Ok(nc.page());
@@ -1523,7 +1535,7 @@ mod tests {
         while w.sync().await.last_ok.is_none() {
             live.recv().await.unwrap();
         }
-        let html = w.get(&format!("?seen={digest}")).await;
+        let html = w.get(&format!("?seen=Preview.{digest}")).await;
         assert!(html.contains("Synced less than a minute ago"), "{html}");
         assert!(!html.contains("The list has changed"), "{html}");
         assert_eq!(w.core.store.calendar_rows(i64::MAX).await.unwrap().len(), 1);
@@ -1562,6 +1574,199 @@ mod tests {
         assert_eq!(w.core.store.calendar_rows(i64::MAX).await.unwrap().len(), 1);
     }
 
+    impl World {
+        /// Running, with eight reminders that came from Nextcloud.
+        async fn running(&self) {
+            for i in 0..8 {
+                put(&self.nc, &format!("u{i}"), &format!("Errand {i}"), "");
+            }
+            self.connect().await;
+            self.choose(&["tasks"], "tasks").await;
+            self.look().await;
+            self.press("/start", &[]).await;
+            self.settled().await;
+            assert_eq!(self.sync().await.phase, Phase::Running);
+            assert_eq!(self.open().await, 8);
+        }
+
+        /// Presses a button of the list that is stored now.
+        async fn press(&self, path: &str, more: &[(&str, &str)]) -> String {
+            let digest = self.sync().await.digest;
+            assert!(!digest.is_empty());
+            let mut pairs = vec![("digest", digest.as_str())];
+            pairs.extend(more);
+            let html = self.post(path, &pairs).await.1;
+            assert!(html.contains("Working on it"), "{html}");
+            html
+        }
+
+        /// Until the answer is through, whatever came of it.
+        async fn settled(&self) {
+            let over = async {
+                while self.core.todo_answer.load(Ordering::SeqCst) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            };
+            let limit = std::time::Duration::from_secs(20);
+            tokio::time::timeout(limit, over).await.unwrap();
+        }
+
+        async fn open(&self) -> usize {
+            let rows = self.core.store.calendar_rows(i64::MAX).await.unwrap();
+            rows.len()
+        }
+
+        async fn held(&self) {
+            for i in 0..7 {
+                self.nc.delete("tasks", &format!("u{i}"));
+            }
+            self.look().await;
+            assert_eq!(self.sync().await.phase, Phase::Held);
+        }
+    }
+
+    fn reread_uri(html: &str) -> String {
+        let at = html.split(r#"id="nc-state""#).nth(1).expect("the state");
+        let uri = at.split("hx-get=\"").nth(1).unwrap();
+        let uri = uri.split('"').next().unwrap();
+        uri.replace("&#38;", "&")
+            .strip_prefix(URI)
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn pausing_or_removing_takes_back_a_deletion_that_waits_for_a_look() {
+        for then in ["/pause", "/remove"] {
+            let w = world().await;
+            w.running().await;
+            w.held().await;
+            let look = w.core.todo_lock.lock().await;
+            w.press("/answer", &[("answer", "delete")]).await;
+            w.post(then, &[]).await;
+            drop(look);
+            w.settled().await;
+            assert_eq!(w.open().await, 8, "{then}");
+            assert_eq!(w.nc.count("DELETE"), 0, "{then}");
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_them_deletes_what_was_shown() {
+        let w = world().await;
+        w.running().await;
+        w.held().await;
+        w.press("/answer", &[("answer", "delete")]).await;
+        w.settled().await;
+        assert_eq!(w.open().await, 1);
+        assert_eq!(w.sync().await.phase, Phase::Running);
+    }
+
+    #[tokio::test]
+    async fn a_digest_from_an_older_page_writes_nothing_and_shows_the_new_list() {
+        let w = world().await;
+        put(&w.nc, "u1", "Buy ink", "");
+        w.connect().await;
+        w.choose(&["tasks"], "tasks").await;
+        w.look().await;
+        let old = w.sync().await.digest;
+        put(&w.nc, "u2", "Buy paper", "");
+        w.look().await;
+        let changed = "The list has changed. Please look again.";
+        for digest in [old.as_str(), ""] {
+            let (_, html) = w.post("/start", &[("digest", digest)]).await;
+            assert!(
+                html.contains(changed) && html.contains("Buy paper"),
+                "{html}"
+            );
+        }
+        // One that only the answer itself finds out.
+        put(&w.nc, "u3", "Buy glue", "");
+        let html = w.press("/start", &[]).await;
+        w.settled().await;
+        let html = w.get(&reread_uri(&html)).await;
+        assert!(
+            html.contains(changed) && html.contains("Buy glue"),
+            "{html}"
+        );
+        assert_eq!(w.sync().await.phase, Phase::Preview);
+        assert_eq!((w.open().await, w.nc.count("PUT")), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_start_that_ends_in_a_hold_does_not_say_the_list_has_changed() {
+        let w = world().await;
+        w.running().await;
+        let mut run = w.core.store.todo_run().await.unwrap();
+        run.phase = "preview".into();
+        run.shown = None;
+        w.core.store.save_todo_run(&run).await.unwrap();
+        for i in 0..7 {
+            w.nc.delete("tasks", &format!("u{i}"));
+        }
+        w.look().await;
+        let html = w.press("/start", &[]).await;
+        w.settled().await;
+        assert_eq!(w.sync().await.phase, Phase::Held);
+        let html = w.get(&reread_uri(&html)).await;
+        assert!(
+            html.contains("7 entries are gone from Nextcloud."),
+            "{html}"
+        );
+        assert!(!html.contains("The list has changed"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn a_review_names_what_was_ticked_in_nextcloud_since_the_backup() {
+        let w = world().await;
+        w.running().await;
+        let mut run = w.core.store.todo_run().await.unwrap();
+        run.phase = "review".into();
+        w.core.store.save_todo_run(&run).await.unwrap();
+        put(&w.nc, "u3", "Errand 3", "STATUS:COMPLETED\r\n");
+        w.look().await;
+        let html = w.get("").await;
+        assert!(
+            html.contains("engram was restored from a backup."),
+            "{html}"
+        );
+        let text = "1 reminder would change in engram, 0 to-dos in Nextcloud.";
+        assert!(html.contains(text), "{html}");
+        assert!(
+            html.contains(r#"<li class="break-long">Errand 3</li>"#),
+            "{html}"
+        );
+        assert!(html.contains(">Start<"), "{html}");
+        assert_eq!(w.open().await, 8);
+    }
+
+    #[tokio::test]
+    async fn the_focus_has_a_place_after_each_button_that_goes_away() {
+        let w = world().await;
+        put(&w.nc, "u1", "Buy ink", "");
+        w.connect().await;
+        w.choose(&["tasks"], "tasks").await;
+        w.look().await;
+        assert!(
+            !w.get("").await.contains("autofocus"),
+            "nothing is taken unasked"
+        );
+        let focused = |html: &str| {
+            let tag = html.split('<').find(|t| t.contains(" autofocus"));
+            let id = tag
+                .expect("one that takes it")
+                .split("id=\"")
+                .nth(1)
+                .unwrap();
+            id.split('"').next().unwrap().to_string()
+        };
+        let form = w.get("?change=true").await;
+        assert_eq!(focused(&form), "nc-url");
+        assert!(form.contains(&format!("{URI}?back=true")), "{form}");
+        assert_eq!(focused(&w.get("?back=true").await), "nc-change");
+        assert_eq!(focused(&w.press("/start", &[]).await), "nc-state");
+    }
+
     #[tokio::test]
     async fn a_state_the_page_has_already_is_not_sent_again() {
         let w = world().await;
@@ -1569,15 +1774,7 @@ mod tests {
         w.connect().await;
         w.choose(&["tasks"], "tasks").await;
         w.look().await;
-        let reread = |html: &str| {
-            let at = html.split(r#"id="nc-state" hx-get=""#).nth(1).unwrap();
-            let uri = at.split('"').next().unwrap();
-            uri.replace("&#38;", "&")
-                .strip_prefix(URI)
-                .unwrap()
-                .to_string()
-        };
-        let again = reread(&w.get("").await);
+        let again = reread_uri(&w.get("").await);
         let ask = async |path: &str| {
             let r = Request::builder()
                 .uri(format!("{URI}{path}"))
@@ -1592,7 +1789,7 @@ mod tests {
         w.look().await;
         let html = w.get(&again).await;
         assert!(html.contains("Buy paper"), "{html}");
-        assert_eq!(ask(&reread(&html)).await, StatusCode::NO_CONTENT);
+        assert_eq!(ask(&reread_uri(&html)).await, StatusCode::NO_CONTENT);
     }
 
     #[test]
@@ -1726,7 +1923,7 @@ mod tests {
             "{html}"
         );
         // The same, where only the pass itself found it out.
-        let html = w.get("?seen=an+older+one").await;
+        let html = w.get("?seen=Preview.an+older+one").await;
         assert!(
             html.contains("The list has changed. Please look again."),
             "{html}"

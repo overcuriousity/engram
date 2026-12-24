@@ -14,7 +14,7 @@
 {# `method` and `action` as well: a form sent without them would put the password into the address. #}
 <form class="oc-form" method="post" action="/ui/settings/nextcloud" hx-post="/ui/settings/nextcloud">
   <div class="oc-field"><label for="nc-url">Server address</label>
-    <input class="oc-input" id="nc-url" name="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="cloud.example.org" value="{{ f.url }}" aria-describedby="nc-url-hint" required>
+    <input class="oc-input" id="nc-url" name="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="cloud.example.org" value="{{ f.url }}" aria-describedby="nc-url-hint" required{% if f.stored %} autofocus{% endif %}>
     <p class="muted" id="nc-url-hint">With http:// the password travels unencrypted.</p></div>
   <div class="oc-field"><label for="nc-user">User name</label>
     <input class="oc-input" id="nc-user" name="user" autocomplete="off" autocapitalize="off" spellcheck="false" value="{{ f.user }}" required></div>
@@ -23,7 +23,7 @@
   <div class="oc-form__actions">
     {% if f.stored %}
     <button class="oc-btn" id="nc-save" type="submit">Save account</button>
-    <button class="oc-btn" id="nc-cancel" type="button" hx-get="/ui/settings/nextcloud">Cancel</button>
+    <button class="oc-btn" id="nc-cancel" type="button" hx-get="/ui/settings/nextcloud?back=true">Cancel</button>
     {% else %}
     <button class="oc-btn" id="nc-save" type="submit">Connect</button>
     {% endif %}
@@ -43,7 +43,7 @@
 {% include "_nextcloud_lists.html" %}
 <div class="oc-row">
   <button class="oc-btn" id="nc-test" type="button" hx-post="/ui/settings/nextcloud/test">Test</button>
-  <button class="oc-btn" id="nc-change" type="button" hx-get="/ui/settings/nextcloud?change=true">Change</button>
+  <button class="oc-btn" id="nc-change" type="button" hx-get="/ui/settings/nextcloud?change=true"{% if nc.back %} autofocus{% endif %}>Change</button>
   {% if a.paused %}
   <button class="oc-btn" id="nc-pause" type="button" hx-post="/ui/settings/nextcloud/resume">Resume</button>
   {% else if a.standing.is_some() %}

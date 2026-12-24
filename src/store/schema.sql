@@ -1012,6 +1012,9 @@ CREATE TABLE IF NOT EXISTS todo_links (
   dropped     TEXT,
   -- What Nextcloud would not take, as `base`.
   refused     TEXT,
+  -- 1: its to-do could not be found, and a person wants the reminder kept. Once the to-do turns
+  -- out to be gone, the reminder goes out again.
+  keep        INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (account, uid),
   UNIQUE (account, moment_id)
 );
@@ -1042,7 +1045,9 @@ CREATE TABLE IF NOT EXISTS todo_sync (
   -- The lists a person pressed Start for, as JSON; a further one asks again.
   lists    TEXT,
   -- `todo_sync::run::Shown` as JSON: what waits for a person's word.
-  shown    TEXT
+  shown    TEXT,
+  -- 1: a list that cannot be searched keeps some of the missing to-dos from being deleted here.
+  held_back INTEGER NOT NULL DEFAULT 0
 );
 
 -- Where a reaped artifact's text goes. Never read by search, FTS, or the

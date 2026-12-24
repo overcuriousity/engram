@@ -67,6 +67,12 @@ impl World {
     }
 
     async fn apply(&self, plan: Plan) -> Result<Outcome, TodoError> {
+        let store = &self.core.store;
+        store.control.provision(&store.subject, None).await.unwrap();
+        let set = store
+            .control
+            .set_nextcloud(&store.subject, Some(&self.account));
+        set.await.unwrap();
         apply(&self.core, &self.client(), &self.settings(), plan).await
     }
 

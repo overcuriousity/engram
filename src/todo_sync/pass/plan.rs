@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use chrono_tz::Tz;
 
 use super::local::{Local, unstored};
-use super::{Entry, Export, Import, Pair, Plan, Settings, Step, home_zone};
+use super::{Entry, Export, Import, Pair, Plan, Settings, Step, Twin, Unplaced, home_zone};
 use crate::core::Core;
 use crate::core::moments::default_zone_name;
 use crate::core::todo_note::text_of;
@@ -41,7 +41,8 @@ enum Place {
     At(usize),
     Elsewhere,
     Gone,
-    Unclear,
+    /// Nobody can say; true where a list could not be searched.
+    Unclear(bool),
 }
 
 /// The lists as they are now.
@@ -157,11 +158,12 @@ impl<'a> Remote<'a> {
 
     /// The place of a link whose entry is in none of the ticked lists.
     async fn place_of_lost(&mut self, link: &Link) -> Result<Place, TodoError> {
-        if !self.ticked.contains(&link.list) {
+        // A kept one is looked for all the same: its list may be unticked because it is gone.
+        if !self.ticked.contains(&link.list) && !link.keep {
             return Ok(Place::Elsewhere);
         }
         if self.may_be_hidden(link) {
-            return Ok(Place::Unclear);
+            return Ok(Place::Unclear(false));
         }
         self.look_for_others().await?;
         for list in self.others.iter().flatten() {
@@ -169,7 +171,7 @@ impl<'a> Remote<'a> {
                 Ok(true) => return Ok(Place::Elsewhere),
                 Ok(false) => {}
                 Err(e @ (TodoError::Auth | TodoError::Unreachable)) => return Err(e),
-                Err(_) => return Ok(Place::Unclear),
+                Err(_) => return Ok(Place::Unclear(true)),
             }
         }
         // Moved while the lists were read, it is in none of the answers.
@@ -177,7 +179,8 @@ impl<'a> Remote<'a> {
             match self.client.find_uid(list, &link.uid).await {
                 Ok(false) => {}
                 Err(e @ (TodoError::Auth | TodoError::Unreachable)) => return Err(e),
-                Ok(true) | Err(_) => return Ok(Place::Unclear),
+                Ok(true) => return Ok(Place::Unclear(false)),
+                Err(_) => return Ok(Place::Unclear(true)),
             }
         }
         Ok(Place::Gone)
@@ -196,6 +199,7 @@ struct Planner<'a> {
     account: String,
     tz: Tz,
     steps: Vec<Step>,
+    unplaced: Vec<Unplaced>,
     seen: Vec<Seen>,
 }
 
@@ -217,6 +221,7 @@ pub async fn plan(core: &Core, client: &Client, s: &Settings<'_>) -> Result<Plan
         account,
         tz,
         steps: Vec::new(),
+        unplaced: Vec::new(),
         seen: Vec::new(),
     };
     for (local, at) in locals.iter().zip(&at) {
@@ -227,7 +232,7 @@ pub async fn plan(core: &Core, client: &Client, s: &Settings<'_>) -> Result<Plan
         .await?;
     for c in candidates {
         let list = series_list(&c.local, &locals, &at, &remote);
-        p.export(c.local, c.side, list, None, false, &remote.missing);
+        p.export(c.local, c.side, list, None, Twin::Nowhere, &remote.missing);
     }
 
     // A copy in a list not read now is still one when the list is back.
@@ -241,9 +246,10 @@ pub async fn plan(core: &Core, client: &Client, s: &Settings<'_>) -> Result<Plan
     if p.seen != known {
         core.store.replace_todo_seen(&p.account, &p.seen).await?;
     }
-    let open = |l: &&Local| l.link.state == State::Linked && !l.link.base.done;
+    let open = |l: &&Local| l.link.state == State::Linked && !l.link.base.done && !l.link.keep;
     Ok(Plan {
         steps: p.steps,
+        unplaced: p.unplaced,
         linked_open: locals.iter().filter(open).count(),
         known_missing: remote.missing.clone(),
         missing_lists: remote.missing,
@@ -415,7 +421,15 @@ impl Planner<'_> {
         at: Option<usize>,
     ) -> Result<(), TodoError> {
         let link = &local.link;
+        let unanswered = at.is_some_and(|n| {
+            let content = &remote.entries[n].content;
+            matches!(content, Content::Unanswered)
+        });
         let Some(here) = local.here(self.s.public_url) else {
+            // Put aside for now. Its to-do may be gone all the same, and would be deleted later.
+            if at.is_none() || unanswered {
+                self.note_unplaced(local, None, false);
+            }
             return Ok(());
         };
         let place = match (at, link.state) {
@@ -432,13 +446,19 @@ impl Planner<'_> {
             (None, State::Linked) => remote.place_of_lost(link).await?,
         };
         let (there, entry) = match place {
-            Place::Unclear => return Ok(()),
+            Place::Unclear(unsearched) => {
+                self.note_unplaced(local, Some(&here), unsearched);
+                return Ok(());
+            }
             Place::Elsewhere => (There::Elsewhere, None),
             Place::Gone => (There::Gone, None),
             Place::At(n) => {
                 let e = &remote.entries[n];
                 match &e.content {
-                    Content::Unanswered => return Ok(()),
+                    Content::Unanswered => {
+                        self.note_unplaced(local, Some(&here), false);
+                        return Ok(());
+                    }
                     Content::Unreadable(_) => {
                         self.note_seen(e, Why::Unreadable, None);
                         return Ok(());
@@ -471,6 +491,10 @@ impl Planner<'_> {
             now.list.clone_from(&e.list);
             now.href.clone_from(&e.href);
             now.state = State::Linked;
+            now.keep = false;
+        }
+        if there == There::Elsewhere {
+            now.keep = false;
         }
         // There again after the pair ended: a person's act, whatever became of the reminder.
         let gone = here == Here::Removed || local.moment.is_none();
@@ -478,12 +502,48 @@ impl Planner<'_> {
             State::Removed if gone => Here::Removed,
             _ => here,
         };
-        if let Some(pair) = self.judge(local.clone(), now, here, there, entry)
+        let twin = match there {
+            There::Repeats => Twin::Nowhere,
+            _ => Twin::Everywhere,
+        };
+        let pair = self.judge(local.clone(), now, here, there, entry);
+        if link.keep
+            && let Some(p) = &pair
+            && p.verdict == Verdict::RemoveHere
+            && !p.loses_nothing()
+        {
+            self.send_again(local, twin, &remote.missing);
+            return Ok(());
+        }
+        if let Some(pair) = pair
             && (changes(&pair.verdict) || !is_settled(&pair))
         {
             self.steps.push(Step::Pair(pair));
         }
         Ok(())
+    }
+
+    /// A pair that may turn out to be a removal, where one of an open reminder would count.
+    fn note_unplaced(&mut self, local: &Local, here: Option<&Here>, unsearched: bool) {
+        let link = &local.link;
+        let there = here == Some(&Here::Removed);
+        let ended = link.state != State::Linked || link.base.done || local.is_done();
+        // Removed here, it can only be in the list that is not searched, or gone as well.
+        if ended || here == Some(&Here::Hidden) || there && unsearched {
+            return;
+        }
+        self.unplaced.push(Unplaced {
+            uid: link.uid.clone(),
+            title: match here {
+                Some(Here::Open(s)) => s.title.clone(),
+                _ => link.base.title.clone(),
+            },
+            list: link.list.clone(),
+            there,
+            unsearched,
+            // Removed since, it is no longer what was to be kept.
+            kept: link.keep && !there,
+        });
     }
 
     /// `None` where Nextcloud would refuse the same again.
@@ -546,15 +606,26 @@ impl Planner<'_> {
             return;
         }
         if let Here::Open(_) = here {
+            if link.state == State::Removed {
+                // A copy in a list that is not ticked is no concern of a new UID.
+                return self.send_again(local, Twin::Ticked, missing);
+            }
             let Some(side) = local.fresh(self.s.public_url) else {
                 return;
             };
-            let renews = (link.state == State::Removed).then(|| link.uid.clone());
-            let list = Some(link.list.clone()).filter(|l| self.s.account.lists.contains(l));
-            // A list that refused it is given up for the one chosen now.
-            let list = list.filter(|_| link.refused.is_none());
-            let retry = link.state == State::New && link.refused.is_none();
-            return self.export(local.clone(), side, list, renews, retry, missing);
+            // It may have been written before, in a pass that did not hear of it.
+            let twin = match link.refused {
+                Some(_) => Twin::Nowhere,
+                None => Twin::Everywhere,
+            };
+            return self.export(
+                local.clone(),
+                side,
+                self.own_list(link),
+                None,
+                twin,
+                missing,
+            );
         }
         let unread = !remote.ticked.contains(&link.list) || missing.contains(&link.list);
         if link.state == State::New && link.refused.is_none() && unread {
@@ -573,13 +644,33 @@ impl Planner<'_> {
         }
     }
 
+    /// The list a reminder was in, where it can go out there again. One that refused it is given
+    /// up for the one chosen now.
+    fn own_list(&self, link: &Link) -> Option<String> {
+        let is_ticked = self.s.account.lists.contains(&link.list);
+        (is_ticked && link.refused.is_none()).then(|| link.list.clone())
+    }
+
+    /// A reminder whose to-do is gone goes out under the next UID.
+    fn send_again(&mut self, local: &Local, twin: Twin, missing: &[String]) {
+        let Some(side) = local.fresh(self.s.public_url) else {
+            return;
+        };
+        let link = &local.link;
+        let own = self.own_list(link);
+        // A kept one does not wait until its missing list is unticked.
+        let own = own.filter(|l| !link.keep || !missing.contains(l));
+        let old = Some(link.uid.clone());
+        self.export(local.clone(), side, own, old, twin, missing);
+    }
+
     fn export(
         &mut self,
         local: Local,
         side: Side,
         list: Option<String>,
         renews: Option<String>,
-        retry: bool,
+        twin: Twin,
         missing: &[String],
     ) {
         let account = self.s.account;
@@ -604,10 +695,11 @@ impl Planner<'_> {
         link.made_there = local.is_own();
         link.base = side;
         link.refused = None;
+        link.keep = false;
         self.steps.push(Step::ExportNew(Export {
             link,
             renews,
-            retry,
+            twin,
             local,
         }));
     }

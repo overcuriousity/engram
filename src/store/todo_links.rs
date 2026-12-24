@@ -61,6 +61,9 @@ pub struct Link {
     pub dropped: Option<String>,
     /// What Nextcloud would not take, so that it is not asked again for the same.
     pub refused: Option<Side>,
+    /// A person's word that the reminder stays, should its to-do turn out to be gone. Set by
+    /// `keep_todo_link`, and over once the to-do is found or written again.
+    pub keep: bool,
 }
 
 impl Link {
@@ -86,6 +89,7 @@ struct LinkRow {
     edited: i64,
     dropped: Option<String>,
     refused: Option<String>,
+    keep: i64,
 }
 
 macro_rules! link_rows {
@@ -93,7 +97,7 @@ macro_rules! link_rows {
         sqlx::query_as!(
             LinkRow,
             "SELECT uid, account, moment_id, artifact_id, list, href, etag, state, made_there,
-                    base, note_text, edited, dropped, refused
+                    base, note_text, edited, dropped, refused, keep
                FROM todo_links "
                 + $($rest)+
         )
@@ -125,6 +129,7 @@ fn link_of(r: LinkRow) -> Result<Link> {
         edited: r.edited,
         dropped: r.dropped,
         refused: r.refused.as_deref().map(side_of).transpose()?,
+        keep: r.keep != 0,
     })
 }
 
@@ -180,6 +185,7 @@ pub struct Run {
     /// JSON, as `todo_sync::run` writes it; so is `shown`.
     pub lists: Option<String>,
     pub shown: Option<String>,
+    pub held_back: bool,
 }
 
 impl Default for Run {
@@ -193,6 +199,7 @@ impl Default for Run {
             account: None,
             lists: None,
             shown: None,
+            held_back: false,
         }
     }
 }
@@ -398,8 +405,8 @@ pub(super) async fn save_on(
     let refused = l.refused.as_ref().map(json_of).transpose()?;
     sqlx::query!(
         "INSERT INTO todo_links (uid, account, moment_id, artifact_id, list, href, etag, state,
-                                 made_there, base, note_text, edited, dropped, refused)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                 made_there, base, note_text, edited, dropped, refused, keep)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (account, uid) DO UPDATE SET
            dropped = CASE WHEN moment_id = excluded.moment_id
                           THEN COALESCE(dropped, excluded.dropped)
@@ -408,7 +415,7 @@ pub(super) async fn save_on(
            list = excluded.list, href = excluded.href, etag = excluded.etag,
            state = excluded.state, made_there = excluded.made_there, base = excluded.base,
            note_text = excluded.note_text, edited = MAX(edited - ?, 0),
-           refused = excluded.refused",
+           refused = excluded.refused, keep = excluded.keep",
         &l.uid,
         &l.account,
         &l.moment_id,
@@ -423,6 +430,7 @@ pub(super) async fn save_on(
         l.edited,
         &l.dropped,
         refused,
+        l.keep,
         settled
     )
     .execute(&mut *conn)
@@ -459,6 +467,17 @@ impl Store {
     pub async fn settle_todo_link(&self, l: &Link) -> Result<()> {
         let mut conn = self.pool.acquire().await?;
         save_on(&mut conn, l, l.edited).await
+    }
+
+    pub async fn keep_todo_link(&self, account: &str, uid: &str) -> Result<()> {
+        sqlx::query!(
+            "UPDATE todo_links SET keep = 1 WHERE account = ? AND uid = ?",
+            account,
+            uid
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// `settle_todo_link` under a UID of its own, in place of the link that had `old`.
@@ -533,7 +552,8 @@ impl Store {
 
     pub async fn todo_run(&self) -> Result<Run> {
         Ok(sqlx::query!(
-            "SELECT phase, last_ok, failures, next_try, problem, account, lists, shown
+            "SELECT phase, last_ok, failures, next_try, problem, account, lists, shown,
+                    held_back
                FROM todo_sync WHERE id = 1"
         )
         .fetch_optional(&self.pool)
@@ -547,6 +567,7 @@ impl Store {
             account: r.account,
             lists: r.lists,
             shown: r.shown,
+            held_back: r.held_back != 0,
         })
         .unwrap_or_default())
     }
@@ -554,8 +575,8 @@ impl Store {
     pub async fn save_todo_run(&self, r: &Run) -> Result<()> {
         sqlx::query!(
             "INSERT OR REPLACE INTO todo_sync (id, phase, last_ok, failures, next_try, problem,
-                                               account, lists, shown)
-             VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                               account, lists, shown, held_back)
+             VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             &r.phase,
             r.last_ok,
             r.failures,
@@ -563,7 +584,8 @@ impl Store {
             &r.problem,
             &r.account,
             &r.lists,
-            &r.shown
+            &r.shown,
+            r.held_back
         )
         .execute(&self.pool)
         .await?;
@@ -902,6 +924,7 @@ pub(crate) mod tests {
             edited: 0,
             dropped: None,
             refused: None,
+            keep: false,
         }
     }
 
@@ -1074,6 +1097,7 @@ pub(crate) mod tests {
             account: Some(ACCOUNT.into()),
             lists: Some("[]".into()),
             shown: Some("{}".into()),
+            held_back: true,
         };
         core.store.save_todo_run(&r).await.unwrap();
         r.failures = 3;
@@ -1094,6 +1118,7 @@ pub(crate) mod tests {
                 account: Some(ACCOUNT.into()),
                 lists: Some("[]".into()),
                 shown: Some("{}".into()),
+                held_back: false,
             };
             core.store.save_todo_run(&r).await.unwrap();
             core.store.renew_todo_run().await.unwrap();

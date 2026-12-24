@@ -8,7 +8,7 @@
   <div class="oc-notice oc-notice--warning">{{ crate::web::icons::icon("triangle-alert", 16) }}<span class="oc-notice__text">{{ p }}</span></div>
   {% endif %}
 </div>
-<div class="oc-stack" id="nc-state" hx-get="/ui/settings/nextcloud?{% if let Some(seen) = s.seen %}seen={{ seen }}&#38;{% endif %}state={{ s.mark }}" hx-trigger="{% if s.once_more %}load delay:2s, {% endif %}sse:todos, sse:resync" hx-target="this" hx-select="#nc-state" hx-select-oob="#nc-live:innerHTML">
+<div class="oc-stack" id="nc-state" tabindex="-1"{% if s.once_more %} autofocus{% endif %} hx-get="/ui/settings/nextcloud?{% if let Some(seen) = s.seen %}seen={{ seen }}&#38;{% endif %}state={{ s.mark }}" hx-trigger="{% if s.once_more %}load delay:2s, {% endif %}sse:todos, sse:resync" hx-target="this" hx-select="#nc-state" hx-select-oob="#nc-live:innerHTML">
   {% if s.held_back %}
   <p>A list in Nextcloud could not be searched. Until it can be, entries deleted there stay in engram.</p>
   {% endif %}

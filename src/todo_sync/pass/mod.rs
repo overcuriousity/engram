@@ -9,6 +9,7 @@ mod tests;
 
 use chrono_tz::Tz;
 
+use super::ical::Change;
 use super::merge::{Here, Verdict};
 use super::{Account, Side};
 use crate::core::Core;
@@ -28,13 +29,30 @@ pub struct Settings<'a> {
 /// What a pass is going to do. Nothing of it has happened yet.
 pub struct Plan {
     pub steps: Vec<Step>,
-    /// The open pairs, which a caller measures the removals against.
+    /// The open pairs, which a caller measures the removals against. Without the kept ones, none of
+    /// which can become a removal.
     pub linked_open: usize,
     /// Ticked lists Nextcloud no longer has. What was in them is planned as deleted, and `apply`
     /// ends no pair while one is named here: the caller empties it on a person's word.
     pub missing_lists: Vec<String>,
+    /// Open pairs whose to-do was not where it was, and nobody can say where it is. Nothing is
+    /// done for them; a caller counts them with the removals, which they may turn out to be.
+    pub unplaced: Vec<Unplaced>,
     /// The same, and still known once a person has said to go on.
     known_missing: Vec<String>,
+}
+
+pub struct Unplaced {
+    pub uid: String,
+    pub title: String,
+    /// Where the to-do was.
+    pub list: String,
+    /// The reminder was removed in engram, so it is the to-do that may go.
+    pub there: bool,
+    /// A list could not be searched for it.
+    pub unsearched: bool,
+    /// A person has said that the reminder stays, whatever became of the to-do.
+    pub kept: bool,
 }
 
 pub enum Step {
@@ -59,9 +77,16 @@ pub struct Export {
     link: Link,
     /// The UID it had, where it goes out again under another one.
     renews: Option<String>,
-    /// It may have been written before, in a pass that did not hear of it.
-    retry: bool,
+    twin: Twin,
     local: Local,
+}
+
+/// Where a to-do under the UID it had has to be ruled out before a reminder goes out.
+#[derive(Clone, Copy, PartialEq)]
+enum Twin {
+    Nowhere,
+    Ticked,
+    Everywhere,
 }
 
 pub struct Pair {
@@ -95,6 +120,22 @@ impl Pair {
         }
     }
 
+    /// Removed in engram, and there again because Nextcloud changed it.
+    fn comes_back(&self) -> bool {
+        self.here == Here::Removed && matches!(self.verdict, Verdict::Write { .. })
+    }
+
+    /// Whether something is written on this side that both keep.
+    fn changes(&self, in_engram: bool) -> bool {
+        match &self.verdict {
+            Verdict::Write { here, .. } if in_engram => {
+                *here != Change::default() && !self.comes_back()
+            }
+            Verdict::Write { there, .. } => *there != Change::default(),
+            _ => false,
+        }
+    }
+
     /// What it is called in engram.
     fn title(&self) -> &str {
         match &self.here {
@@ -120,17 +161,49 @@ impl Plan {
         })
     }
 
+    /// What names each addition in the next plan too, on both sides.
+    pub fn additions(&self) -> Vec<String> {
+        let one = |s: &Step| match s {
+            Step::ImportNew(i) => Some(format!("here {}", i.link.uid)),
+            // Its UID may be another one next time.
+            Step::ExportNew(e) => Some(format!("there {}", e.link.moment_id)),
+            Step::Link(p) | Step::Pair(p) if p.comes_back() => Some(format!("here {}", p.link.uid)),
+            Step::Link(_) | Step::Pair(_) => None,
+        };
+        self.steps.iter().filter_map(one).collect()
+    }
+
     /// The titles of what engram gains, a removed reminder that changed in Nextcloud included.
     pub fn added_here(&self) -> Vec<&str> {
         let new = self.steps.iter().filter_map(|s| match s {
             Step::ImportNew(i) => Some(i.link.base.title.as_str()),
             _ => None,
         });
-        let back = self.pairs().filter_map(|p| match (&p.here, &p.verdict) {
-            (Here::Removed, Verdict::Write { base, .. }) => Some(base.title.as_str()),
+        let back = self.pairs().filter_map(|p| match &p.verdict {
+            Verdict::Write { base, .. } if p.comes_back() => Some(base.title.as_str()),
             _ => None,
         });
         new.chain(back).collect()
+    }
+
+    /// The pairs that stay and are written to on one side, a done mark included.
+    fn changed(&self, in_engram: bool) -> impl Iterator<Item = &Pair> {
+        self.pairs().filter(move |p| p.changes(in_engram))
+    }
+
+    pub fn changed_here(&self) -> Vec<&str> {
+        self.changed(true).map(Pair::title).collect()
+    }
+
+    pub fn changed_there(&self) -> Vec<&str> {
+        self.changed(false).map(Pair::title).collect()
+    }
+
+    /// What names each change in the next plan too, on both sides.
+    pub fn changes(&self) -> Vec<String> {
+        let here = self.changed(true).map(|p| format!("here {}", p.link.uid));
+        let there = self.changed(false).map(|p| format!("there {}", p.link.uid));
+        here.chain(there).collect()
     }
 
     pub fn added_there(&self) -> Vec<&str> {
@@ -163,6 +236,13 @@ impl Plan {
 pub struct Outcome {
     pub written: usize,
     pub refused: usize,
+}
+
+/// Whether a person still has this account connected, as it is here and not paused.
+pub async fn is_current(core: &Core, account: &Account) -> crate::error::Result<bool> {
+    let store = &core.store;
+    let stored = store.control.nextcloud(&store.subject).await?;
+    Ok(!account.paused && stored.as_ref() == Some(account))
 }
 
 /// The zone of a day without an hour, and of a time that names none.

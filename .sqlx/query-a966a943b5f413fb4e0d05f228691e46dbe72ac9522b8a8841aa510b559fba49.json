@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT uid, account, moment_id, artifact_id, list, href, etag, state, made_there,\n                    base, note_text, edited, dropped, refused\n               FROM todo_links WHERE account = ? ORDER BY uid",
+  "query": "SELECT uid, account, moment_id, artifact_id, list, href, etag, state, made_there,\n                    base, note_text, edited, dropped, refused, keep\n               FROM todo_links WHERE account = ? ORDER BY uid",
   "describe": {
     "columns": [
       {
@@ -156,6 +156,17 @@
             "name": "refused"
           }
         }
+      },
+      {
+        "name": "keep",
+        "ordinal": 14,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "todo_links",
+            "name": "keep"
+          }
+        }
       }
     ],
     "parameters": {
@@ -175,8 +186,9 @@
       true,
       false,
       true,
-      true
+      true,
+      false
     ]
   },
-  "hash": "d82e2c6a7fd550a2f7eccb6d38ce5046492dd75f073f229a818a7eda206556a3"
+  "hash": "a966a943b5f413fb4e0d05f228691e46dbe72ac9522b8a8841aa510b559fba49"
 }
