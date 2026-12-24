@@ -218,27 +218,27 @@ fn place(known: &Known, theirs: &Theirs, due: Option<i64>, tz: Tz) -> (Moved, Se
 /// as `moved_to` says, and by a new rule from the date it was given with: the same as where a pass had
 /// seen it.
 fn walked(known: &Series, ours: &Ours, since: &[i64], zone: Tz) -> Series {
-    since
-        .iter()
-        .fold(known.clone(), |s, &date| match s.steps_to(date, zone) {
-            _ if let Some((at, Some(rule))) = &ours.restated
-                && *at == date =>
-            {
-                let (rule, left) = ical::without_count(rule);
-                Series {
-                    rule,
-                    left,
-                    slot: date,
-                    ..s
-                }
-            }
+    since.iter().fold(known.clone(), |s, &date| {
+        if let Some((at, Some(rule))) = &ours.restated
+            && *at == date
+        {
+            let (rule, left) = ical::without_count(rule);
+            return Series {
+                rule,
+                left,
+                slot: date,
+                ..s
+            };
+        }
+        match s.steps_to(date, zone) {
             Some(n) => Series {
                 slot: date,
                 left: s.left.map(|left| left.saturating_sub(n).max(1)),
                 ..s
             },
             None => s.moved_to(date, zone),
-        })
+        }
+    })
 }
 
 /// Where the series stands by engram's open reminder, and its due. `known` is where it stood when
@@ -650,10 +650,9 @@ pub(super) fn judge(known: &Known, ours: &Ours, theirs: &Theirs, now: i64, tz: T
             (Moved::Elsewhere, Stand::Ticked { at }) => match mine {
                 Some(mine) if is_put_off || ours.restated.is_some() => to_mine(Some(mine), false)?,
                 // engram's own write, by a pass that was stopped after it.
-                _ if let Some(sent) = known.series.sent
-                    && due == Some(sent.due) =>
-                {
-                    if ours.since.len() > sent.ticks {
+                _ if known.series.sent.is_some_and(|s| due == Some(s.due)) => {
+                    let ticks = known.series.sent.map_or(0, |s| s.ticks);
+                    if ours.since.len() > ticks {
                         let next = seen.after(at, zone);
                         let has_ended = seen.has_ended(at, zone);
                         to_mine(next.map(|s| (s.clone(), Some(s.slot))), has_ended)?

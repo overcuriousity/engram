@@ -492,12 +492,16 @@ impl Planner<'_> {
                     }
                     Content::Todo(todo, ics)
                         if todo.repeats
-                            && let Some(known) = &link.series
-                            && ical::has_rule_of(ics, known) =>
+                            && link
+                                .series
+                                .as_ref()
+                                .is_some_and(|s| ical::has_rule_of(ics, s)) =>
                     {
                         // Only its dates left the rule: nobody ended this pair.
                         let now = self.core.clock.now();
-                        let Some((new, todo)) = ical::refit(ics, known, self.tz, now) else {
+                        let known = link.series.as_ref();
+                        let refit = known.and_then(|s| ical::refit(ics, s, self.tz, now));
+                        let Some((new, todo)) = refit else {
                             self.note_seen(e, Why::Repeats, Some(&todo.side.title));
                             return Ok(());
                         };
