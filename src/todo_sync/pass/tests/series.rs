@@ -779,6 +779,163 @@ async fn an_entry_goes_on_past_the_dates_ticked_by_exception() {
     }
 }
 
+/// The BOOX calendar sends what it last saw, however old, over whatever is there by then.
+#[tokio::test]
+async fn an_old_copy_from_the_tablet_ticks_and_opens_nothing() {
+    let named = [&PLANTS[..5], &["RRULE:FREQ=WEEKLY;BYDAY=TU"]].concat();
+    let days = [PLANTS[0], PLANTS[1], "DUE;VALUE=DATE:20260929", PLANTS[5]];
+    for (lines, left) in [
+        (PLANTS.to_vec(), Some(10)),
+        (named, None),
+        (days.to_vec(), Some(10)),
+    ] {
+        for app in [App::Engram, App::Mover, App::Excepter] {
+            for back in 1..=2 {
+                for act in ["tick", "rename", "untick", "tick, and one here"] {
+                    let case = format!("{} {app:?} {back} {act}", lines[lines.len() - 1]);
+                    let mut w = World::series(&lines).await;
+                    let mut old = plain(&w.ics());
+                    for n in 0..back {
+                        match app {
+                            App::Excepter if old.all_day => {
+                                w.except(["20260929", "20261006"][n], "STATUS:COMPLETED");
+                            }
+                            _ => w.tick(app).await,
+                        }
+                        w.pass().await;
+                    }
+                    let mut n = i64::try_from(back).unwrap();
+                    assert_eq!(w.standing().await.at, Some(week(n)), "{case}");
+                    if act.ends_with("here") {
+                        w.tick(App::Engram).await;
+                        n += 1;
+                    }
+                    let open = w.standing().await;
+                    if act == "rename" {
+                        old.title = "Water the fern".into();
+                    }
+                    w.core.clock = Clock::Fixed(week(n) + HOUR);
+                    let ticked = act.starts_with("tick").then(|| w.core.clock.now());
+                    w.set(&tablet(&old, ticked, Tz::America__New_York));
+                    w.pass().await;
+                    w.is_quiet(&case).await;
+
+                    let m = w.standing().await;
+                    assert_eq!((&m.id, m.at), (&open.id, Some(week(n))), "{case}");
+                    assert_eq!(w.finished().await as i64, n, "{case}");
+                    let own = plain(&w.ics());
+                    assert_eq!((own.due, own.done), (Some(week(n)), false), "{case}");
+                    assert_eq!(
+                        (own.all_day, &own.title),
+                        (old.all_day, &old.title),
+                        "{case}"
+                    );
+                    let left = left.map(|left| left - n as u32);
+                    assert_eq!(w.todo().series.unwrap().left, left, "{case}");
+                    assert_eq!(w.link().await.series.unwrap().left, left, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// The same for dates that had no reminder of their own, were moved, or came before the last.
+#[tokio::test]
+async fn an_old_copy_of_a_date_passed_otherwise_is_one_too() {
+    for act in [
+        "passed over",
+        "moved before",
+        "moved since",
+        "put off",
+        "the end",
+    ] {
+        for is_ticked in [true, false] {
+            let case = format!("{act}, ticked: {is_ticked}");
+            let mut w = match act {
+                "the end" => {
+                    World::series(&[&PLANTS[..5], &["RRULE:FREQ=WEEKLY;COUNT=2"]].concat()).await
+                }
+                _ => World::series(PLANTS).await,
+            };
+            let mut old = plain(&w.ics());
+            let m = w.standing().await;
+            let to = week(0) + DAY;
+            match act {
+                "passed over" => {
+                    for day in ["20260929", "20261006", "20261013"] {
+                        w.except(day, "STATUS:COMPLETED");
+                    }
+                    old.due = Some(week(1));
+                }
+                "moved before" | "moved since" => {
+                    let rule = m.rule.as_deref();
+                    let edit = w.core.edit_reminder(&m.artifact_id, to, &m.tz, rule);
+                    edit.await.unwrap();
+                }
+                "put off" => assert!(w.core.store.snooze(&m.id, to).await.unwrap()),
+                _ => {}
+            }
+            w.pass().await;
+            if act == "moved before" || act == "put off" {
+                old = plain(&w.ics());
+                assert_eq!(old.due, Some(to), "{case}");
+            }
+            let ticks = match act {
+                "passed over" => 0,
+                "the end" => 2,
+                _ => 1,
+            };
+            for _ in 0..ticks {
+                w.tick(App::Engram).await;
+                w.pass().await;
+            }
+            w.is_quiet(&case).await;
+            let (open, done) = (w.open().await, w.finished().await);
+            let before = w.todo();
+            w.core.clock = Clock::Fixed(week(3) + HOUR);
+            let ticked = is_ticked.then(|| w.core.clock.now());
+            w.set(&tablet(&old, ticked, BERLIN));
+            w.pass().await;
+            w.is_quiet(&case).await;
+            assert_eq!((w.open().await, w.finished().await), (open, done), "{case}");
+            assert_eq!(w.todo().side.done, before.side.done, "{case}");
+            if act != "the end" {
+                assert_eq!(w.todo().side.due, before.side.due, "{case}");
+                let left = w.todo().series.unwrap().left;
+                assert_eq!(left, before.series.unwrap().left, "{case}");
+            }
+        }
+    }
+}
+
+/// Where the server does not let engram put it right, the open date stands in engram all the same.
+#[tokio::test]
+async fn an_old_copy_engram_may_not_replace_ticks_nothing() {
+    for is_ticked in [true, false] {
+        let w = World::series(PLANTS).await;
+        let old = plain(&w.ics());
+        w.tick(App::Engram).await;
+        w.pass().await;
+        let open = w.standing().await;
+        let href = w.link().await.href;
+        w.nc.refuse_writes(&href);
+        w.set(&tablet(&old, is_ticked.then_some(NOW), BERLIN));
+        assert_eq!(w.pass().await.refused, 1);
+        w.is_quiet("refused").await;
+        assert_eq!(w.standing().await, open);
+        w.nc.accept(&href);
+        w.tick(App::Engram).await;
+        for _ in 0..2 {
+            w.pass().await;
+        }
+        w.is_quiet("taken").await;
+        assert_eq!(w.standing().await.at, Some(week(2)));
+        assert_eq!(plain(&w.ics()).due, Some(week(2)));
+        assert_eq!(w.todo().series.unwrap().left, Some(8));
+        assert_eq!(w.finished().await, 2);
+    }
+}
+
 /// The tablet writes the entry anew over a tick by exception that no pass had seen.
 #[tokio::test]
 async fn the_tablet_writes_over_a_tick_by_exception() {
@@ -1488,6 +1645,7 @@ const CASES: &[&str] = &[
     "exception and moved here",
     "off its rule",
     "off its rule and ticked here",
+    "an old copy",
     "renamed behind",
     "off there behind",
 ];
@@ -1540,6 +1698,12 @@ async fn stopped(case: &str, stop: Stop) -> (bool, String) {
         "tablet" => w.tick(App::Tablet).await,
         "closed" | "last closed" => w.tick(App::Closer).await,
         "exception" | "the last by exception" => w.tick(App::Excepter).await,
+        "an old copy" => {
+            let old = plain(&w.ics());
+            w.tick(App::Engram).await;
+            w.pass().await;
+            w.set(&tablet(&old, Some(NOW), BERLIN));
+        }
         "several exceptions" => {
             for day in ["20260929", "20261006", "20261013"] {
                 w.except(day, "STATUS:COMPLETED");

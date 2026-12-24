@@ -272,7 +272,9 @@ reminder, which stands at the open date.
   move along where the rule only counts from it ("every week"), and stay where it names them
   ("every Tuesday"). Another app that ticks a date moved this way may show it again.
 - The BOOX calendar drops the rule when a to-do is ticked or edited there. engram puts it back in
-  its next pass; until then the to-do does not repeat in other apps.
+  its next pass; until then the to-do does not repeat in other apps. It also overwrites the entry
+  with its own copy, however old: where that stands at a date already done, engram keeps the open
+  date and takes over only the title and description. To reopen a date, use Undo in engram.
 - A due time written in UTC repeats by UTC, so its local time shifts by an hour with the clocks.
   One with a time zone, or with none, keeps its local time.
 - engram follows daily, weekly, monthly and yearly rules, with an interval, weekdays, one day of

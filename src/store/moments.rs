@@ -1412,6 +1412,23 @@ impl Store {
         .await?)
     }
 
+    /// Every instant a reminder finished on the note of `id` was ever due at: by its rule, moved, put
+    /// off, and before it was moved. Of the whole note, as a rule given anew heads another series.
+    pub async fn past_dues(&self, id: &str) -> Result<Vec<i64>> {
+        let rows = sqlx::query!(
+            "SELECT slot, at, snoozed_until, moved_from FROM moments
+              WHERE kind = 'due' AND done_at IS NOT NULL
+                AND artifact_id = (SELECT artifact_id FROM moments WHERE id = ?)",
+            id
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let dues = rows
+            .into_iter()
+            .flat_map(|r| [r.slot, r.at, r.snoozed_until, r.moved_from]);
+        Ok(dues.flatten().collect())
+    }
+
     /// The open date of a to-do that repeats on the server, as it stands there: due at `at` and
     /// counted from `slot`. A snooze stays where it is what made the due. `by_hand`: a person moved
     /// it, which an undo of the date before spares and the series' time of day follows.

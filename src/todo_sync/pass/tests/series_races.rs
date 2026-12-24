@@ -409,7 +409,12 @@ async fn a_rule_changed_and_ticked_at_once_is_refused_once() {
 /// What the reminder was before its to-do repeated is no change of the rule.
 #[tokio::test]
 async fn a_rule_from_before_the_series_is_not_sent() {
-    for own in [None, Some("FREQ=WEEKLY")] {
+    for (own, is_excepted) in [
+        (None, false),
+        (Some("FREQ=WEEKLY"), false),
+        (None, true),
+        (Some("FREQ=WEEKLY"), true),
+    ] {
         let w = world().await;
         let (m, uid) = w.sent("Pay rent", own).await;
         let store = &w.core.store;
@@ -420,15 +425,24 @@ async fn a_rule_from_before_the_series_is_not_sent() {
         w.pass().await;
         assert!(w.core.complete_moment(&m.id).await.unwrap());
         let ics = w.nc.get("tasks", &uid).unwrap();
-        let ics = ics.replace("END:VTODO", "RRULE:FREQ=DAILY\r\nEND:VTODO");
+        let mut ics = ics.replace("END:VTODO", "RRULE:FREQ=DAILY\r\nEND:VTODO");
+        if is_excepted {
+            let id = crate::web::dav::ical::utc(AT + HOUR);
+            let one = format!(
+                "BEGIN:VTODO\r\nUID:{uid}\r\nRECURRENCE-ID:{id}\r\nSTATUS:COMPLETED\r\n\
+                 END:VTODO\r\nEND:VCALENDAR"
+            );
+            ics = ics.replace("END:VCALENDAR", &one);
+        }
         w.nc.put("tasks", &uid, &ics);
         for _ in 0..2 {
             w.pass().await;
         }
         w.is_quiet("repeats now").await;
         let now = w.standing().await;
-        assert_eq!(now.rule.as_deref(), Some("FREQ=DAILY"), "{own:?}");
-        assert_eq!(now.at, Some(AT + HOUR + DAY), "{own:?}");
+        let case = format!("{own:?}, excepted: {is_excepted}");
+        assert_eq!(now.rule.as_deref(), Some("FREQ=DAILY"), "{case}");
+        assert_eq!(now.at, Some(AT + HOUR + DAY), "{case}");
     }
 }
 

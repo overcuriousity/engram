@@ -49,6 +49,8 @@ pub(super) struct Ours {
     pub restated: Option<(i64, Option<String>)>,
     /// Every date finished in engram.
     pub finished: Vec<i64>,
+    /// Every instant one finished on the note was due at, moved or put off too, however long ago.
+    pub past: Vec<i64>,
 }
 
 /// The entry as read now.
@@ -358,6 +360,39 @@ fn after_moved(
     (from, next)
 }
 
+/// Whether the entry is what the BOOX calendar had before a date was done: it sends its own copy,
+/// however old, over what is there by then.
+fn is_old_copy(known: &Known, ours: &Ours, theirs: &Theirs, tz: Tz) -> bool {
+    let (side, open) = (theirs.side, known.base.due);
+    let Some(due) = side
+        .due
+        .filter(|_| theirs.drops_rules && theirs.series.is_none())
+    else {
+        return false;
+    };
+    let day =
+        |at| chrono::DateTime::from_timestamp(at, 0).map(|d| d.with_timezone(&tz).date_naive());
+    let is_due = |at: i64| at == due || (side.all_day && day(at) == day(due));
+    if known.is_new || open.is_none_or(is_due) {
+        return false;
+    }
+    if ours.past.iter().any(|&at| is_due(at)) {
+        return true;
+    }
+    // One ticked along with others there has no row here: it follows one that has.
+    let zone = ical::zone_of(known.series, tz);
+    let mut before: Vec<i64> = ours.past.iter().copied().filter(|&f| f < due).collect();
+    before.sort_unstable();
+    due < known.series.slot
+        && before.into_iter().rev().take(4).any(|slot| {
+            let from = Series {
+                slot,
+                ..known.series.clone()
+            };
+            from.steps_to(due, zone).is_some()
+        })
+}
+
 /// Exceptions tick a series and leave the entry at the date it had. An app that keeps no rule then
 /// writes that date, and means the open one: whether it did, and the side as it is meant.
 fn at_open_date(known: &Known, theirs: &Theirs, now: i64, tz: Tz) -> (Side, bool) {
@@ -387,7 +422,19 @@ fn at_open_date(known: &Known, theirs: &Theirs, now: i64, tz: Tz) -> (Side, bool
 pub(super) fn judge(known: &Known, ours: &Ours, theirs: &Theirs, now: i64, tz: Tz) -> Option<Turn> {
     let base = known.base;
     let is_lost = theirs.series.is_none() && (theirs.drops_rules || theirs.side.done);
-    let (side, is_behind) = at_open_date(known, theirs, now, tz);
+    let is_old = is_old_copy(known, ours, theirs, tz);
+    let (side, is_behind) = match is_old {
+        // It ticks and opens nothing: the entry is as it was.
+        true => (
+            Side {
+                due: base.due,
+                done: base.done,
+                ..theirs.side.clone()
+            },
+            false,
+        ),
+        false => at_open_date(known, theirs, now, tz),
+    };
     let side = &side;
     // The BOOX calendar may drop a due it was not given as one.
     let due = if is_lost {
@@ -486,7 +533,9 @@ pub(super) fn judge(known: &Known, ours: &Ours, theirs: &Theirs, now: i64, tz: T
                 };
                 // Reopened and ticked once more since.
                 let act = if is_open { Act::TakeBack } else { Act::Keep };
-                turn(act, Ask::Nothing, at, side.due, true)
+                // An old copy is open again, or done without its rule.
+                let ask = if is_old { Ask::Finish } else { Ask::Nothing };
+                turn(act, ask, at, side.due, true)
             }
         });
     }
@@ -714,6 +763,7 @@ mod tests {
             since: vec![],
             restated: None,
             finished: vec![],
+            past: vec![],
         }
     }
 
@@ -725,6 +775,7 @@ mod tests {
             since: finished.to_vec(),
             restated: None,
             finished: finished.to_vec(),
+            past: vec![],
         }
     }
 
@@ -815,6 +866,7 @@ mod tests {
             since: vec![],
             restated: None,
             finished: vec![],
+            past: vec![],
         };
         for (case, ours, entry, act, ask, due, slot, left) in [
             (

@@ -1,0 +1,62 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT slot, at, snoozed_until, moved_from FROM moments\n              WHERE kind = 'due' AND done_at IS NOT NULL\n                AND artifact_id = (SELECT artifact_id FROM moments WHERE id = ?)",
+  "describe": {
+    "columns": [
+      {
+        "name": "slot",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "moments",
+            "name": "slot"
+          }
+        }
+      },
+      {
+        "name": "at",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "moments",
+            "name": "at"
+          }
+        }
+      },
+      {
+        "name": "snoozed_until",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "moments",
+            "name": "snoozed_until"
+          }
+        }
+      },
+      {
+        "name": "moved_from",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "moments",
+            "name": "moved_from"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "5ee6a72bb7d01a3326ae94e1c96d52a9d17fad0e8c1977ebb6379552e37eb508"
+}

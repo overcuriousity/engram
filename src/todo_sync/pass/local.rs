@@ -25,6 +25,8 @@ pub(super) struct Local {
     held: bool,
     /// The dates finished in engram, where the to-do repeats and its date is not the known one.
     pub finished: Vec<Finished>,
+    /// See `Store::past_dues`.
+    pub past: Vec<i64>,
     /// The next date is open, with a to-do of its own: the series waits until that is done.
     pub is_next_linked: bool,
     /// The reader's zone, for a series that names none.
@@ -87,6 +89,10 @@ impl Local {
             }
             _ => Vec::new(),
         };
+        let past = match &moment {
+            Some(m) if link.series.is_some() => core.store.past_dues(&m.id).await?,
+            _ => Vec::new(),
+        };
         let is_next_linked = match &moment {
             Some(m) if link.series.is_some() && m.done_at.is_some() => {
                 core.store.is_next_linked(&link.account, &m.id).await?
@@ -100,6 +106,7 @@ impl Local {
             note,
             held,
             finished,
+            past,
             home: home_zone(core),
         })
     }
@@ -168,6 +175,7 @@ impl Local {
             since: since.iter().map(|f| f.date).collect(),
             restated,
             finished: self.finished.iter().map(|f| f.date).collect(),
+            past: self.past.clone(),
         })
     }
 

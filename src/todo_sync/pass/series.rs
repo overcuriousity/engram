@@ -103,7 +103,11 @@ fn as_written(turn: Turn, read: &Todo) -> Turn {
     if let (Some(at), Some(now)) = (&mut t.series, &read.series) {
         at.rule.clone_from(&now.rule);
         at.lines.clone_from(&now.lines);
-        (at.asked, at.sent, at.owed) = (None, None, false);
+        (at.sent, at.owed) = (None, false);
+        // A pass that only brings the entry along has settled nothing about engram's rule.
+        if t.ask != Ask::CatchUp {
+            at.asked = None;
+        }
         // The date has a VTODO of its own where its due is not the rule's.
         if !t.over && (is_later || is_new_rule || Some(now.slot) != read.side.due) {
             (at.slot, at.left) = (now.slot, now.left);
