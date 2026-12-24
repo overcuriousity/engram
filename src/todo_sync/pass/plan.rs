@@ -229,7 +229,7 @@ pub async fn plan(core: &Core, client: &Client, s: &Settings<'_>) -> Result<Plan
         p.linked(&mut remote, local, *at).await?;
         let is_found = at.is_some_and(|n| match &remote.entries[n].content {
             Content::Unanswered => false,
-            Content::Todo(todo, _) => !todo.repeats,
+            Content::Todo(todo, _) => !(todo.repeats || todo.series.is_some()),
             Content::Known | Content::Unreadable(_) => true,
         });
         // Any other step of the pair clears the mark itself.
@@ -377,7 +377,7 @@ fn adopt(
             .get(e.href.as_str())
             .is_some_and(|s| s.why == Why::Twice);
         let ours = match (locals[i].link.state, locals[i].here(None)) {
-            (State::Removed, _) if todo.repeats => false,
+            (State::Removed, _) if todo.repeats || todo.series.is_some() => false,
             (State::Removed, Some(Here::Removed)) => !todo.side.done && !copy,
             (State::Removed, Some(Here::Hidden)) => !copy,
             _ => true,
@@ -477,10 +477,10 @@ impl Planner<'_> {
                         (there_of(&known.side), Some(known))
                     }
                     Content::Todo(todo, ics) => {
-                        if todo.repeats {
+                        if todo.repeats || todo.series.is_some() {
                             self.note_seen(e, Why::Repeats, Some(&todo.side.title));
                         }
-                        let there = match todo.repeats {
+                        let there = match todo.repeats || todo.series.is_some() {
                             true => There::Repeats,
                             false => there_of(&todo.side),
                         };
@@ -759,7 +759,7 @@ impl Planner<'_> {
                 Content::Todo(todo, ics) => (todo, ics),
             };
             let title = Some(todo.side.title.as_str());
-            if todo.repeats {
+            if todo.repeats || todo.series.is_some() {
                 self.note_seen(e, Why::Repeats, title);
                 continue;
             }

@@ -21,13 +21,14 @@ pub struct Side {
 /// What a pair remembers of a to-do that repeats on the server.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Series {
-    /// In engram's subset, without `COUNT`.
+    /// In engram's subset, without `COUNT`. It counts the dues, which may not be the starts.
     pub rule: String,
-    /// The open date by the rule, before anyone moved it alone.
+    /// The open date by the rule, before anyone moved it alone: its due, not its start.
     pub slot: i64,
-    /// Dates left, the open one included; `None` without `COUNT`.
+    /// Dates left, the open one included, 0 once all are done; `None` without `COUNT`.
     pub left: Option<u32>,
-    /// The `DTSTART`, `RRULE` and `EXDATE` lines as they stood, to be put back.
+    /// The `DTSTART`, `RRULE` and `EXDATE` lines as they stood, to be put back; `DUE` and `DURATION`
+    /// with them, for the due's zone and its distance from the start.
     pub lines: Vec<String>,
 }
 

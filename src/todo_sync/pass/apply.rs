@@ -226,7 +226,7 @@ impl Applier<'_> {
     async fn repeats(&self, list: &str, href: &str) -> Result<bool, TodoError> {
         let entry = self.client.fetch(list, &[href.to_owned()]).await?.pop();
         let todo = entry.and_then(|e| ical::read(&e.ics, self.tz));
-        Ok(todo.is_some_and(|t| t.repeats))
+        Ok(todo.is_some_and(|t| t.repeats || t.series.is_some()))
     }
 
     /// Whether what ends a pair for its to-do's sake is still so.
@@ -441,7 +441,7 @@ impl Applier<'_> {
                 }
             }
         };
-        if ical::read(&ics, self.tz).is_none_or(|t| t.repeats) {
+        if ical::read(&ics, self.tz).is_none_or(|t| t.repeats || t.series.is_some()) {
             return Ok(Sent::Changed);
         }
         let now = self.core.clock.now();
