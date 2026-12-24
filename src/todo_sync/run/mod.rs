@@ -657,8 +657,10 @@ impl<'a> Sync<'a> {
         if trashed && (moment.is_some() || link.removed_moment().is_some()) {
             self.core.restore_artifact(note).await?;
         }
-        if moment.is_none() {
-            store.restore_removed(&link.moment_id).await?;
+        if moment.is_none()
+            && let Some(id) = store.restore_removed(&link.moment_id).await?
+        {
+            link.moment_id = id;
         }
         if store.moment(&link.moment_id).await?.is_none() {
             let tz = default_zone_name(&self.core.time.default_tz);

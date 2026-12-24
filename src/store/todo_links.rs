@@ -281,16 +281,49 @@ async fn remove_on(
     Ok(())
 }
 
-/// The kept reminder on its note again, for every account that has a link to it. Whether the press
-/// that removed it also took one that was not kept.
+struct PutBack {
+    /// The row that is open now.
+    id: String,
+    /// The press that removed it also took one that was not kept.
+    reread: bool,
+}
+
+/// The kept reminder on its note again, for every account that has a link to it. Where an earlier
+/// date of a repeating to-do was reopened since, that one is the open date and takes the link: a
+/// series has one.
 async fn put_back(
     conn: &mut sqlx::SqliteConnection,
     dropped: &str,
     artifact_id: &str,
-) -> Result<bool> {
+) -> Result<PutBack> {
     // As with `base`: the message could quote the label.
     let Kept { mut moment, reread } = serde_json::from_str(dropped)
         .map_err(|_| Error::Store("todo_links: unreadable moment".into()))?;
+    // Not where a link without a series or one of its own is in the way.
+    let earlier: Option<String> = sqlx::query_scalar!(
+        r#"SELECT o.id AS "id!" FROM moments o
+            WHERE o.series_id = ?1 AND o.done_at IS NULL AND COALESCE(o.slot, o.at) < ?2
+              AND NOT EXISTS (SELECT 1 FROM todo_links l
+                               WHERE l.moment_id = o.id
+                                  OR (l.moment_id = ?3 AND l.series IS NULL))
+            ORDER BY COALESCE(o.slot, o.at) LIMIT 1"#,
+        &moment.series_id,
+        moment.slot.or(moment.at),
+        &moment.id
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(id) = earlier {
+        sqlx::query!(
+            "UPDATE todo_links SET moment_id = ?, dropped = NULL WHERE moment_id = ?",
+            &id,
+            &moment.id
+        )
+        .execute(&mut *conn)
+        .await?;
+        follow_moments(conn).await?;
+        return Ok(PutBack { id, reread });
+    }
     moment.artifact_id = artifact_id.into();
     super::moments::put_back_on(&mut *conn, &moment).await?;
     sqlx::query!(
@@ -299,7 +332,10 @@ async fn put_back(
     )
     .execute(&mut *conn)
     .await?;
-    Ok(reread)
+    Ok(PutBack {
+        id: moment.id,
+        reread,
+    })
 }
 
 async fn withdraw_refusal(conn: &mut sqlx::SqliteConnection, corpus_id: &str) -> Result<()> {
@@ -324,7 +360,8 @@ async fn withdraw_refusal(conn: &mut sqlx::SqliteConnection, corpus_id: &str) ->
 
 /// A date ticked in engram opens the next row at once, and the link follows at the next pass. What
 /// a person does between the two is about the open row, so it follows now: before anything that
-/// marks links or moves their rows, in the same transaction. After the last date there is no open
+/// marks links or changes their rows, in the same transaction. Never to an earlier date, which is
+/// one reopened. After the last date there is no open
 /// row, and the finished one keeps the link.
 async fn follow_open_rows(conn: &mut sqlx::SqliteConnection) -> Result<()> {
     // `MIN` picks the row that `open` is read from.
@@ -338,7 +375,7 @@ async fn follow_open_rows(conn: &mut sqlx::SqliteConnection) -> Result<()> {
              JOIN dates d ON d.id = l.moment_id
              JOIN dates o ON o.series_id = d.series_id
             WHERE l.series IS NOT NULL AND l.dropped IS NULL
-              AND d.done_at IS NOT NULL AND o.done_at IS NULL
+              AND d.done_at IS NOT NULL AND o.done_at IS NULL AND o.slot > d.slot
               AND NOT EXISTS (SELECT 1 FROM todo_links t
                                WHERE t.account = l.account AND t.moment_id = o.id)
             GROUP BY l.account, l.uid"#
@@ -403,39 +440,31 @@ pub(super) async fn move_linked_on(
 
 /// After a reopening deleted the row its completion had armed. The to-do of that one date goes for
 /// good; a to-do that repeats itself is still there, and its link goes back to the reopened row.
-/// Its `series` stays, which tells the pass that the date was put back.
+/// Its `series` stays, which tells the pass that the date was put back. A reopened row with a to-do
+/// of its own keeps that one, and the repeating one is marked too: the pass decides.
 pub(super) async fn take_back_armed(
     conn: &mut sqlx::SqliteConnection,
-    moment_id: &str,
-    series_id: Option<&str>,
+    gone: &str,
+    reopened: &str,
 ) -> Result<()> {
-    // The armed row was the open one, so the latest finished date is the one reopened.
-    let reopened: Option<String> = sqlx::query_scalar!(
-        r#"SELECT id AS "id!" FROM moments
-            WHERE series_id = ? AND done_at IS NOT NULL
-            ORDER BY COALESCE(slot, at) DESC, done_at DESC LIMIT 1"#,
-        series_id
-    )
-    .fetch_optional(&mut *conn)
-    .await?;
-    if let Some(reopened) = reopened {
-        sqlx::query!(
-            "UPDATE todo_links SET moment_id = ? WHERE moment_id = ? AND series IS NOT NULL",
-            reopened,
-            moment_id
-        )
-        .execute(&mut *conn)
-        .await?;
-        follow_moments(&mut *conn).await?;
-    }
     sqlx::query!(
-        "UPDATE todo_links SET dropped = ? WHERE moment_id = ? AND series IS NULL",
-        GONE,
-        moment_id
+        "UPDATE todo_links SET moment_id = ?1
+          WHERE moment_id = ?2 AND series IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM todo_links t
+                             WHERE t.account = todo_links.account AND t.moment_id = ?1)",
+        reopened,
+        gone
     )
     .execute(&mut *conn)
     .await?;
-    Ok(())
+    sqlx::query!(
+        "UPDATE todo_links SET dropped = ? WHERE moment_id = ?",
+        GONE,
+        gone
+    )
+    .execute(&mut *conn)
+    .await?;
+    follow_moments(conn).await
 }
 
 /// Before a note is deleted: its reminders, and those removed earlier, whose undo needs it.
@@ -500,7 +529,9 @@ pub(super) async fn mark_corpus_gone(
 
 /// An upsert, except that `dropped` stands while the link names the same moment: a person may
 /// have removed the reminder after the pass read the link. `restore_dropped` clears it, and so
-/// does a link given another moment. Of `edited` only `settled` goes, for the same reason.
+/// does a link given another moment. Of `edited` only `settled` goes, for the same reason. The link
+/// of a series may have moved on since, so it is given another moment only where that one is open:
+/// what is finished or gone is what the pass read before. Within a transaction.
 pub(super) async fn save_on(
     conn: &mut sqlx::SqliteConnection,
     l: &Link,
@@ -509,6 +540,22 @@ pub(super) async fn save_on(
     let base = json_of(&l.base)?;
     let refused = l.refused.as_ref().map(json_of).transpose()?;
     let series = json_of_series(l.series.as_ref())?;
+    let moved_on = sqlx::query!(
+        "SELECT moment_id, artifact_id FROM todo_links
+          WHERE account = ?1 AND uid = ?2 AND series IS NOT NULL AND moment_id <> ?3
+            AND NOT EXISTS (SELECT 1 FROM moments WHERE id = ?3 AND done_at IS NULL)
+            AND NOT EXISTS (SELECT 1 FROM held_moments WHERE id = ?3 AND done_at IS NULL)",
+        &l.account,
+        &l.uid,
+        &l.moment_id
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    let (moment_id, artifact_id) = moved_on
+        .as_ref()
+        .map_or((&l.moment_id, &l.artifact_id), |now| {
+            (&now.moment_id, &now.artifact_id)
+        });
     sqlx::query!(
         "INSERT INTO todo_links (uid, account, moment_id, artifact_id, list, href, etag, state,
                                  made_there, base, note_text, edited, dropped, refused, keep,
@@ -526,8 +573,8 @@ pub(super) async fn save_on(
            series = excluded.series",
         &l.uid,
         &l.account,
-        &l.moment_id,
-        &l.artifact_id,
+        moment_id,
+        artifact_id,
         &l.list,
         &l.href,
         &l.etag,
@@ -567,15 +614,19 @@ impl Store {
 
     /// See `save_on`. A person's edit stays marked.
     pub async fn save_todo_link(&self, l: &Link) -> Result<()> {
-        let mut conn = self.pool.acquire().await?;
-        save_on(&mut conn, l, 0).await
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        save_on(&mut tx, l, 0).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// `save_todo_link` once `base` holds what a person had edited when the link was read. An edit
     /// made since stays marked.
     pub async fn settle_todo_link(&self, l: &Link) -> Result<()> {
-        let mut conn = self.pool.acquire().await?;
-        save_on(&mut conn, l, l.edited).await
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        save_on(&mut tx, l, l.edited).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// `Link::keep` alone.
@@ -762,7 +813,8 @@ impl Store {
                  OR (l.series IS NOT NULL AND l.dropped IS NULL
                      AND EXISTS (SELECT 1 FROM moments o JOIN moments d ON d.series_id = o.series_id
                                   WHERE o.id = ?1 AND o.done_at IS NULL
-                                    AND d.id = l.moment_id AND d.done_at IS NOT NULL))",
+                                    AND d.id = l.moment_id AND d.done_at IS NOT NULL
+                                    AND COALESCE(o.slot, o.at) > COALESCE(d.slot, d.at)))",
             moment_id
         )
         .fetch_one(&self.pool)
@@ -905,8 +957,8 @@ impl Store {
         .await?;
         let mut restored = Restored::Nothing;
         for row in &kept {
-            let reread = put_back(&mut tx, &row.dropped, &row.artifact_id).await?;
-            restored = match reread {
+            let back = put_back(&mut tx, &row.dropped, &row.artifact_id).await?;
+            restored = match back.reread {
                 true => Restored::NotTheRead,
                 false => Restored::All,
             };
@@ -919,8 +971,9 @@ impl Store {
     }
 
     /// One reminder of those a person removed, back on its note. The others stay removed, and with
-    /// them the note's refusal to be read for one.
-    pub async fn restore_removed(&self, moment_id: &str) -> Result<bool> {
+    /// them the note's refusal to be read for one. The id of the row that is open for it now; see
+    /// `put_back`.
+    pub async fn restore_removed(&self, moment_id: &str) -> Result<Option<String>> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let Some(row) = sqlx::query!(
             r#"SELECT l.dropped AS "dropped!", l.artifact_id, a.corpus_id
@@ -933,9 +986,9 @@ impl Store {
         .fetch_optional(&mut *tx)
         .await?
         else {
-            return Ok(false);
+            return Ok(None);
         };
-        put_back(&mut tx, &row.dropped, &row.artifact_id).await?;
+        let back = put_back(&mut tx, &row.dropped, &row.artifact_id).await?;
         let others: i64 = sqlx::query_scalar!(
             "SELECT COUNT(*) FROM todo_links
               WHERE artifact_id = ? AND dropped IS NOT NULL AND dropped <> ?",
@@ -950,7 +1003,7 @@ impl Store {
             withdraw_refusal(&mut tx, cid).await?;
         }
         tx.commit().await?;
-        Ok(true)
+        Ok(Some(back.id))
     }
 
     /// After a person's edit of the note, never a model's: only theirs is sent out. A new title
@@ -1971,5 +2024,144 @@ pub(crate) mod tests {
                 ..before
             }
         );
+    }
+
+    async fn open_ids(core: &Core) -> Vec<String> {
+        let rows = core.store.open_due(0, i64::MAX).await.unwrap();
+        rows.into_iter().map(|r| r.moment.id).collect()
+    }
+
+    /// Later, and before the date that was finished.
+    #[tokio::test]
+    async fn a_next_date_edited_before_a_pass_is_still_the_links() {
+        for at in [AT + 90_000, AT - 3_600] {
+            let core = test_core().await;
+            let (_, aid) = note(&core, "Water the plants").await;
+            let first = in_series(&core, &aid).await;
+            let next = tick(&core, &first).await;
+            let edited = core
+                .edit_reminder(&aid, at, "Europe/Berlin", Some("FREQ=WEEKLY"))
+                .await
+                .unwrap();
+            assert_eq!(edited, next.id);
+            let before = core.store.moment(&next.id).await.unwrap().unwrap();
+
+            let off = core.not_a_reminder(&next.id).await.unwrap().unwrap();
+            assert_eq!(off.undo.as_ref(), Some(&aid));
+            let l = only_link(&core).await;
+            assert_eq!(l.moment_id, next.id);
+            assert_eq!(l.removed_moment().as_ref(), Some(&before));
+            assert!(core.set_reminder(&aid, true).await.unwrap());
+            assert_eq!(
+                core.store.moment(&next.id).await.unwrap(),
+                Some(before),
+                "as it was edited"
+            );
+            assert_eq!(only_link(&core).await.dropped, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reopened_date_of_the_past_does_not_take_the_link() {
+        let core = test_core().await;
+        let (_, aid) = note(&core, "Water the plants").await;
+        let first = in_series(&core, &aid).await;
+        let second = tick(&core, &first).await;
+        follow(&core, &second).await;
+        let third = tick(&core, &second).await;
+        core.uncomplete_moment(&first.id).await.unwrap();
+        assert_eq!(open_ids(&core).await, [&*first.id, &*third.id]);
+        assert_eq!(only_link(&core).await.moment_id, second.id);
+
+        assert!(!core.store.is_linked(&first.id).await.unwrap());
+        assert!(core.store.is_linked(&third.id).await.unwrap());
+        core.not_a_reminder(&third.id).await.unwrap().unwrap();
+        let l = only_link(&core).await;
+        assert_eq!(l.moment_id, third.id);
+        assert_eq!(l.removed_moment(), Some(third));
+    }
+
+    #[tokio::test]
+    async fn a_pass_saving_an_older_row_of_a_series_changes_no_row() {
+        let core = test_core().await;
+        let (_, aid) = note(&core, "Water the plants").await;
+        let first = in_series(&core, &aid).await;
+        let next = tick(&core, &first).await;
+        let mut read = only_link(&core).await;
+        core.not_a_reminder(&next.id).await.unwrap().unwrap();
+        let removed = only_link(&core).await;
+        assert_eq!(removed.moment_id, next.id);
+        read.etag = Some("\"2\"".into());
+        core.store.settle_todo_link(&read).await.unwrap();
+        let l = only_link(&core).await;
+        assert_eq!((&l.moment_id, &l.dropped), (&next.id, &removed.dropped));
+        assert_eq!(l.etag, read.etag, "all else is saved");
+
+        // A row that is gone, over the one that was reopened.
+        assert!(core.set_reminder(&aid, true).await.unwrap());
+        let read = only_link(&core).await;
+        core.uncomplete_moment(&first.id).await.unwrap();
+        core.store.save_todo_link(&read).await.unwrap();
+        let l = only_link(&core).await;
+        assert_eq!((l.moment_id, l.dropped), (first.id, None));
+    }
+
+    #[tokio::test]
+    async fn an_undo_after_a_reopening_leaves_one_open_date() {
+        for by_id in [false, true] {
+            let core = test_core().await;
+            let (_, aid) = note(&core, "Water the plants").await;
+            let first = in_series(&core, &aid).await;
+            let next = tick(&core, &first).await;
+            follow(&core, &next).await;
+            core.not_a_reminder(&next.id).await.unwrap().unwrap();
+            core.uncomplete_moment(&first.id).await.unwrap();
+            if by_id {
+                let back = core.store.restore_removed(&next.id).await.unwrap();
+                assert_eq!(back.as_ref(), Some(&first.id));
+            } else {
+                assert!(core.set_reminder(&aid, true).await.unwrap());
+            }
+            assert_eq!(open_ids(&core).await, [&*first.id]);
+            let l = only_link(&core).await;
+            assert_eq!((l.moment_id, l.dropped), (first.id, None));
+        }
+    }
+
+    /// The armed row was saved once more, which makes it the head of a series of its own.
+    #[tokio::test]
+    async fn reopening_takes_the_link_back_from_a_row_saved_again() {
+        let core = test_core().await;
+        let (_, aid) = note(&core, "Water the plants").await;
+        let first = in_series(&core, &aid).await;
+        let next = tick(&core, &first).await;
+        follow(&core, &next).await;
+        core.edit_reminder(&aid, next.at.unwrap(), &next.tz, next.rule.as_deref())
+            .await
+            .unwrap();
+        core.uncomplete_moment(&first.id).await.unwrap();
+        assert_eq!(open_ids(&core).await, [&*first.id]);
+        let l = only_link(&core).await;
+        assert_eq!((l.moment_id, l.dropped), (first.id, None));
+    }
+
+    /// engram sent the first date out as a to-do of its own, and the second one's gained a rule.
+    #[tokio::test]
+    async fn reopening_a_date_with_a_to_do_of_its_own_ends_the_later_one() {
+        let core = test_core().await;
+        let (_, aid) = note(&core, "Water the plants").await;
+        let first = linked(&core, &aid, Source::Set, Some("FREQ=DAILY")).await;
+        let next = tick(&core, &first).await;
+        let mut l = link(ACCOUNT, "u1", &next);
+        l.series = Some(series());
+        core.store.save_todo_link(&l).await.unwrap();
+
+        core.uncomplete_moment(&first.id).await.unwrap();
+        assert_eq!(open_ids(&core).await, [&*first.id]);
+        for l in core.store.todo_links(ACCOUNT).await.unwrap() {
+            let want = (l.uid == "u1").then_some("{}");
+            assert_eq!(l.dropped.as_deref(), want, "{}", l.uid);
+            assert_eq!(l.moment_id == first.id, want.is_none());
+        }
     }
 }

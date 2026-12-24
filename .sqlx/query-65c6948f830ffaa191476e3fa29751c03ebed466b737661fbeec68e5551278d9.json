@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "WITH dates AS (\n             SELECT id, series_id, done_at, COALESCE(slot, at) AS slot FROM moments\n             UNION ALL\n             SELECT id, series_id, done_at, COALESCE(slot, at) AS slot FROM held_moments)\n           SELECT l.account, l.uid, o.id AS \"open!: String\", MIN(o.slot) AS \"slot?: i64\"\n             FROM todo_links l\n             JOIN dates d ON d.id = l.moment_id\n             JOIN dates o ON o.series_id = d.series_id\n            WHERE l.series IS NOT NULL AND l.dropped IS NULL\n              AND d.done_at IS NOT NULL AND o.done_at IS NULL\n              AND NOT EXISTS (SELECT 1 FROM todo_links t\n                               WHERE t.account = l.account AND t.moment_id = o.id)\n            GROUP BY l.account, l.uid",
+  "query": "WITH dates AS (\n             SELECT id, series_id, done_at, COALESCE(slot, at) AS slot FROM moments\n             UNION ALL\n             SELECT id, series_id, done_at, COALESCE(slot, at) AS slot FROM held_moments)\n           SELECT l.account, l.uid, o.id AS \"open!: String\", MIN(o.slot) AS \"slot?: i64\"\n             FROM todo_links l\n             JOIN dates d ON d.id = l.moment_id\n             JOIN dates o ON o.series_id = d.series_id\n            WHERE l.series IS NOT NULL AND l.dropped IS NULL\n              AND d.done_at IS NOT NULL AND o.done_at IS NULL AND o.slot > d.slot\n              AND NOT EXISTS (SELECT 1 FROM todo_links t\n                               WHERE t.account = l.account AND t.moment_id = o.id)\n            GROUP BY l.account, l.uid",
   "describe": {
     "columns": [
       {
@@ -53,5 +53,5 @@
       true
     ]
   },
-  "hash": "d8934c103b559a4cca43e6965f06456ff51ed7ffe035fe19ec56b0f6146de8d5"
+  "hash": "65c6948f830ffaa191476e3fa29751c03ebed466b737661fbeec68e5551278d9"
 }
