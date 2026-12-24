@@ -396,11 +396,13 @@ impl Store {
                 "series",
                 "ALTER TABLE todo_links ADD COLUMN series TEXT",
             ),
-            // 0: a person is asked before the first repeating to-dos come in.
+            // 0: a person is asked before the first repeating to-dos come in. Those noted as not
+            // synced are forgotten, so that the next pass reads them again: most can be followed.
             (
                 "todo_sync",
                 "series_ok",
-                "ALTER TABLE todo_sync ADD COLUMN series_ok INTEGER NOT NULL DEFAULT 0",
+                "DELETE FROM todo_seen WHERE why = 'repeats';
+                 ALTER TABLE todo_sync ADD COLUMN series_ok INTEGER NOT NULL DEFAULT 0",
             ),
         ];
         apply_additive(&self.pool, &ADDITIVE, &mut missing).await?;

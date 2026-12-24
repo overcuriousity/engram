@@ -66,7 +66,8 @@ impl Phase {
     }
 }
 
-/// `Start` answers Preview and Review, the other two Held and Review; elsewhere none does anything.
+/// `Start` answers Preview and Review, and in Running the question about repeating to-dos; the other
+/// two answer Held and Review. Elsewhere none does anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
     Start,
@@ -146,9 +147,10 @@ pub struct State {
     /// After a failure that is tried again by itself.
     pub next_try: Option<i64>,
     pub problem: Option<String>,
-    /// In Preview, Held and Review; `None` there until Nextcloud has been read.
+    /// In Preview, Held and Review; `None` there until Nextcloud has been read. In Running only
+    /// where repeating to-dos wait for Start while the rest goes on: they are its `added_here`.
     pub shown: Option<Shown>,
-    /// The titles of the repeating to-dos, which are not synced.
+    /// The titles of the to-dos that repeat in a way engram cannot follow, which are not synced.
     pub repeating: Vec<String>,
     /// Entries Nextcloud would not take, or failed on in the last pass.
     pub refused: usize,
@@ -305,8 +307,7 @@ async fn look(core: &Core, account: &Account, public_url: Option<&str>) -> Resul
         Err(e) => return sync.failed(run, phase, &e).await,
     };
     match phase {
-        Phase::Running if is_too_much(&plan) => sync.wait(run, Phase::Held, &plan).await,
-        Phase::Running => sync.carry_out(run, plan).await.map(drop),
+        Phase::Running => sync.go_on(run, plan).await,
         // They were put back.
         Phase::Held if is_whole(&plan) => sync.carry_out(run, plan).await.map(drop),
         _ => sync.wait(run, phase, &plan).await,
@@ -353,9 +354,13 @@ pub async fn answer(
     seen: &str,
 ) -> Result<()> {
     let _one = core.todo_lock.lock().await;
-    let (run, phase) = stands(core, account).await?;
+    let (mut run, phase) = stands(core, account).await?;
     let fits = match a {
-        Answer::Start => matches!(phase, Phase::Preview | Phase::Review),
+        Answer::Start => match phase {
+            Phase::Preview | Phase::Review => true,
+            Phase::Running => !run.series_ok && run.shown.is_some(),
+            Phase::Held | Phase::Stopped => false,
+        },
         Answer::DeleteThem | Answer::KeepAndRestore => {
             matches!(phase, Phase::Held | Phase::Review)
         }
@@ -372,10 +377,20 @@ pub async fn answer(
         Ok(plan) => plan,
         Err(e) => return sync.failed(run, phase, &e).await,
     };
+    if phase == Phase::Running {
+        let seen = shown.map(|(shown, _)| shown.of.added).unwrap_or_default();
+        run.series_ok = plan
+            .new_series()
+            .iter()
+            .all(|(name, _)| seen.contains(name));
+        return sync.go_on(run, plan).await;
+    }
     let mut shown = match shown {
         Some((shown, _)) if shown.of.covers(&Of::new(account, &plan), phase, a) => shown.of,
         _ => return sync.wait(run, phase, &plan).await,
     };
+    // The other two are given to what is lost, and say nothing of repeating to-dos.
+    run.series_ok |= a == Answer::Start;
     match a {
         Answer::Start if is_too_much(&plan) => sync.wait(run, Phase::Held, &plan).await,
         Answer::Start => sync.carry_out(run, plan).await.map(drop),
@@ -555,12 +570,53 @@ impl<'a> Sync<'a> {
         self.save(run, phase).await
     }
 
+    /// The next pass of a sync that runs.
+    async fn go_on(&self, run: Run, plan: Plan) -> Result<()> {
+        if is_too_much(&plan) {
+            return self.wait(run, Phase::Held, &plan).await;
+        }
+        self.carry_out(run, plan).await.map(drop)
+    }
+
+    /// Before a person agreed to repeating to-dos, those that would come in are taken out of the
+    /// plan and shown. With none there is nothing to ask, now or when somebody adds the first.
+    fn hold_series(&self, run: &mut Run, plan: &mut Plan) {
+        if run.series_ok {
+            return;
+        }
+        let mut new = plan.new_series();
+        if new.is_empty() {
+            run.series_ok = !plan.is_partial;
+            return;
+        }
+        plan.hold_new_series();
+        // In whatever order they are listed, it is the same question.
+        new.sort();
+        let (added, added_here) = new.into_iter().unzip();
+        let of = Of {
+            lists: self.account.lists.clone(),
+            target: self.account.target.clone(),
+            added,
+            ..Of::default()
+        };
+        let shown = Shown {
+            added_here,
+            of,
+            ..Shown::default()
+        };
+        let phase = Phase::Running;
+        run.shown = serde_json::to_string(&Stored { phase, shown }).ok();
+    }
+
     /// From here on it runs, also where this pass does not come to its end. True where it does.
-    async fn carry_out(&self, mut run: Run, plan: Plan) -> Result<bool> {
+    async fn carry_out(&self, mut run: Run, mut plan: Plan) -> Result<bool> {
         let advice = self.advice(plan.missing_lists.len());
         run.held_back = plan.unplaced.iter().any(|u| u.unsearched);
         run.shown = None;
-        if Phase::parse(&run.phase) != Phase::Running {
+        let had_agreed = self.core.store.todo_run().await?.series_ok;
+        self.hold_series(&mut run, &mut plan);
+        // A person's word is kept also where the pass is stopped.
+        if Phase::parse(&run.phase) != Phase::Running || run.series_ok != had_agreed {
             self.save(run.clone(), Phase::Running).await?;
         }
         match self.apply(plan).await {

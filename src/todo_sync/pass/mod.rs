@@ -41,7 +41,9 @@ pub struct Plan {
     /// Open pairs whose to-do was not where it was, and nobody can say where it is. Nothing is
     /// done for them; a caller counts them with the removals, which they may turn out to be.
     pub unplaced: Vec<Unplaced>,
-    /// The same, and still known once a person has said to go on.
+    /// Something in the ticked lists was not read, so there may be more than is planned.
+    pub is_partial: bool,
+    /// The missing lists, and still known once a person has said to go on.
     known_missing: Vec<String>,
 }
 
@@ -216,6 +218,22 @@ impl Plan {
             Step::Link(_) | Step::Pair(_) | Step::Found(_) => None,
         };
         self.steps.iter().filter_map(one).collect()
+    }
+
+    /// The repeating to-dos that would come in: the name each has in `additions`, and its title.
+    pub fn new_series(&self) -> Vec<(String, String)> {
+        let new = self.steps.iter().filter_map(|s| match s {
+            Step::ImportNew(i) if i.is_series() => Some(i),
+            _ => None,
+        });
+        new.map(|i| (format!("here {}", i.link.uid), i.link.base.title.clone()))
+            .collect()
+    }
+
+    /// Leaves those out. Nothing is noted of them, so the next plan has them again.
+    pub fn hold_new_series(&mut self) {
+        self.steps
+            .retain(|s| !matches!(s, Step::ImportNew(i) if i.is_series()));
     }
 
     /// The titles of what engram gains, a removed reminder that changed in Nextcloud included.
