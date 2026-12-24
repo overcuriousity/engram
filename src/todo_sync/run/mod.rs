@@ -164,7 +164,8 @@ fn is_due(run: &Run, phase: Phase, now: i64) -> bool {
 fn lost(plan: &Plan) -> impl Iterator<Item = &Pair> {
     plan.steps.iter().filter_map(|s| match s {
         Step::Link(p) | Step::Pair(p)
-            if matches!(p.verdict, Verdict::RemoveHere | Verdict::RemoveThere) && !p.finished() =>
+            if matches!(p.verdict, Verdict::RemoveHere | Verdict::RemoveThere)
+                && !p.loses_nothing() =>
         {
             Some(p)
         }

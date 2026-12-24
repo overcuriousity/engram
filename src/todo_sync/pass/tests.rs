@@ -86,6 +86,13 @@ impl World {
     async fn is_quiet(&self, case: &str) {
         let (writes, links) = (self.writes(), self.links().await);
         let plan = self.plan().await.unwrap();
+        let named = [
+            plan.added_here(),
+            plan.added_there(),
+            plan.removed_here(),
+            plan.removed_there(),
+        ];
+        assert_eq!(named.concat(), [""; 0], "{case}: a second pass names some");
         assert_eq!(plan.steps.len(), 0, "{case}: a second pass has steps");
         assert_eq!(self.apply(plan).await.unwrap(), Outcome::default());
         assert_eq!(self.writes(), writes, "{case}: a second pass wrote");
@@ -767,8 +774,212 @@ async fn removed_here_and_changed_there_comes_back() {
     w.change(&uid, title("Rent!"));
     w.pass().await;
     assert_eq!(w.open().await, [("Rent!".into(), Some(AT))]);
-    assert!(w.link().await.made_there);
+    let l = w.link().await;
+    assert!(l.made_there);
+    assert_eq!(l.dropped, None);
     w.is_quiet("from nothing").await;
+}
+
+/// As Nextcloud takes an entry out of its trash bin: the same UID, as it was.
+#[tokio::test]
+async fn a_todo_that_is_there_again_brings_its_reminder_back() {
+    // Deleted there, or the note put in Trash here.
+    for in_engram in [false, true] {
+        let w = world().await;
+        let l = w.arrived().await;
+        if in_engram {
+            w.core.trash_artifact(&l.artifact_id).await.unwrap();
+        } else {
+            w.nc.delete("tasks", "u1");
+        }
+        w.pass().await;
+        assert_eq!(w.link().await.state, State::Removed);
+
+        w.put("u1", PLANTS);
+        let plan = w.plan().await.unwrap();
+        assert_eq!(plan.added_here(), ["Water the plants"]);
+        assert!(plan.added_there().is_empty() && plan.removed_there().is_empty());
+        w.apply(plan).await.unwrap();
+        assert_eq!(w.open().await, [("Water the plants".into(), Some(AT))]);
+        assert!(w.note(&l.artifact_id).await.in_results());
+        let now = w.link().await;
+        assert_eq!((now.state, now.moment_id), (State::Linked, l.moment_id));
+        assert_eq!(w.nc.uids("tasks"), ["u1"]);
+        assert!(w.seen().await.is_empty());
+        w.is_quiet("back").await;
+    }
+
+    // The reminder alone was removed.
+    let w = world().await;
+    let (m, uid) = w.sent("Pay rent", Some("FREQ=DAILY")).await;
+    let entry = w.nc.get("tasks", &uid).unwrap();
+    w.core.clear_reminder(&m.artifact_id).await.unwrap();
+    w.pass().await;
+    assert!(w.nc.uids("tasks").is_empty());
+    w.nc.put("tasks", &uid, &entry);
+    w.pass().await;
+    let back = w.moment(&m.id).await.unwrap();
+    assert_eq!((back.at, back.rule, back.label), (m.at, m.rule, None));
+    assert_eq!(w.link().await.dropped, None);
+    assert_eq!(w.nc.uids("tasks"), [uid]);
+    w.is_quiet("the reminder back").await;
+}
+
+#[tokio::test]
+async fn a_finished_one_in_trash_comes_back_when_it_is_opened_there() {
+    let w = world().await;
+    let l = w.arrived().await;
+    w.change("u1", done(true));
+    w.pass().await;
+    w.core.trash_artifact(&l.artifact_id).await.unwrap();
+    w.pass().await;
+    w.is_quiet("finished").await;
+    assert_eq!(w.note(&l.artifact_id).await.status, ArtifactStatus::Trashed);
+    assert_eq!(w.seen().await[0].why, Why::Done);
+    let fetched = w.nc.count("calendar-multiget");
+    w.is_quiet("finished, again").await;
+    assert_eq!(w.nc.count("calendar-multiget"), fetched);
+    w.change("u1", done(false));
+    w.pass().await;
+    assert_eq!(w.open().await.len(), 1);
+    assert!(w.note(&l.artifact_id).await.in_results());
+    w.is_quiet("opened").await;
+}
+
+#[tokio::test]
+async fn a_todo_whose_deletion_did_not_go_through_brings_nothing_back() {
+    // The request failed before it did anything.
+    let w = world().await;
+    let l = w.arrived().await;
+    w.core.trash_artifact(&l.artifact_id).await.unwrap();
+    w.nc.before_next_write(|nc| async move { nc.fail_next(500) });
+    assert_eq!(w.try_pass().await, Err(TodoError::Status(500)));
+    assert_eq!(w.nc.uids("tasks"), ["u1"]);
+    w.pass().await;
+    assert!(w.nc.uids("tasks").is_empty() && w.open().await.is_empty());
+    w.is_quiet("failed").await;
+
+    // Refused, and then changed only in its ETag.
+    let w = world().await;
+    let l = w.arrived().await;
+    w.nc.refuse(&l.href, 403);
+    w.core.trash_artifact(&l.artifact_id).await.unwrap();
+    assert_eq!(w.pass().await.refused, 1);
+    w.put("u1", PLANTS);
+    assert_eq!(w.pass().await.refused, 1, "tried again, not brought back");
+    assert!(w.open().await.is_empty());
+
+    // Never known to be written, and unreadable when its reminder was removed.
+    let w = world().await;
+    let m = w.written("Pay rent", None).await;
+    w.nc.drop_answer_after_write();
+    assert!(w.try_pass().await.is_err());
+    let uid = format!("engram-{}-0", m.id);
+    let entry = w.nc.get("tasks", &uid).unwrap();
+    let broken = format!("BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:{uid}\r\n");
+    w.nc.put("tasks", &uid, &broken);
+    w.core.clear_reminder(&m.artifact_id).await.unwrap();
+    w.pass().await;
+    w.nc.put("tasks", &uid, &entry);
+    w.pass().await;
+    assert!(w.nc.uids("tasks").is_empty() && w.open().await.is_empty());
+    w.is_quiet("never known").await;
+}
+
+#[tokio::test]
+async fn a_copy_left_in_a_second_list_brings_nothing_back() {
+    let w = world().await;
+    let l = w.arrived().await;
+    w.nc.put("home", "u1", &todo("u1", PLANTS));
+    w.pass().await;
+    w.core.trash_artifact(&l.artifact_id).await.unwrap();
+    w.pass().await;
+    assert!(w.nc.uids("tasks").is_empty());
+    w.is_quiet("the copy").await;
+    assert!(w.open().await.is_empty());
+    assert_eq!(w.seen().await[0].why, Why::Twice);
+}
+
+#[tokio::test]
+async fn a_finished_todo_left_there_is_opened_again_with_its_reminder() {
+    let w = world().await;
+    let l = w.arrived().await;
+    w.core.complete_moment(&l.moment_id).await.unwrap();
+    w.pass().await;
+    w.core.trash_artifact(&l.artifact_id).await.unwrap();
+    w.pass().await;
+    w.pass().await;
+    w.core.restore_artifact(&l.artifact_id).await.unwrap();
+    let fetched = w.nc.count("calendar-multiget");
+    w.is_quiet("restored, still finished").await;
+    assert_eq!(w.nc.count("calendar-multiget"), fetched);
+    w.core.uncomplete_moment(&l.moment_id).await.unwrap();
+    w.pass().await;
+    assert!(!w.there("u1").done);
+    assert_eq!(w.nc.uids("tasks"), ["u1"]);
+    assert_eq!(w.link().await.state, State::Linked);
+    assert_eq!(w.open().await.len(), 1);
+    w.is_quiet("opened").await;
+
+    // Ticked there while the note of an open one went to Trash.
+    let w = world().await;
+    let l = w.arrived().await;
+    w.core.trash_artifact(&l.artifact_id).await.unwrap();
+    w.change("u1", done(true));
+    w.pass().await;
+    w.pass().await;
+    w.core.restore_artifact(&l.artifact_id).await.unwrap();
+    w.pass().await;
+    assert!(w.moment(&l.moment_id).await.unwrap().done_at.is_some());
+    w.is_quiet("the tick arrived").await;
+    w.core.uncomplete_moment(&l.moment_id).await.unwrap();
+    w.pass().await;
+    assert!(!w.there("u1").done);
+    assert_eq!(w.nc.uids("tasks"), ["u1"]);
+    w.is_quiet("opened again").await;
+}
+
+#[tokio::test]
+async fn a_known_copy_in_a_list_that_was_away_brings_nothing_back() {
+    let mut w = world().await;
+    let l = w.arrived().await;
+    w.nc.put("home", "u1", &todo("u1", PLANTS));
+    w.pass().await;
+    w.core.trash_artifact(&l.artifact_id).await.unwrap();
+    w.pass().await;
+    let home = w.account.lists.pop().unwrap();
+    w.pass().await;
+    w.account.lists.push(home);
+    w.pass().await;
+    assert!(w.open().await.is_empty());
+    assert_eq!(w.nc.uids("home"), ["u1"]);
+    w.is_quiet("ticked again").await;
+}
+
+#[tokio::test]
+async fn what_nextcloud_objects_to_in_one_entry_stops_no_other() {
+    for status in [400, 403, 409, 413, 415, 422] {
+        let w = world().await;
+        let l = w.arrived().await;
+        w.nc.refuse(&l.href, status);
+        w.retitle(&l.artifact_id, "Feed the cat").await;
+        w.written("Pay rent", None).await;
+        let did = w.pass().await;
+        assert_eq!((did.written, did.refused), (1, 1), "{status}");
+        w.is_quiet("refused").await;
+    }
+    for (status, error) in [
+        (401, TodoError::Auth),
+        (429, TodoError::Status(429)),
+        (503, TodoError::Status(503)),
+    ] {
+        let w = world().await;
+        let l = w.arrived().await;
+        w.retitle(&l.artifact_id, "Feed the cat").await;
+        w.nc.before_next_write(move |nc| async move { nc.fail_next(status) });
+        assert_eq!(w.try_pass().await, Err(error));
+        assert_eq!(w.link().await.refused, None);
+    }
 }
 
 #[tokio::test]
@@ -1375,6 +1586,256 @@ async fn logs_hold_no_titles() {
     }
 }
 
+#[tokio::test]
+async fn a_refused_write_leaves_a_persons_edit_alone() {
+    let w = world().await;
+    let l = w.arrived().await;
+    w.nc.refuse(&l.href, 403);
+    w.retitle(&l.artifact_id, "Feed the cat").await;
+    w.change("u1", description("Twice"));
+    assert_eq!(w.pass().await.refused, 1);
+    let note = w.note(&l.artifact_id).await;
+    assert_eq!(note.title.as_deref(), Some("Feed the cat"));
+    assert_eq!(note.text, "Feed the cat\n\nTwice");
+    assert_eq!(w.there("u1").title, "Water the plants");
+    w.is_quiet("title").await;
+
+    let w = world().await;
+    let l = w.arrived().await;
+    w.nc.refuse(&l.href, 403);
+    w.write_text(&l.artifact_id, "Water the plants\n\nDaily")
+        .await;
+    w.change("u1", title("Feed the cat"));
+    assert_eq!(w.pass().await.refused, 1);
+    assert_eq!(w.note(&l.artifact_id).await.text, "Feed the cat\n\nDaily");
+    w.is_quiet("description").await;
+}
+
+#[tokio::test]
+async fn a_todo_moved_while_the_lists_are_read_is_not_gone() {
+    // Into the list that was read already.
+    let w = world().await;
+    w.nc.put("home", "u1", &todo("u1", PLANTS));
+    w.pass().await;
+    let l = w.link().await;
+    w.nc.before_request(2, |nc| async move { nc.move_to("home", "tasks", "u1") });
+    let plan = w.plan().await.unwrap();
+    assert!(plan.removed_here().is_empty());
+    w.apply(plan).await.unwrap();
+    assert_eq!(w.open().await.len(), 1);
+    w.pass().await;
+    assert_eq!(w.link().await.list, w.nc.list_href("tasks"));
+    w.is_quiet("missed").await;
+
+    // The other way it is in both answers.
+    w.nc.before_request(2, |nc| async move { nc.move_to("tasks", "home", "u1") });
+    w.pass().await;
+    assert!(w.seen().await.is_empty(), "it is no copy");
+    w.pass().await;
+    let now = w.link().await;
+    assert_eq!(
+        (now.moment_id, now.list),
+        (l.moment_id, w.nc.list_href("home"))
+    );
+    w.is_quiet("in both").await;
+
+    let w = world().await;
+    w.put("u1", PLANTS);
+    w.nc.before_request(2, |nc| async move { nc.move_to("tasks", "home", "u1") });
+    w.pass().await;
+    w.pass().await;
+    assert_eq!(w.open().await.len(), 1);
+    assert_eq!(w.links().await.len(), 1);
+    assert!(w.seen().await.is_empty());
+    w.is_quiet("new and in both").await;
+}
+
+#[tokio::test]
+async fn what_is_there_again_since_the_plan_is_not_removed_here() {
+    for list in ["tasks", "home", "other"] {
+        let w = world().await;
+        w.arrived().await;
+        w.nc.delete("tasks", "u1");
+        let plan = w.plan().await.unwrap();
+        assert_eq!(plan.removed_here().len(), 1);
+        w.nc.put(list, "u1", &todo("u1", PLANTS));
+        assert_eq!(w.apply(plan).await.unwrap(), Outcome::default());
+        assert_eq!(w.open().await.len(), 1, "{list}");
+    }
+    // Nobody could look.
+    let w = world().await;
+    w.arrived().await;
+    w.nc.delete("tasks", "u1");
+    let plan = w.plan().await.unwrap();
+    w.nc.refuse(&w.nc.list_href("other"), 500);
+    assert_eq!(w.apply(plan).await.unwrap(), Outcome::default());
+    assert_eq!(w.open().await.len(), 1);
+
+    // Its list went after the plan was made.
+    let w = world().await;
+    w.arrived().await;
+    w.nc.delete("tasks", "u1");
+    let plan = w.plan().await.unwrap();
+    w.nc.trash_list("tasks");
+    assert_eq!(w.apply(plan).await.unwrap(), Outcome::default());
+    assert_eq!(w.open().await.len(), 1);
+
+    // The rule is off again.
+    let w = world().await;
+    w.arrived().await;
+    w.put("u1", &[PLANTS, &["RRULE:FREQ=DAILY"]].concat());
+    let plan = w.plan().await.unwrap();
+    w.put("u1", PLANTS);
+    assert_eq!(w.apply(plan).await.unwrap(), Outcome::default());
+    assert_eq!(w.open().await.len(), 1);
+    w.pass().await;
+    w.is_quiet("no rule").await;
+}
+
+#[tokio::test]
+async fn a_todo_moved_while_it_is_deleted_brings_nothing_back() {
+    let w = world().await;
+    let l = w.arrived().await;
+    w.core.trash_artifact(&l.artifact_id).await.unwrap();
+    w.nc.before_next_write(|nc| async move { nc.move_to("tasks", "home", "u1") });
+    w.pass().await;
+    w.pass().await;
+    assert!(
+        w.nc.uids("home").is_empty(),
+        "removed in engram, wherever it is"
+    );
+    assert!(w.open().await.is_empty());
+    w.is_quiet("deleted").await;
+
+    // Missed while the lists were read.
+    let w = world().await;
+    w.nc.put("home", "u1", &todo("u1", PLANTS));
+    w.pass().await;
+    let l = w.link().await;
+    w.core.trash_artifact(&l.artifact_id).await.unwrap();
+    w.nc.before_request(2, |nc| async move { nc.move_to("home", "tasks", "u1") });
+    w.pass().await;
+    w.pass().await;
+    assert!(w.nc.uids("tasks").is_empty() && w.open().await.is_empty());
+    w.is_quiet("missed").await;
+}
+
+#[tokio::test]
+async fn an_entry_missed_while_reading_is_not_sent_twice() {
+    let w = world().await;
+    let m = w.written("Pay rent", None).await;
+    w.nc.drop_answer_after_write();
+    assert!(w.try_pass().await.is_err());
+    let uid = format!("engram-{}-0", m.id);
+    w.nc.move_to("tasks", "home", &uid);
+    let id = uid.clone();
+    // Read before it left the other list, so in neither answer.
+    w.nc.before_request(2, |nc| async move { nc.move_to("home", "tasks", &id) });
+    w.nc.before_next_write(|_| async { panic!("nothing is to be written") });
+    w.pass().await;
+    w.pass().await;
+    assert_eq!(w.nc.uids("tasks"), [uid]);
+    assert!(w.nc.uids("home").is_empty());
+    w.is_quiet("found").await;
+}
+
+#[tokio::test]
+async fn an_open_todo_is_named_before_it_is_deleted_for_a_ticked_reminder() {
+    let w = world().await;
+    let l = w.arrived().await;
+    w.core.complete_moment(&l.moment_id).await.unwrap();
+    w.core.trash_artifact(&l.artifact_id).await.unwrap();
+    let plan = w.plan().await.unwrap();
+    assert_eq!(plan.removed_there(), ["Water the plants"]);
+    w.apply(plan).await.unwrap();
+    assert!(w.nc.uids("tasks").is_empty());
+}
+
+#[tokio::test]
+async fn only_the_reminder_that_changed_there_comes_back() {
+    let w = world().await;
+    let a = w.written("Pay rent", None).await;
+    let b = w.remind(&a.artifact_id, Kind::Due, Source::Set, None).await;
+    w.core
+        .store
+        .move_moment(&b.id, AT + DAY, "Europe/Berlin")
+        .await
+        .unwrap();
+    w.pass().await;
+    assert!(w.core.clear_reminder(&a.artifact_id).await.unwrap());
+    w.change(&format!("engram-{}-0", a.id), due(Some(AT + HOUR)));
+    w.pass().await;
+    w.pass().await;
+    assert_eq!(w.open().await, [("Pay rent".into(), Some(AT + HOUR))]);
+    assert_eq!(w.nc.uids("tasks"), [format!("engram-{}-0", a.id)]);
+    w.is_quiet("one of two").await;
+    // The other one can still be undone.
+    assert!(w.core.set_reminder(&a.artifact_id, true).await.unwrap());
+    w.pass().await;
+    assert_eq!(w.open().await.len(), 2);
+    assert_eq!(w.nc.uids("tasks").len(), 2);
+    w.is_quiet("both").await;
+}
+
+#[tokio::test]
+async fn an_edit_of_a_hidden_note_is_sent_once_it_shows_again() {
+    let w = world().await;
+    let (m, uid) = w.sent("Pay rent", None).await;
+    w.core.deprecate(&m.artifact_id).await.unwrap();
+    w.retitle(&m.artifact_id, "The rent").await;
+    w.is_quiet("hidden").await;
+    // The same with something to note, as the entry has another ETag.
+    let ics = w.nc.get("tasks", &uid).unwrap();
+    w.nc.put("tasks", &uid, &ics);
+    w.pass().await;
+    assert_eq!(w.link().await.edited, 1);
+    w.is_quiet("noted").await;
+    w.core.reactivate(&m.artifact_id).await.unwrap();
+    w.pass().await;
+    assert_eq!(w.there(&uid).title, "The rent");
+    w.is_quiet("shown").await;
+}
+
+#[tokio::test]
+async fn one_that_repeats_since_its_note_was_hidden_is_not_written_to() {
+    let w = world().await;
+    let l = w.arrived().await;
+    w.core.deprecate(&l.artifact_id).await.unwrap();
+    w.put("u1", &[PLANTS, &["RRULE:FREQ=DAILY"]].concat());
+    let before = w.nc.get("tasks", "u1");
+    w.is_quiet("hidden").await;
+    w.core.reactivate(&l.artifact_id).await.unwrap();
+    w.retitle(&l.artifact_id, "Feed the cat").await;
+    w.pass().await;
+    assert_eq!(w.nc.get("tasks", "u1"), before);
+    assert!(w.open().await.is_empty());
+    w.is_quiet("ended").await;
+}
+
+#[tokio::test]
+async fn a_series_date_refused_there_is_not_sent_over_and_over() {
+    let w = world().await;
+    let (m, uid) = w.sent("Pay rent", Some("FREQ=DAILY")).await;
+    w.change(&uid, due(None));
+    w.nc.read_only("tasks");
+    assert_eq!(w.pass().await.refused, 1);
+    w.is_quiet("refused").await;
+    assert_eq!(w.moment(&m.id).await.unwrap().at, Some(AT));
+}
+
+#[tokio::test]
+async fn a_name_edited_before_the_removal_gives_way_to_nextclouds() {
+    let w = world().await;
+    let (m, uid) = w.sent("Pay rent", None).await;
+    w.retitle(&m.artifact_id, "The rent").await;
+    w.core.clear_reminder(&m.artifact_id).await.unwrap();
+    w.change(&uid, due(Some(AT + HOUR)));
+    w.pass().await;
+    assert_eq!(w.open().await, [("Pay rent".into(), Some(AT + HOUR))]);
+    assert_eq!(w.there(&uid).title, "Pay rent");
+    w.is_quiet("the same name on both sides").await;
+}
+
 /// Stops a future after so many turns, as a crash would: between any two of its writes.
 async fn stopped_after<T>(turns: usize, work: impl Future<Output = T>) -> Option<T> {
     let mut work = std::pin::pin!(work);
@@ -1400,8 +1861,11 @@ async fn stopped_pass(turns: usize) -> (bool, Vec<String>) {
     control.provision("someone", None).await.unwrap();
     let store = Store::connect(&file("engram.db"), control, "someone").await;
     w.core.store = store.unwrap();
-    let texts = ["Bake", "Call", "Dust", "Edit", "Fold"];
-    for (uid, text) in ["b", "c", "d", "e", "f"].into_iter().zip(texts) {
+    let texts = ["Bake", "Call", "Dust", "Edit", "Fold", "Go", "Hike", "Iron"];
+    for (uid, text) in ["b", "c", "d", "e", "f", "g", "h", "i"]
+        .into_iter()
+        .zip(texts)
+    {
         let summary = format!("SUMMARY:{text}");
         w.put(
             uid,
@@ -1410,10 +1874,33 @@ async fn stopped_pass(turns: usize) -> (bool, Vec<String>) {
     }
     let series = w.written("Pay rent", Some("FREQ=DAILY")).await;
     let label = w.written("Tax", None).await;
+    // Two reminders on one note.
+    let first = w.written("Twins", None).await;
+    let second = w
+        .remind(&first.artifact_id, Kind::Due, Source::Set, None)
+        .await;
+    let store = &w.core.store;
+    store
+        .move_moment(&second.id, AT + DAY, "Europe/Berlin")
+        .await
+        .unwrap();
     w.pass().await;
     let links = w.links().await;
     let of = |uid: &str| links.iter().find(|l| l.uid == uid).unwrap().clone();
 
+    // Ended before, and there again.
+    let before = w.nc.get("tasks", "i").unwrap();
+    w.nc.delete("tasks", "i");
+    w.pass().await;
+    w.nc.put("tasks", "i", &before);
+    // Refused, with a change on each side.
+    w.nc.refuse(&of("g").href, 403);
+    w.retitle(&of("g").artifact_id, "Go home").await;
+    w.change("g", description("by train"));
+    // Removed together, and one of them changed there.
+    w.core.clear_reminder(&first.artifact_id).await.unwrap();
+    let twin = format!("engram-{}-0", first.id);
+    w.change(&twin, due(Some(AT + HOUR)));
     // Both sides changed one pair; the rest changed on one side.
     w.retitle(&of("b").artifact_id, "Bake bread").await;
     w.change("b", due(Some(AT + HOUR)));
@@ -1432,8 +1919,12 @@ async fn stopped_pass(turns: usize) -> (bool, Vec<String>) {
     w.written("New here", None).await;
     w.put("n", &["SUMMARY:New there"]);
 
+    // Moved between the reading of its two lists, which then miss it.
+    w.nc.move_to("tasks", "home", "h");
+    w.nc.before_request(2, |nc| async move { nc.move_to("home", "tasks", "h") });
+
     let ended = stopped_after(turns, w.try_pass()).await.is_some();
-    for _ in 0..3 {
+    for _ in 0..4 {
         w.pass().await;
     }
     w.is_quiet(&format!("stopped after {turns} turns")).await;
@@ -1451,9 +1942,10 @@ async fn stopped_pass(turns: usize) -> (bool, Vec<String>) {
         .collect();
     there.sort();
     state.extend(there);
-    for uid in ["b", "c", "f"] {
+    for uid in ["b", "c", "f", "g", "h", "i"] {
         state.push(w.note(&of(uid).artifact_id).await.text);
     }
+    state.push(format!("{} in the other list", w.nc.uids("home").len()));
     let trash = w.core.store.trash().await.unwrap();
     state.push(format!("{} in trash", trash.len()));
     (ended, state)
@@ -1462,8 +1954,18 @@ async fn stopped_pass(turns: usize) -> (bool, Vec<String>) {
 #[tokio::test]
 async fn a_pass_stopped_anywhere_loses_and_doubles_nothing() {
     let (_, whole) = stopped_pass(usize::MAX).await;
-    // Every single turn holds too; that takes minutes.
-    const STEP: usize = 23;
+    for text in [
+        "Go home\n\nby train",
+        "Hike\n\nbelow",
+        "Iron\n\nbelow",
+        "2 in trash",
+        "0 in the other list",
+    ] {
+        assert!(whole.iter().any(|s| s == text), "{text}: {whole:#?}");
+    }
+    assert_eq!(whole.iter().filter(|s| s.contains("Twins")).count(), 2);
+    // Every single turn holds too, which takes minutes.
+    const STEP: usize = 47;
     let mut turns = 0;
     loop {
         let (ended, state) = stopped_pass(turns).await;

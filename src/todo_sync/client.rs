@@ -489,11 +489,13 @@ impl Client {
             .report(list, "calendar-query", "<c:calendar-data/>", &filter)
             .await?;
         let doc = parse(&text)?;
-        // `text-match` also finds a UID that only holds this one.
-        Ok(self
-            .entries(list, &from, &doc)?
-            .iter()
-            .any(|e| ical::read(&e.ics, Tz::UTC).is_some_and(|t| t.uid == uid)))
+        // `text-match` also finds a UID that only holds this one. What cannot be read may be it.
+        let mut found = false;
+        for e in self.entries(list, &from, &doc)? {
+            let todo = ical::read(&e.ics, Tz::UTC).ok_or(TodoError::Unreadable)?;
+            found |= todo.uid == uid;
+        }
+        Ok(found)
     }
 
     async fn put(
@@ -543,8 +545,8 @@ impl Client {
         self.put(url, (header::IF_MATCH, etag), ics).await
     }
 
-    /// Done too where the entry is gone already.
-    pub async fn delete(&self, href: &str, etag: &str) -> Result<(), TodoError> {
+    /// Done too where the entry is gone already; that is `false`, as it may only have moved.
+    pub async fn delete(&self, href: &str, etag: &str) -> Result<bool, TodoError> {
         if etag.is_empty() {
             return Err(TodoError::Changed);
         }
@@ -556,18 +558,19 @@ impl Client {
             .await
             .map_err(sent)?;
         match check(resp.status()) {
-            Err(TodoError::NotFound) => Ok(()),
+            Ok(()) => Ok(true),
+            Err(TodoError::NotFound) => Ok(false),
             // SabreDAV fails `If-Match` on a gone entry before it would say 404.
             Err(TodoError::Changed) => {
                 let get = self.request(&self.writer, "GET", url)?;
                 let there = get.send().await.map_err(sent)?;
                 match check(there.status()) {
-                    Err(TodoError::NotFound) => Ok(()),
+                    Err(TodoError::NotFound) => Ok(false),
                     Ok(()) => Err(TodoError::Changed),
                     Err(e) => Err(e),
                 }
             }
-            other => other,
+            Err(e) => Err(e),
         }
     }
 }
@@ -707,10 +710,10 @@ mod tests {
             client.etags(&list).await.unwrap(),
             [(href.clone(), next.clone())]
         );
-        assert_eq!(client.delete(&href, &next).await, Ok(()));
+        assert_eq!(client.delete(&href, &next).await, Ok(true));
         assert_eq!(nc.get("tasks", "u1"), None);
         // SabreDAV answers 412, not 404, when `If-Match` names a gone entry.
-        assert_eq!(client.delete(&href, &next).await, Ok(()));
+        assert_eq!(client.delete(&href, &next).await, Ok(false));
     }
 
     #[tokio::test]

@@ -251,6 +251,27 @@ async fn remove_on(
     Ok(())
 }
 
+/// The kept reminder on its note again, for every account that has a link to it. Whether the press
+/// that removed it also took one that was not kept.
+async fn put_back(
+    conn: &mut sqlx::SqliteConnection,
+    dropped: &str,
+    artifact_id: &str,
+) -> Result<bool> {
+    // As with `base`: the message could quote the label.
+    let Kept { mut moment, reread } = serde_json::from_str(dropped)
+        .map_err(|_| Error::Store("todo_links: unreadable moment".into()))?;
+    moment.artifact_id = artifact_id.into();
+    super::moments::put_back_on(&mut *conn, &moment).await?;
+    sqlx::query!(
+        "UPDATE todo_links SET dropped = NULL WHERE moment_id = ?",
+        &moment.id
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(reread)
+}
+
 async fn withdraw_refusal(conn: &mut sqlx::SqliteConnection, corpus_id: &str) -> Result<()> {
     let meta: String = sqlx::query_scalar!("SELECT metadata FROM corpora WHERE id = ?", corpus_id)
         .fetch_one(&mut *conn)
@@ -705,17 +726,7 @@ impl Store {
         .await?;
         let mut restored = Restored::Nothing;
         for row in &kept {
-            // As with `base`: the message could quote the label.
-            let Kept { mut moment, reread } = serde_json::from_str(&row.dropped)
-                .map_err(|_| Error::Store("todo_links: unreadable moment".into()))?;
-            moment.artifact_id.clone_from(&row.artifact_id);
-            super::moments::put_back_on(&mut tx, &moment).await?;
-            sqlx::query!(
-                "UPDATE todo_links SET dropped = NULL WHERE moment_id = ?",
-                &moment.id
-            )
-            .execute(&mut *tx)
-            .await?;
+            let reread = put_back(&mut tx, &row.dropped, &row.artifact_id).await?;
             restored = match reread {
                 true => Restored::NotTheRead,
                 false => Restored::All,
@@ -726,6 +737,41 @@ impl Store {
         }
         tx.commit().await?;
         Ok(restored)
+    }
+
+    /// One reminder of those a person removed, back on its note. The others stay removed, and with
+    /// them the note's refusal to be read for one.
+    pub async fn restore_removed(&self, moment_id: &str) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let Some(row) = sqlx::query!(
+            r#"SELECT l.dropped AS "dropped!", l.artifact_id, a.corpus_id
+                 FROM todo_links l JOIN artifacts a ON a.id = l.artifact_id
+                WHERE l.moment_id = ?1 AND l.dropped IS NOT NULL AND l.dropped <> ?2
+                LIMIT 1"#,
+            moment_id,
+            GONE
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Ok(false);
+        };
+        put_back(&mut tx, &row.dropped, &row.artifact_id).await?;
+        let others: i64 = sqlx::query_scalar!(
+            "SELECT COUNT(*) FROM todo_links
+              WHERE artifact_id = ? AND dropped IS NOT NULL AND dropped <> ?",
+            &row.artifact_id,
+            GONE
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if others == 0
+            && let Some(cid) = &row.corpus_id
+        {
+            withdraw_refusal(&mut tx, cid).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// After a person's edit of the note, never a model's: only theirs is sent out. A new title

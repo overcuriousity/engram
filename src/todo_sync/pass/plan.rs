@@ -14,7 +14,7 @@ use crate::store::moments::Kind;
 use crate::store::todo_links::{Link, Seen, State, Why};
 use crate::todo_sync::client::Client;
 use crate::todo_sync::ical::{self, Change, Todo};
-use crate::todo_sync::merge::{Here, PairRules, There, Verdict, merge};
+use crate::todo_sync::merge::{Here, PairRules, There, Verdict, come_back, merge};
 use crate::todo_sync::{Side, TodoError};
 
 /// An entry of a ticked list.
@@ -172,6 +172,14 @@ impl<'a> Remote<'a> {
                 Err(_) => return Ok(Place::Unclear),
             }
         }
+        // Moved while the lists were read, it is in none of the answers.
+        for list in self.ticked.iter().filter(|l| !self.missing.contains(l)) {
+            match self.client.find_uid(list, &link.uid).await {
+                Ok(false) => {}
+                Err(e @ (TodoError::Auth | TodoError::Unreachable)) => return Err(e),
+                Ok(true) | Err(_) => return Ok(Place::Unclear),
+            }
+        }
         Ok(Place::Gone)
     }
 }
@@ -219,9 +227,16 @@ pub async fn plan(core: &Core, client: &Client, s: &Settings<'_>) -> Result<Plan
         .await?;
     for c in candidates {
         let list = series_list(&c.local, &locals, &at, &remote);
-        p.export(c.local, c.side, list, None, &remote.missing);
+        p.export(c.local, c.side, list, None, false, &remote.missing);
     }
 
+    // A copy in a list not read now is still one when the list is back.
+    let away = |s: &&Seen| {
+        s.why == Why::Twice
+            && (!remote.ticked.contains(&s.list) || remote.missing.contains(&s.list))
+            && !remote.entries.iter().any(|e| e.href == s.href)
+    };
+    p.seen.extend(known.iter().filter(away).cloned());
     p.seen.sort_by(|a, b| a.href.cmp(&b.href));
     if p.seen != known {
         core.store.replace_todo_seen(&p.account, &p.seen).await?;
@@ -230,6 +245,7 @@ pub async fn plan(core: &Core, client: &Client, s: &Settings<'_>) -> Result<Plan
     Ok(Plan {
         steps: p.steps,
         linked_open: locals.iter().filter(open).count(),
+        known_missing: remote.missing.clone(),
         missing_lists: remote.missing,
     })
 }
@@ -267,17 +283,63 @@ async fn locate(
             e.taken = true;
         }
     }
-    adopt(remote, locals, &mut at);
-    let lost = |(l, at): (&Local, &Option<usize>)| at.is_none() && l.link.state == State::Linked;
+    adopt(remote, locals, &seen, &mut at);
+    // A reminder open again may have left its to-do there, finished. One still finished needs
+    // nothing, and would have everything fetched in every pass once its to-do is cleared.
+    let lost = |(l, at): (&Local, &Option<usize>)| {
+        let reopened = || matches!(l.here(None), Some(Here::Open(_)));
+        at.is_none()
+            && (l.link.state == State::Linked || l.link.state == State::Removed && reopened())
+    };
     if locals.iter().zip(&at).any(lost) {
         // One of those passed over as known may be the lost one.
         remote.fetch(tz, |e| !e.taken).await?;
-        adopt(remote, locals, &mut at);
+        adopt(remote, locals, &seen, &mut at);
     }
+    follow_moved(remote, locals, &mut at, tz).await?;
     Ok(at)
 }
 
-fn adopt(remote: &mut Remote<'_>, locals: &[Local], at: &mut [Option<usize>]) {
+/// A second entry with the UID of a pair is a copy, or the pair's own, moved while the lists were
+/// read: then the one it was listed as is not there any more.
+async fn follow_moved(
+    remote: &mut Remote<'_>,
+    locals: &[Local],
+    at: &mut [Option<usize>],
+    tz: Tz,
+) -> Result<(), TodoError> {
+    let mut doubles = Vec::new();
+    for (n, e) in remote.entries.iter().enumerate().filter(|(_, e)| !e.taken) {
+        if let Content::Todo(todo, _) = &e.content
+            && let Some(i) = locals.iter().position(|l| l.link.uid == todo.uid)
+            && let Some(first) = at[i]
+        {
+            doubles.push((i, first, n));
+        }
+    }
+    let firsts: HashSet<String> = doubles
+        .iter()
+        .map(|&(_, first, _)| remote.entries[first].href.clone())
+        .collect();
+    if firsts.is_empty() {
+        return Ok(());
+    }
+    remote.fetch(tz, |e| firsts.contains(&e.href)).await?;
+    for (i, first, n) in doubles {
+        if at[i] == Some(first) && matches!(remote.entries[first].content, Content::Unanswered) {
+            at[i] = Some(n);
+            remote.entries[n].taken = true;
+        }
+    }
+    Ok(())
+}
+
+fn adopt(
+    remote: &mut Remote<'_>,
+    locals: &[Local],
+    seen: &HashMap<&str, &Seen>,
+    at: &mut [Option<usize>],
+) {
     let by_uid: HashMap<&str, usize> = locals
         .iter()
         .enumerate()
@@ -293,10 +355,17 @@ fn adopt(remote: &mut Remote<'_>, locals: &[Local], at: &mut [Option<usize>]) {
         let Some(&i) = by_uid.get(todo.uid.as_str()) else {
             continue;
         };
-        // What was removed here is not brought in again by a copy of its to-do.
-        let ours = locals[i].link.state != State::Removed
-            || (!todo.repeats
-                && matches!(locals[i].here(None), Some(Here::Open(_) | Here::Done(_))));
+        // The to-do of an ended pair was gone, so one that is there now came back. Not so a copy
+        // that was there all along, nor a finished one, which may stay when its note goes.
+        let copy = seen
+            .get(e.href.as_str())
+            .is_some_and(|s| s.why == Why::Twice);
+        let ours = match (locals[i].link.state, locals[i].here(None)) {
+            (State::Removed, _) if todo.repeats => false,
+            (State::Removed, Some(Here::Removed)) => !todo.side.done && !copy,
+            (State::Removed, Some(Here::Hidden)) => !copy,
+            _ => true,
+        };
         if at[i].is_none() && ours {
             at[i] = Some(n);
             e.taken = true;
@@ -353,7 +422,7 @@ impl Planner<'_> {
             (Some(n), _) => Place::At(n),
             (None, State::Aside) => return Ok(()),
             (None, State::New | State::Removed) => {
-                self.without_entry(local, here, &remote.missing);
+                self.without_entry(local, here, remote);
                 return Ok(());
             }
             // Nothing would follow from knowing where it went.
@@ -403,6 +472,12 @@ impl Planner<'_> {
             now.href.clone_from(&e.href);
             now.state = State::Linked;
         }
+        // There again after the pair ended: a person's act, whatever became of the reminder.
+        let gone = here == Here::Removed || local.moment.is_none();
+        let here = match link.state {
+            State::Removed if gone => Here::Removed,
+            _ => here,
+        };
         if let Some(pair) = self.judge(local.clone(), now, here, there, entry)
             && (changes(&pair.verdict) || !is_settled(&pair))
         {
@@ -423,14 +498,20 @@ impl Planner<'_> {
         let rules = PairRules {
             made_there: link.made_there && (local.is_own() || local.moment.is_none()),
         };
-        let mut verdict = merge(&link.base, &here, &there, rules);
+        let mut verdict = match &there {
+            There::Open(t) if here == Here::Removed && local.link.state == State::Removed => {
+                come_back(t, rules)
+            }
+            _ => merge(&link.base, &here, &there, rules),
+        };
         if let Verdict::Write { here, there, base } = &mut verdict {
             keep_series_dated(&local, here, there, base);
         }
         if verdict == Verdict::Same && there == There::Gone && local.moment.is_none() {
             verdict = Verdict::Forget;
         }
-        let unchanged_there = entry.as_ref().is_some_and(|e| e.ics.is_none());
+        let known = local.link.etag.as_ref();
+        let unchanged_there = entry.as_ref().is_some_and(|e| Some(&e.etag) == known);
         if unchanged_there && let Some(refused) = &link.refused {
             match &verdict {
                 Verdict::Write { here, there, base }
@@ -458,8 +539,12 @@ impl Planner<'_> {
     }
 
     /// A link with no to-do: one never known to be written, or one whose to-do was deleted.
-    fn without_entry(&mut self, local: &Local, here: Here, missing: &[String]) {
-        let link = &local.link;
+    fn without_entry(&mut self, local: &Local, here: Here, remote: &Remote<'_>) {
+        let (link, missing) = (&local.link, &remote.missing);
+        // It may have been written after all.
+        if link.state == State::New && remote.may_be_hidden(link) {
+            return;
+        }
         if let Here::Open(_) = here {
             let Some(side) = local.fresh(self.s.public_url) else {
                 return;
@@ -468,7 +553,12 @@ impl Planner<'_> {
             let list = Some(link.list.clone()).filter(|l| self.s.account.lists.contains(l));
             // A list that refused it is given up for the one chosen now.
             let list = list.filter(|_| link.refused.is_none());
-            return self.export(local.clone(), side, list, renews, missing);
+            let retry = link.state == State::New && link.refused.is_none();
+            return self.export(local.clone(), side, list, renews, retry, missing);
+        }
+        let unread = !remote.ticked.contains(&link.list) || missing.contains(&link.list);
+        if link.state == State::New && link.refused.is_none() && unread {
+            return;
         }
         // Finished or removed before it was ever written, or removed for good since.
         if link.state == State::New && here != Here::Hidden || !local.can_come_back() {
@@ -489,6 +579,7 @@ impl Planner<'_> {
         side: Side,
         list: Option<String>,
         renews: Option<String>,
+        retry: bool,
         missing: &[String],
     ) {
         let account = self.s.account;
@@ -516,6 +607,7 @@ impl Planner<'_> {
         self.steps.push(Step::ExportNew(Export {
             link,
             renews,
+            retry,
             local,
         }));
     }
@@ -567,6 +659,12 @@ impl Planner<'_> {
             let title = Some(todo.side.title.as_str());
             if todo.repeats {
                 self.note_seen(e, Why::Repeats, title);
+                continue;
+            }
+            // Its pair ended with it, and it may still be opened again.
+            let ended = |l: &Local| l.link.uid == todo.uid && l.link.state == State::Removed;
+            if todo.side.done && locals.iter().any(ended) {
+                self.note_seen(e, Why::Done, None);
                 continue;
             }
             let ours = own_uid(&todo.uid).map(|(id, _)| id);
@@ -715,8 +813,13 @@ fn is_settled(pair: &Pair) -> bool {
     match &pair.verdict {
         // Seen while engram hides the note: to be compared once it shows it again.
         Verdict::Same if entry.side != stored.base => true,
+        // Its ETag must not become the known one: the rule would be forgotten with it.
+        Verdict::Same if pair.repeats => true,
         Verdict::Same => {
-            stored.edited == 0 && pair.link == *stored && stored.etag.as_ref() == Some(&entry.etag)
+            // An edit of a hidden note is still to be compared.
+            (stored.edited == 0 || pair.here == Here::Hidden)
+                && pair.link == *stored
+                && stored.etag.as_ref() == Some(&entry.etag)
         }
         _ => false,
     }

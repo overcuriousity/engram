@@ -33,6 +33,8 @@ pub struct Plan {
     /// Ticked lists Nextcloud no longer has. What was in them is planned as deleted, and `apply`
     /// ends no pair while one is named here: the caller empties it on a person's word.
     pub missing_lists: Vec<String>,
+    /// The same, and still known once a person has said to go on.
+    known_missing: Vec<String>,
 }
 
 pub enum Step {
@@ -57,6 +59,8 @@ pub struct Export {
     link: Link,
     /// The UID it had, where it goes out again under another one.
     renews: Option<String>,
+    /// It may have been written before, in a pass that did not hear of it.
+    retry: bool,
     local: Local,
 }
 
@@ -83,8 +87,12 @@ struct Entry {
 }
 
 impl Pair {
-    pub fn finished(&self) -> bool {
-        self.link.base.done || self.local.is_done()
+    /// Whether what goes is finished, judged by the side it goes from.
+    pub fn loses_nothing(&self) -> bool {
+        match self.verdict {
+            Verdict::RemoveThere => self.there.as_ref().is_some_and(|e| e.side.done),
+            _ => self.local.is_done(),
+        }
     }
 
     /// What it is called in engram.
@@ -145,7 +153,7 @@ impl Plan {
     fn removed(&self, verdict: &Verdict) -> Vec<&str> {
         let going = self
             .pairs()
-            .filter(|p| p.verdict == *verdict && !p.finished());
+            .filter(|p| p.verdict == *verdict && !p.loses_nothing());
         going.map(Pair::title).collect()
     }
 }

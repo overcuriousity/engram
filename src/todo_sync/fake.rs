@@ -37,6 +37,8 @@ struct State {
     refused: BTreeMap<String, u16>,
     drop_answer: bool,
     before_write: Option<Hook>,
+    /// Requests still to come before the hook's.
+    before_request: Option<(usize, Hook)>,
     redirect: Option<String>,
     stray: Option<String>,
     extra: String,
@@ -301,6 +303,16 @@ impl FakeCalDav {
         self.state().before_write = Some(Box::new(move |fake| Box::pin(f(fake))));
     }
 
+    /// Runs `f` when the `n`th request from now has arrived, before it is looked at.
+    pub fn before_request<F, Fut>(&self, n: usize, f: F)
+    where
+        F: FnOnce(FakeCalDav) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let hook: Hook = Box::new(move |fake| Box::pin(f(fake)));
+        self.state().before_request = Some((n - 1, hook));
+    }
+
     /// Every request is answered with a redirect to the same path under `url`.
     pub fn redirect_to(&self, url: &str) {
         self.state().redirect = Some(url.into());
@@ -320,6 +332,19 @@ impl FakeCalDav {
             self.state().before_write.take()
         } else {
             None
+        };
+        if let Some(hook) = hook {
+            hook(self.clone()).await;
+        }
+        let hook = {
+            let mut state = self.state();
+            match state.before_request.take() {
+                Some((0, hook)) => Some(hook),
+                later => {
+                    state.before_request = later.map(|(n, hook)| (n - 1, hook));
+                    None
+                }
+            }
         };
         if let Some(hook) = hook {
             hook(self.clone()).await;
