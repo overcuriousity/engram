@@ -80,6 +80,27 @@ impl Series {
         })
     }
 
+    /// Whether `after` finds nothing because `COUNT` is used up or `UNTIL` has passed. A date the rule
+    /// does not name can have none after it either, and that ends nothing.
+    pub fn has_ended(&self, now: i64, tz: Tz) -> bool {
+        if let Some(left) = self.left {
+            let left = left.saturating_sub(1) as usize;
+            let passed = self.dates(tz).take(left).take_while(|&at| at <= now);
+            if passed.count() == left {
+                return true;
+            }
+        }
+        self.after(now, tz).is_none()
+            && ical::without_until(&self.rule).is_some_and(|rule| {
+                let endless = Series {
+                    rule,
+                    left: None,
+                    ..self.clone()
+                };
+                endless.after(now, tz).is_some()
+            })
+    }
+
     /// The series once its open date was moved to `due`; `tz` is the zone it is counted in.
     ///
     /// Where the rule names days ("every Tuesday"), the others stay: the moved date keeps the slot it

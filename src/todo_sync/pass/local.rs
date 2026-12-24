@@ -25,6 +25,8 @@ pub(super) struct Local {
     held: bool,
     /// The dates finished in engram, where the to-do repeats and its date is not the known one.
     pub finished: Vec<Finished>,
+    /// The next date is open, with a to-do of its own: the series waits until that is done.
+    pub is_next_linked: bool,
     /// The reader's zone, for a series that names none.
     pub home: Tz,
 }
@@ -85,9 +87,16 @@ impl Local {
             }
             _ => Vec::new(),
         };
+        let is_next_linked = match &moment {
+            Some(m) if link.series.is_some() && m.done_at.is_some() => {
+                core.store.is_next_linked(&link.account, &m.id).await?
+            }
+            _ => false,
+        };
         Ok(Local {
             link,
             moment,
+            is_next_linked,
             note,
             held,
             finished,
@@ -101,20 +110,20 @@ impl Local {
         let m = self.moment.as_ref()?;
         let date = m.slot.or(m.at);
         let row = known.row.as_ref().unwrap_or(&m.id);
+        let known_row = self.finished.iter().find(|f| f.id == *row);
+        // Several can be ticked between two passes, and the first be moved to before its date. Later
+        // rows have later ids.
+        let is_since = |f: &&Finished| {
+            f.date >= known.slot || known_row.is_some_and(|k| f.id >= k.id && (k.moved || f.moved))
+        };
+        let since: Vec<&Finished> = self.finished.iter().filter(is_since).collect();
         let ticked = || {
-            // The last one, as several can be ticked between two passes.
-            let dates = self.finished.iter().filter(|f| f.date >= known.slot);
-            let last = dates.max_by_key(|f| f.date);
-            let known_row = self.finished.iter().find(|f| f.id == *row);
+            let last = since.last().copied().or(known_row).or(self.finished.last());
             Stand::Ticked {
-                last: last.map_or(known.slot, |f| f.date),
-                at: last
-                    .or(known_row)
-                    .or(self.finished.last())
-                    .map_or(known.slot, |f| f.done_at),
+                at: last.map_or(known.slot, |f| f.done_at),
             }
         };
-        let is_known_done = self.finished.iter().any(|f| f.id == *row);
+        let is_known_done = known_row.is_some();
         let stand = if m.done_at.is_some() || (*row != m.id && is_known_done) {
             ticked()
         } else if *row == m.id || date == Some(known.slot) {
@@ -133,6 +142,7 @@ impl Local {
                 snoozed: m.postponed(),
                 rule: m.rule.clone(),
             }),
+            since: since.iter().map(|f| f.date).collect(),
             finished: self.finished.iter().map(|f| f.date).collect(),
         })
     }

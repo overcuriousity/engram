@@ -728,7 +728,7 @@ impl Planner<'_> {
         Some(pair(local, link, here, entry, verdict, Some(turn)))
     }
 
-    /// Where the series is to stand on both sides.
+    /// Where the series is to stand on both sides. `None` where that cannot be said: the pair waits.
     fn turn_of(&mut self, local: &Local, entry: &Entry) -> Option<Turn> {
         let link = &local.link;
         let theirs = Theirs {
@@ -764,7 +764,8 @@ impl Planner<'_> {
             is_new,
         };
         let now = self.core.clock.now();
-        Some(judge(&known, &ours, &theirs, now, self.tz))
+        judge(&known, &ours, &theirs, now, self.tz)
+            .filter(|t| t.act != Act::Arm || !local.is_next_linked)
     }
 
     /// A link with no to-do: one never known to be written, or one whose to-do was deleted.

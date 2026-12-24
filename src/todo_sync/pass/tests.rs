@@ -1,4 +1,5 @@
 mod series;
+mod series_races;
 
 use super::*;
 use crate::core::context::Clock;

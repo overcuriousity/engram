@@ -198,6 +198,11 @@ impl Applier<'_> {
             l.series.clone_from(&turn.series);
             l
         };
+        // A name that is not in the note's first line yet is told from an old one only by the old base.
+        let texts = match retitle {
+            true => stored.base.clone(),
+            false => without(&base, &here, &stored.base),
+        };
         if is_sent && !is_refused && is_owed_here {
             // Where engram's row is due as the entry is, both stand at the new date already. Else
             // the old one stays the known one, or engram's row would look moved.
@@ -211,12 +216,8 @@ impl Applier<'_> {
             } else {
                 link.clone()
             };
-            let old = &stored.base;
-            let texts = without(&base, &here, old);
-            // A name that is not in the note's first line yet is told from an old one only by the
-            // old base.
-            let texts = if retitle { old.clone() } else { texts };
-            (now.base.title, now.base.description) = (texts.title, texts.description);
+            (now.base.title, now.base.description) =
+                (texts.title.clone(), texts.description.clone());
             now.etag = None;
             if retitle {
                 store.save_todo_link(&now).await?;
@@ -224,29 +225,42 @@ impl Applier<'_> {
                 store.settle_todo_link(&now).await?;
                 link.edited = 0;
             }
-            if !local.is_unchanged(self.core).await? {
-                // Removed meanwhile, engram's own write must not look like a change from there. A
-                // tick there is none either: without the race, that had ended both.
-                let rule = |s: &Option<Series>| s.as_ref().map(|s| s.rule.clone());
-                let is_changed_there = here != Change::default()
-                    || entry.side.due != stored.base.due
-                    || (turn.rule.is_none() && rule(&turn.series) != rule(&stored.series));
-                let current = store.todo_link(&link.account, &link.uid).await?;
-                if let Some(current) = current
-                    && !is_changed_there
-                    && matches!(
-                        Local::read(self.core, current)
-                            .await?
-                            .here(self.s.public_url),
-                        Some(Here::Removed)
-                    )
-                {
-                    let mut now = settled(&link);
-                    now.etag = None;
-                    store.save_todo_link(&now).await?;
-                }
-                return Ok(Did::Wrote);
+        }
+        // Whatever was sent, a person may have acted meanwhile, and the next pass carries that.
+        if is_sent && !local.is_unchanged(self.core).await? {
+            if is_refused {
+                return Ok(Did::Refused);
             }
+            let rule = |s: &Option<Series>| s.as_ref().map(|s| s.rule.clone());
+            let is_moved_there = entry.side.due != stored.base.due
+                || (turn.rule.is_none() && rule(&turn.series) != rule(&stored.series));
+            let is_closed_there = (entry.side.done || entry.closed_early) && !stored.base.done;
+            let current = store.todo_link(&link.account, &link.uid).await?;
+            let current = Local::read(self.core, current.unwrap_or_else(|| link.clone())).await?;
+            // engram's own write must not look like a change from there, which a removal gives way
+            // to and which finishes a date put back.
+            let is_known = !is_owed_here
+                || match current.here(self.s.public_url) {
+                    // A tick there is no change either: without the race, that had ended both.
+                    Some(Here::Removed) => !is_moved_there && here == Change::default(),
+                    // One ticked since is counted from the old date.
+                    Some(Here::Open(_)) => {
+                        matches!(turn.act, Act::Keep | Act::TakeBack)
+                            && !is_moved_there
+                            && !is_closed_there
+                    }
+                    _ => false,
+                };
+            if is_known {
+                let mut now = settled(&link);
+                (now.base.title, now.base.description) = (texts.title, texts.description);
+                now.etag = None;
+                match retitle {
+                    true => store.save_todo_link(&now).await?,
+                    false => store.settle_todo_link(&now).await?,
+                }
+            }
+            return Ok(Did::Wrote);
         }
 
         if is_texted {
@@ -269,7 +283,8 @@ impl Applier<'_> {
             match self.act(local, &turn).await? {
                 Some(row) => row,
                 // Not as it was read any more: the next pass sees what it is now.
-                None => return Ok(Did::Wrote),
+                None if is_sent || is_texted => return Ok(Did::Wrote),
+                None => return Ok(Did::Nothing),
             }
         };
 
@@ -338,7 +353,7 @@ impl Applier<'_> {
                 match core.complete_series(&m.id, next, rule).await? {
                     _ if turn.over => m.id.clone(),
                     Completed::Open(id) => {
-                        self.place(&id, turn, false).await?;
+                        self.place_armed(&id, turn).await?;
                         id
                     }
                     Completed::Last | Completed::Before => return Ok(None),
@@ -349,7 +364,7 @@ impl Applier<'_> {
                 let Some(id) = core.arm_series(&m.id, slot, rule).await? else {
                     return Ok(None);
                 };
-                self.place(&id, turn, false).await?;
+                self.place_armed(&id, turn).await?;
                 id
             }
             Act::Reopen => {
@@ -358,14 +373,14 @@ impl Applier<'_> {
                 m.id.clone()
             }
             Act::TakeBack => {
-                let Some(last) = local.last_finished() else {
+                let last = local.last_finished();
+                let others = local.finished.iter().rev().map(|f| f.id.as_str());
+                let finished: Vec<&str> = last.into_iter().chain(others).collect();
+                let Some(last) = core.store.take_armed_back(&m.id, &finished).await? else {
                     return Ok(None);
                 };
-                if !core.store.take_armed_back(&m.id, last).await? {
-                    return Ok(None);
-                }
                 core.store.rearm_remind().await?;
-                last.to_owned()
+                last
             }
         };
         Ok(Some(row))
@@ -389,6 +404,16 @@ impl Applier<'_> {
             self.place(&m.id, &own, true).await?;
         }
         Ok(stays())
+    }
+
+    /// `place` for the next date. A row that was there before and that a person moved or put off stays
+    /// as it is, and the next pass takes that to the entry.
+    async fn place_armed(&self, id: &str, turn: &Turn) -> Result<(), TodoError> {
+        let m = self.core.store.moment(id).await?;
+        if m.is_some_and(|m| m.moved_at.is_some() || m.snoozed_until.is_some()) {
+            return Ok(());
+        }
+        self.place(id, turn, false).await
     }
 
     /// Puts an open reminder where the series stands, unless it is there.

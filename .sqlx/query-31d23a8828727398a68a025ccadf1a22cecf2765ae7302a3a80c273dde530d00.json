@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT o.id AS \"id!\" FROM moments o JOIN moments d ON d.series_id = o.series_id\n                WHERE d.id = ?1 AND o.kind = 'due' AND o.done_at IS NULL\n                  AND COALESCE(o.slot, o.moved_from, o.at) > COALESCE(d.slot, d.at)\n                  AND COALESCE(o.slot, o.moved_from, o.at) <= ?2\n                  AND NOT EXISTS (SELECT 1 FROM todo_links l WHERE l.moment_id = o.id)\n                ORDER BY COALESCE(o.slot, o.moved_from, o.at) DESC, o.id LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "moments",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "31d23a8828727398a68a025ccadf1a22cecf2765ae7302a3a80c273dde530d00"
+}

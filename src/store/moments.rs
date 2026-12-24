@@ -128,6 +128,8 @@ pub struct Finished {
     pub id: String,
     pub date: i64,
     pub done_at: i64,
+    /// The date is the one a person gave it, not the rule's.
+    pub moved: bool,
 }
 
 /// See `Store::place_in_series`.
@@ -854,7 +856,8 @@ async fn has_later_in_series(conn: &mut sqlx::SqliteConnection, id: &str) -> Res
 
 /// `delete_armed_occurrence` within the row's own series. First the row at `reckoned`, even if it
 /// was moved there, unless one written before it was finished since: that one armed it. Else the
-/// row written next, whatever date it was given, if nobody touched it and this one was done.
+/// row written next, whatever date it was given, if nobody touched it and this one was done. Where
+/// the to-do repeats on a server too, a notification does not spare it: there is one open date there.
 async fn delete_armed_successor(
     conn: &mut sqlx::SqliteConnection,
     id: &str,
@@ -865,7 +868,10 @@ async fn delete_armed_successor(
             WHERE d.id = ?1 AND n.kind = 'due' AND n.at = ?2 AND n.rule = d.rule
               AND n.artifact_id = d.artifact_id AND n.label IS d.label
               AND n.source = 'armed' AND n.done_at IS NULL
-              AND n.notified_at IS NULL AND n.snoozed_until IS NULL
+              AND (n.notified_at IS NULL OR EXISTS (SELECT 1 FROM todo_links l JOIN moments r ON r.id = l.moment_id
+                                 WHERE r.series_id = d.series_id AND l.series IS NOT NULL
+                                   AND l.dropped IS NULL))
+              AND n.snoozed_until IS NULL
               AND (n.created_at, n.id) > (d.created_at, d.id)
               AND NOT EXISTS
                   (SELECT 1 FROM moments b
@@ -889,7 +895,11 @@ async fn delete_armed_successor(
                   AND artifact_id = (SELECT artifact_id FROM moments WHERE id = ?1)
                   AND label IS (SELECT label FROM moments WHERE id = ?1)
                   AND source = 'armed' AND done_at IS NULL AND moved_at IS NULL
-                  AND notified_at IS NULL AND snoozed_until IS NULL"#,
+                  AND snoozed_until IS NULL
+                  AND (notified_at IS NULL
+                       OR EXISTS (SELECT 1 FROM todo_links l JOIN moments r ON r.id = l.moment_id
+                                   WHERE r.series_id = moments.series_id
+                                     AND l.series IS NOT NULL AND l.dropped IS NULL))"#,
             id
         )
         .fetch_optional(&mut *conn)
@@ -923,6 +933,26 @@ async fn claim_on(conn: &mut sqlx::SqliteConnection, id: &str, at: i64) -> Resul
     .await?
     .rows_affected()
         > 0)
+}
+
+/// `account` as in `todo_links`; `None` for any.
+async fn next_linked_on(
+    conn: &mut sqlx::SqliteConnection,
+    id: &str,
+    account: Option<&str>,
+) -> Result<bool> {
+    let n: i64 = sqlx::query_scalar!(
+        "SELECT COUNT(*) FROM moments o JOIN moments d ON d.series_id = o.series_id
+           JOIN todo_links l ON l.moment_id = o.id
+          WHERE d.id = ?1 AND o.kind = 'due' AND o.done_at IS NULL
+            AND COALESCE(o.slot, o.moved_from, o.at) > COALESCE(d.slot, d.at)
+            AND l.account = COALESCE(?2, l.account)",
+        id,
+        account
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(n > 0)
 }
 
 /// `next` as the successor of `id`, in its series and under its label.
@@ -1155,7 +1185,20 @@ impl Store {
             )
             .fetch_one(&mut *tx)
             .await?;
-            if parked == 0 {
+            // A to-do that repeats on a server has one open date there, so one that was put back
+            // beside a later one arms no third.
+            let later: i64 = sqlx::query_scalar!(
+                "SELECT COUNT(*) FROM moments d JOIN moments o ON o.series_id = d.series_id
+                  WHERE d.id = ? AND o.kind = 'due' AND o.done_at IS NULL
+                    AND COALESCE(o.slot, o.at) > COALESCE(d.slot, d.at)
+                    AND EXISTS (SELECT 1 FROM todo_links l JOIN moments r ON r.id = l.moment_id
+                                 WHERE r.series_id = d.series_id AND l.series IS NOT NULL
+                                   AND l.dropped IS NULL)",
+                id
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            if parked == 0 && later == 0 {
                 arm_on(&mut tx, id, n).await?;
             }
         }
@@ -1336,7 +1379,8 @@ impl Store {
     pub async fn finished_dates(&self, a: &str, b: &str) -> Result<Vec<Finished>> {
         Ok(sqlx::query_as!(
             Finished,
-            r#"SELECT id AS "id!", COALESCE(slot, at) AS "date!: i64", done_at AS "done_at!"
+            r#"SELECT id AS "id!", COALESCE(slot, at) AS "date!: i64", done_at AS "done_at!",
+                      (moved_at IS NOT NULL AND slot IS NULL) AS "moved!: bool"
                  FROM moments
                 WHERE kind = 'due' AND done_at IS NOT NULL AND at IS NOT NULL
                   AND series_id IN (SELECT series_id FROM moments WHERE id IN (?1, ?2))
@@ -1376,21 +1420,42 @@ impl Store {
         Ok(())
     }
 
+    /// Whether a later row of the series is open and has a to-do of its own: one put back beside it
+    /// sent it out alone. A moment has one link, so the series cannot stand there before that is done.
+    pub async fn is_next_linked(&self, account: &str, id: &str) -> Result<bool> {
+        next_linked_on(&mut *self.pool.acquire().await?, id, Some(account)).await
+    }
+
     /// `next` after a row that is done already, where its completion armed nothing. `None`, and
-    /// nothing written, where the row is open again or the series has an open one.
+    /// nothing written, where the row is open again. An open row that stands for that date, or for
+    /// one the server leaves out before it, is taken over as it is. Also `None` where such a row, or
+    /// a later one, has a to-do of its own: see `is_next_linked`.
     pub async fn arm_after(&self, id: &str, next: &NewMoment) -> Result<Option<String>> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let free: i64 = sqlx::query_scalar!(
-            "SELECT COUNT(*) FROM moments d
-              WHERE d.id = ?1 AND d.done_at IS NOT NULL
-                AND NOT EXISTS (SELECT 1 FROM moments o
-                                 WHERE o.series_id = d.series_id AND o.kind = 'due'
-                                   AND o.done_at IS NULL)",
-            id
+        if moment_on(&mut tx, id)
+            .await?
+            .is_none_or(|m| m.done_at.is_none())
+        {
+            return Ok(None);
+        }
+        // By the date it was armed for, wherever a person has moved it since.
+        let there: Option<String> = sqlx::query_scalar!(
+            r#"SELECT o.id AS "id!" FROM moments o JOIN moments d ON d.series_id = o.series_id
+                WHERE d.id = ?1 AND o.kind = 'due' AND o.done_at IS NULL
+                  AND COALESCE(o.slot, o.moved_from, o.at) > COALESCE(d.slot, d.at)
+                  AND COALESCE(o.slot, o.moved_from, o.at) <= ?2
+                  AND NOT EXISTS (SELECT 1 FROM todo_links l WHERE l.moment_id = o.id)
+                ORDER BY COALESCE(o.slot, o.moved_from, o.at) DESC, o.id LIMIT 1"#,
+            id,
+            next.at
         )
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
-        if free == 0 {
+        if there.is_some() {
+            tx.commit().await?;
+            return Ok(there);
+        }
+        if next_linked_on(&mut tx, id, None).await? {
             return Ok(None);
         }
         let armed = arm_on(&mut tx, id, next).await?;
@@ -1399,29 +1464,46 @@ impl Store {
     }
 
     /// The date engram armed after the last one of a series: engram counts neither `COUNT` nor
-    /// what the server leaves out. Links go back to `last`. False, and nothing done, where
-    /// somebody touched it.
-    pub async fn take_armed_back(&self, id: &str, last: &str) -> Result<bool> {
+    /// what the server leaves out. Links go back to the first of `finished` that has none of its own,
+    /// which is returned. `None`, and nothing done, where there is none or somebody touched the row.
+    pub async fn take_armed_back(&self, id: &str, finished: &[&str]) -> Result<Option<String>> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut last = None;
+        for &f in finished {
+            let is_free: i64 = sqlx::query_scalar!(
+                "SELECT COUNT(*) FROM moments m
+                  WHERE m.id = ?1
+                    AND NOT EXISTS (SELECT 1 FROM todo_links l
+                                      JOIN todo_links own ON own.account = l.account
+                                     WHERE l.moment_id = ?2 AND own.moment_id = ?1)",
+                f,
+                id
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            if is_free > 0 {
+                last = Some(f);
+                break;
+            }
+        }
+        let Some(last) = last else {
+            return Ok(None);
+        };
         let gone = sqlx::query!(
             "DELETE FROM moments
               WHERE id = ?1 AND source = 'armed' AND done_at IS NULL AND moved_at IS NULL
-                AND snoozed_until IS NULL
-                AND EXISTS (SELECT 1 FROM moments WHERE id = ?2)
-                AND NOT EXISTS (SELECT 1 FROM todo_links l
-                                  JOIN todo_links own ON own.account = l.account
-                                 WHERE l.moment_id = ?1 AND own.moment_id = ?2)",
-            id,
-            last
+                AND snoozed_until IS NULL",
+            id
         )
         .execute(&mut *tx)
         .await?
         .rows_affected();
-        if gone > 0 {
-            take_back_armed(&mut tx, id, last).await?;
+        if gone == 0 {
+            return Ok(None);
         }
+        take_back_armed(&mut tx, id, last).await?;
         tx.commit().await?;
-        Ok(gone > 0)
+        Ok(Some(last.to_owned()))
     }
 
     /// Returns whether a row was put aside. `notified_at` is kept: the snooze's end re-notifies

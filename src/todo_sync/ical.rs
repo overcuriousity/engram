@@ -789,6 +789,11 @@ pub fn without_count(rule: &str) -> (String, Option<u32>) {
     (with_part(rule, "COUNT", None), count)
 }
 
+/// The rule without `UNTIL`; `None` where it has none.
+pub(super) fn without_until(rule: &str) -> Option<String> {
+    part(rule, "UNTIL").map(|_| with_part(rule, "UNTIL", None))
+}
+
 /// Whether two rules in engram's subset say the same, however they are written.
 pub fn is_same_rule(a: &str, b: &str) -> bool {
     let parts = |rule: &str| {

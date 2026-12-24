@@ -7,10 +7,10 @@ use super::*;
 use crate::todo_sync::Series;
 use crate::todo_sync::ical::Todo;
 
-const BERLIN: Tz = Tz::Europe__Berlin;
+pub(super) const BERLIN: Tz = Tz::Europe__Berlin;
 
 /// Tuesdays from 2026-09-29 on, across the change of the clocks on 25 October.
-const PLANTS: &[&str] = &[
+pub(super) const PLANTS: &[&str] = &[
     "SUMMARY:Water the plants",
     "DESCRIPTION:The fern first",
     "LOCATION:Balcony",
@@ -20,12 +20,12 @@ const PLANTS: &[&str] = &[
 ];
 
 /// The `n`th of those dues, from 0.
-fn week(n: i64) -> i64 {
+pub(super) fn week(n: i64) -> i64 {
     at("2026-09-29T09:00:00", n * 7)
 }
 
 /// That time in Berlin, so many days later.
-fn at(local: &str, days: i64) -> i64 {
+pub(super) fn at(local: &str, days: i64) -> i64 {
     let local: chrono::NaiveDateTime = local.parse().unwrap();
     let local = local + chrono::Duration::days(days);
     local.and_local_timezone(BERLIN).unwrap().timestamp()
@@ -33,7 +33,7 @@ fn at(local: &str, days: i64) -> i64 {
 
 /// Ways the date that is open gets ticked.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum App {
+pub(super) enum App {
     Engram,
     /// Moves the entry to its next date.
     Mover,
@@ -46,7 +46,7 @@ enum App {
 }
 
 impl World {
-    async fn series(lines: &[&str]) -> World {
+    pub(super) async fn series(lines: &[&str]) -> World {
         let w = world().await;
         w.put("s1", lines);
         assert_eq!(w.pass().await.written, 1);
@@ -54,20 +54,20 @@ impl World {
         w
     }
 
-    fn ics(&self) -> String {
+    pub(super) fn ics(&self) -> String {
         self.nc.get("tasks", "s1").unwrap()
     }
 
-    fn todo(&self) -> Todo {
+    pub(super) fn todo(&self) -> Todo {
         ical::read(&self.ics(), BERLIN).unwrap()
     }
 
-    fn set(&self, ics: &str) {
+    pub(super) fn set(&self, ics: &str) {
         self.nc.put("tasks", "s1", ics);
     }
 
     /// The open reminders on the to-do's note.
-    async fn standing(&self) -> Moment {
+    pub(super) async fn standing(&self) -> Moment {
         let open = self.open().await;
         assert_eq!(open.len(), 1, "{open:?}");
         let aid = self.link().await.artifact_id;
@@ -75,13 +75,13 @@ impl World {
         m.unwrap()
     }
 
-    async fn finished(&self) -> usize {
+    pub(super) async fn finished(&self) -> usize {
         let l = self.link().await;
         let dates = self.core.store.finished_dates(&l.moment_id, &l.moment_id);
         dates.await.unwrap().len()
     }
 
-    async fn tick(&self, by: App) {
+    pub(super) async fn tick(&self, by: App) {
         let (ics, todo) = (self.ics(), self.todo());
         match by {
             App::Engram => {

@@ -19,9 +19,8 @@ pub(super) struct Known<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Stand {
     Open,
-    /// Finished, and `last` is the last date that is, since `at`.
+    /// Finished, the last one at `at`.
     Ticked {
-        last: i64,
         at: i64,
     },
     /// Not known any more: a date before it was opened again.
@@ -44,6 +43,8 @@ pub(super) struct Row {
 pub(super) struct Ours {
     pub stand: Stand,
     pub open: Option<Row>,
+    /// The dates finished since the link was last alike, in order, each where a person moved it to.
+    pub since: Vec<i64>,
     /// Every date finished in engram.
     pub finished: Vec<i64>,
 }
@@ -202,6 +203,21 @@ fn place(known: &Known, theirs: &Theirs, due: Option<i64>, tz: Tz) -> (Moved, Se
     (Moved::Elsewhere, stands(moved.slot, kept(moved.left)))
 }
 
+/// The series at the last date finished in engram since. One that was moved first goes on from there
+/// as `moved_to` says, the same as where a pass had seen the move.
+fn walked(known: &Series, since: &[i64], zone: Tz) -> Series {
+    since
+        .iter()
+        .fold(known.clone(), |s, &date| match s.steps_to(date, zone) {
+            Some(n) => Series {
+                slot: date,
+                left: s.left.map(|left| left.saturating_sub(n).max(1)),
+                ..s
+            },
+            None => s.moved_to(date, zone),
+        })
+}
+
 /// Where the series stands by engram's open reminder, and its due. `known` is where it stood when
 /// it was due at `base_due`. `None`: the last date is done.
 pub(super) fn ours_at(
@@ -226,19 +242,14 @@ pub(super) fn ours_at(
             };
             Some((s, r.due))
         }
-        Stand::Ticked { last, at } => {
-            let passed = known.steps_to(last, zone).unwrap_or(0);
-            let done = Series {
-                slot: last,
-                left: known.left.map(|n| n.saturating_sub(passed).max(1)),
-                ..known.clone()
-            };
+        Stand::Ticked { at } => {
+            let done = walked(known, &ours.since, zone);
             let next = done.after(at, zone);
             match open {
                 // engram armed it by a reckoning that knows less, and a person has moved it since.
                 Some(r) if r.moved || r.snoozed => {
                     let s = next.unwrap_or_else(|| Series {
-                        slot: r.date.or(r.due).unwrap_or(last),
+                        slot: r.date.or(r.due).unwrap_or(done.slot),
                         left: done.left.map(|_| 1),
                         ..done
                     });
@@ -265,15 +276,25 @@ pub(super) fn ours_at(
 fn last_at(known: &Series, seen: &Series, ours: &Ours, act: Act, tz: Tz) -> Series {
     let zone = ical::zone_of(known, tz);
     let open = ours.open.as_ref().and_then(|r| r.date.or(r.due));
-    let slot = match (ours.stand, act) {
-        (Stand::Ticked { last, .. }, Act::Complete) => open.unwrap_or(last),
-        (Stand::Ticked { last, .. }, _) => last,
-        _ => open.unwrap_or(known.slot),
+    let last = match (ours.stand, act) {
+        (Stand::Ticked { .. }, Act::Complete) => {
+            let since: Vec<i64> = ours.since.iter().copied().chain(open).collect();
+            walked(known, &since, zone)
+        }
+        (Stand::Ticked { .. }, _) => walked(known, &ours.since, zone),
+        _ => {
+            let slot = open.unwrap_or(known.slot);
+            let passed = known.steps_to(slot, zone).unwrap_or(0);
+            Series {
+                slot,
+                left: known.left.map(|n| n.saturating_sub(passed).max(1)),
+                ..known.clone()
+            }
+        }
     };
-    let passed = known.steps_to(slot, zone).unwrap_or(0);
     Series {
-        slot,
-        left: known.left.map(|n| n.saturating_sub(passed).max(1)),
+        slot: last.slot,
+        left: last.left,
         ..seen.clone()
     }
 }
@@ -286,7 +307,38 @@ fn restated(known: &Known, ours: &Ours) -> Option<Option<String>> {
     (!row.rule.as_ref().is_some_and(is_same)).then(|| row.rule.clone())
 }
 
-pub(super) fn judge(known: &Known, ours: &Ours, theirs: &Theirs, now: i64, tz: Tz) -> Turn {
+/// The date after the one that was moved there and is done here, and where it was looked for from.
+/// Dates engram finished early are not given again; the move may have taken them along.
+fn after_moved(
+    known: &Series,
+    seen: &Series,
+    ours: &Ours,
+    at: i64,
+    zone: Tz,
+) -> (Series, Option<Series>) {
+    let next = known.after(known.slot, zone);
+    let ticked = ours
+        .since
+        .last()
+        .filter(|_| next.is_none_or(|n| seen.slot < n.slot));
+    let ticked = ticked
+        .and_then(|&last| known.steps_to(last, zone))
+        .unwrap_or(0);
+    let is_done = |s: &Series| {
+        ours.finished.contains(&s.slot) || seen.steps_to(s.slot, zone).is_some_and(|n| n <= ticked)
+    };
+    let mut from = seen.clone();
+    let mut next = from.after(at, zone);
+    while let Some(done) = next.take_if(|s| is_done(s)) {
+        next = done.after(done.slot, zone);
+        from = done;
+    }
+    (from, next)
+}
+
+/// `None`: there is no next date although the rule has not ended, so nothing is known, and nothing
+/// is done.
+pub(super) fn judge(known: &Known, ours: &Ours, theirs: &Theirs, now: i64, tz: Tz) -> Option<Turn> {
     let (side, base) = (theirs.side, known.base);
     let is_lost = theirs.series.is_none() && (theirs.drops_rules || side.done);
     // The BOOX calendar may drop a due it was not given as one.
@@ -336,7 +388,7 @@ pub(super) fn judge(known: &Known, ours: &Ours, theirs: &Theirs, now: i64, tz: T
             t.due = row.due;
             t.all_day = false;
         }
-        return t;
+        return Some(t);
     }
 
     // Every date was done when both were last alike.
@@ -347,9 +399,10 @@ pub(super) fn judge(known: &Known, ours: &Ours, theirs: &Theirs, now: i64, tz: T
             if is_open {
                 t.act = Act::Keep;
             }
-            return t;
+            return Some(t);
         }
-        return match ours_at(known.series, base.due, ours, tz).filter(|_| is_open) {
+        let mine = ours_at(known.series, base.due, ours, tz).filter(|_| is_open);
+        return Some(match mine {
             Some((at, due)) => turn(Act::Keep, Ask::Advance, at, due, false),
             None => {
                 let at = Series {
@@ -361,14 +414,19 @@ pub(super) fn judge(known: &Known, ours: &Ours, theirs: &Theirs, now: i64, tz: T
                 let act = if is_open { Act::TakeBack } else { Act::Keep };
                 turn(act, Ask::Nothing, at, side.due, true)
             }
-        };
+        });
     }
 
+    let zone = ical::zone_of(&seen, tz);
+    let from = match moved {
+        Moved::Same => &seen,
+        _ => known.series,
+    };
+    let has_ended = match ours.stand {
+        Stand::Ticked { at } => walked(from, &ours.since, zone).has_ended(at, zone),
+        _ => false,
+    };
     let mine = {
-        let from = match moved {
-            Moved::Same => &seen,
-            _ => known.series,
-        };
         let mut mine = ours_at(from, base.due, ours, tz);
         if let (Some((at, _)), Some(Some(rule)), Some(row)) = (&mut mine, &rule, &ours.open) {
             // Given anew with its date, the rule counts from there.
@@ -388,25 +446,25 @@ pub(super) fn judge(known: &Known, ours: &Ours, theirs: &Theirs, now: i64, tz: T
         Some(_) => Act::Complete,
     };
     let is_finished_here = |date| ours.finished.contains(&date);
-    let to_mine = |mine: Option<(Series, Option<i64>)>| match mine {
+    let to_mine = |mine: Option<(Series, Option<i64>)>, has_ended: bool| match mine {
         Some((at, due)) => {
             let act = if is_open { Act::Keep } else { Act::Arm };
-            turn(act, Ask::Advance, at, due, false)
+            Some(turn(act, Ask::Advance, at, due, false))
         }
-        None => {
+        None if has_ended => {
             let act = if is_open { Act::TakeBack } else { Act::Keep };
-            turn(act, Ask::Finish, seen.clone(), due, true)
+            Some(turn(act, Ask::Finish, seen.clone(), due, true))
         }
+        None => None,
     };
 
-    let zone = ical::zone_of(&seen, tz);
     let mut t = if side.done && theirs.series.is_some() {
         turn(last(seen.slot), Ask::Nothing, seen.clone(), due, true)
     } else if theirs.closed_early || side.done {
         // One date is done there: the one it stands at.
         let is_ahead = ours.open.as_ref().is_some_and(|r| r.date > Some(seen.slot));
         if is_ticked && (moved != Moved::Later || is_finished_here(seen.slot) || is_ahead) {
-            to_mine(mine)
+            to_mine(mine, has_ended)?
         } else {
             match seen.after(now, zone).filter(|_| !is_off) {
                 Some(next) => {
@@ -414,6 +472,7 @@ pub(super) fn judge(known: &Known, ours: &Ours, theirs: &Theirs, now: i64, tz: T
                     turn(arm, Ask::Advance, next, due, false)
                 }
                 None if is_off => turn(last(seen.slot), Ask::Nothing, seen.clone(), due, true),
+                None if !seen.has_ended(now, zone) => return None,
                 None => turn(last(seen.slot), Ask::Finish, seen.clone(), due, true),
             }
         }
@@ -439,16 +498,20 @@ pub(super) fn judge(known: &Known, ours: &Ours, theirs: &Theirs, now: i64, tz: T
                 },
                 None => turn(Act::Keep, Ask::Nothing, seen.clone(), due, false),
             },
-            (Moved::Same, _) => to_mine(mine),
+            (Moved::Same, _) => to_mine(mine, has_ended)?,
             (Moved::Later, Stand::Ticked { .. })
                 if is_finished_here(seen.slot) || (is_put_off && due == Some(seen.slot)) =>
             {
-                to_mine(mine)
+                to_mine(mine, has_ended)?
             }
             // The date that was moved there is done here.
-            (Moved::Elsewhere, Stand::Ticked { at, .. }) => match mine {
-                Some(mine) if is_put_off => to_mine(Some(mine)),
-                _ => to_mine(seen.after(at, zone).map(|s| (s.clone(), Some(s.slot)))),
+            (Moved::Elsewhere, Stand::Ticked { at }) => match mine {
+                Some(mine) if is_put_off => to_mine(Some(mine), false)?,
+                _ => {
+                    let (from, next) = after_moved(known.series, &seen, ours, at, zone);
+                    let has_ended = from.has_ended(at.max(from.slot), zone);
+                    to_mine(next.map(|s| (s.clone(), Some(s.slot))), has_ended)?
+                }
             },
             (Moved::Later, Stand::Open | Stand::Reopened) | (Moved::Elsewhere, Stand::Reopened)
                 if !is_off =>
@@ -481,7 +544,7 @@ pub(super) fn judge(known: &Known, ours: &Ours, theirs: &Theirs, now: i64, tz: T
         // An entry that has no rule any more needs none taken away.
         t.rule = Some(new).filter(|new| new.is_some() || !is_lost || t.ask == Ask::Advance);
     }
-    t
+    Some(t)
 }
 
 #[cfg(test)]
@@ -539,6 +602,7 @@ mod tests {
         Ours {
             stand: Stand::Open,
             open: Some(row(D1)),
+            since: vec![],
             finished: vec![],
         }
     }
@@ -546,11 +610,9 @@ mod tests {
     /// Finished on these dates, the last one at NOW, and what engram armed.
     fn ticked(finished: &[i64], next: Option<i64>) -> Ours {
         Ours {
-            stand: Stand::Ticked {
-                last: *finished.last().unwrap(),
-                at: NOW,
-            },
+            stand: Stand::Ticked { at: NOW },
             open: next.map(row),
+            since: finished.to_vec(),
             finished: finished.to_vec(),
         }
     }
@@ -586,7 +648,38 @@ mod tests {
             base,
             is_new: false,
         };
-        judge(&known, ours, &theirs, NOW, BERLIN)
+        judge(&known, ours, &theirs, NOW, BERLIN).expect("something known")
+    }
+
+    /// Every seventh day narrowed to Tuesdays has none after a Wednesday, and has not ended.
+    #[test]
+    fn a_date_the_rule_does_not_name_ends_nothing() {
+        let never = |slot| series("FREQ=DAILY;INTERVAL=7;BYDAY=TU", slot, Some(9));
+        assert!(never(D2).after(NOW, BERLIN).is_none());
+        assert!(!never(D2).has_ended(NOW, BERLIN));
+        let known = never(D2);
+        let base = side(D2, false);
+        for (ours, closed_early) in [(ticked(&[D2], None), false), (open(), true)] {
+            let known = Known {
+                series: &known,
+                base: &base,
+                is_new: false,
+            };
+            let theirs = Theirs {
+                side: &base,
+                series: Some(known.series),
+                closed_early,
+                drops_rules: false,
+            };
+            assert_eq!(judge(&known, &ours, &theirs, NOW, BERLIN), None);
+        }
+        // COUNT used up, by dates missed too, and UNTIL.
+        assert!(series("FREQ=DAILY", D1, Some(1)).has_ended(D1 - DAY, BERLIN));
+        assert!(series("FREQ=DAILY", D1, Some(2)).has_ended(D2, BERLIN));
+        assert!(!series("FREQ=DAILY", D1, Some(3)).has_ended(D2, BERLIN));
+        assert!(!series("FREQ=DAILY", D1, None).has_ended(D4, BERLIN));
+        let until = series("FREQ=DAILY;UNTIL=20260902T220000Z", D1, None);
+        assert!(until.has_ended(D2, BERLIN) && !until.has_ended(D1, BERLIN));
     }
 
     /// The table of the design: where both stand afterwards, and what it takes.
@@ -606,6 +699,7 @@ mod tests {
         let reopened = Ours {
             stand: Stand::Reopened,
             open: Some(row(D1 - DAY)),
+            since: vec![],
             finished: vec![],
         };
         for (case, ours, entry, act, ask, due, slot, left) in [
@@ -845,6 +939,39 @@ mod tests {
     }
 
     #[test]
+    fn a_date_moved_there_gives_none_again_that_is_done_here() {
+        // 2026-09-01 is a Tuesday: D1 to D4 are its days, by the day and by the hour.
+        for (rule, to, next) in [
+            ("FREQ=DAILY", D1 + HOUR, D4 + HOUR),
+            ("FREQ=DAILY;BYDAY=TU,WE,TH,FR", D1 + HOUR, D4),
+            ("FREQ=DAILY;BYDAY=TU,WE,TH,FR", D2 + HOUR, D4),
+        ] {
+            let known = series(rule, D1, None);
+            let ours = ticked(&[D1, D2, D3], Some(D4));
+            let mut now = series(rule, to, None);
+            now.row = None;
+            let base = side(D1, false);
+            let known = Known {
+                series: &known,
+                base: &base,
+                is_new: false,
+            };
+            let theirs = Theirs {
+                side: &side(to, false),
+                series: Some(&now),
+                closed_early: false,
+                drops_rules: false,
+            };
+            let t = judge(&known, &ours, &theirs, NOW, BERLIN).unwrap();
+            assert_eq!(
+                (t.act, t.ask, t.due),
+                (Act::Keep, Ask::Advance, Some(next)),
+                "{rule} {to}"
+            );
+        }
+    }
+
+    #[test]
     fn the_last_date_ends_it() {
         let one = series("FREQ=DAILY", D1, Some(1));
         for (case, ours, entry, act, ask) in [
@@ -981,7 +1108,7 @@ mod tests {
                 closed_early: false,
                 drops_rules: false,
             };
-            super::judge(&known, ours, &theirs, NOW, BERLIN)
+            super::judge(&known, ours, &theirs, NOW, BERLIN).unwrap()
         };
         let there = judge(&open(), &new);
         assert_eq!(
