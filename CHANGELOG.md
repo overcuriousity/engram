@@ -5,6 +5,8 @@ Versions are CalVer (`YYYY.MMDD.N`); the release workflow turns `[Unreleased]` i
 
 ## [Unreleased]
 
+## [2026.1224.1] - 2026-12-24
+
 ### Added
 - Repeating to-dos on the CalDAV server sync too, both ways: each becomes one repeating reminder. Ticking a date, in engram or in any app, moves the to-do on to the next one, so the server keeps no list of ticked dates; deleting it ends the series. The BOOX calendar drops the rule when it ticks a date, and engram puts it back. An account that is already connected lists the repeating to-dos under Settings → CalDAV reminders and brings them in after **Start**; everything else keeps syncing meanwhile. To-dos that repeat in a way engram cannot follow, such as hourly, stay untouched and are named there. [docs/api.md](docs/api.md#caldav-reminders)
 
