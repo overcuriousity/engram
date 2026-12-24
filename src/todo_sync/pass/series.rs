@@ -253,7 +253,14 @@ impl Applier<'_> {
                     Some(Here::Removed) => !is_moved_there && here == Change::default(),
                     // One ticked since is counted from the old date.
                     Some(Here::Open(_)) => {
+                        // Put back, or the one armed after the last date, moved: that is a date now.
+                        let is_undone = current.moment.as_ref().is_some_and(|m| {
+                            local.finished.iter().any(|f| f.id == m.id)
+                                || (turn.act == Act::TakeBack
+                                    && (m.moved_at.is_some() || m.snoozed_until.is_some()))
+                        });
                         matches!(turn.act, Act::Keep | Act::TakeBack)
+                            && is_undone
                             && !is_moved_there
                             && !is_closed_there
                     }

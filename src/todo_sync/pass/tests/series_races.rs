@@ -423,3 +423,44 @@ async fn a_rule_from_before_the_series_is_not_sent() {
         assert_eq!(now.at, Some(AT + HOUR + DAY), "{own:?}");
     }
 }
+
+/// The next date is one the entry leaves out, so engram's row has yet to be moved on.
+#[tokio::test]
+async fn an_act_on_a_date_left_out_during_the_write_stands() {
+    let out = [PLANTS, &["EXDATE;TZID=Europe/Berlin:20261006T080000"]].concat();
+    for act in ["rename", "move", "snooze"] {
+        let w = World::series(&out).await;
+        w.tick(App::Engram).await;
+        let armed = w.standing().await;
+        let to = armed.at.unwrap() + DAY;
+        let (core, id) = (w.core.clone(), armed.id.clone());
+        let aid = armed.artifact_id.clone();
+        w.nc.before_next_write(move |_| async move {
+            let store = &core.store;
+            match act {
+                "rename" => {
+                    let name = Some("Water them all");
+                    store.update_artifact_title(&aid, name).await.unwrap();
+                    store.person_edited(&aid, true).await.unwrap();
+                }
+                "move" => store.move_moment(&id, to, "Europe/Berlin").await.unwrap(),
+                _ => assert!(store.snooze(&id, to).await.unwrap()),
+            }
+        });
+        for _ in 0..3 {
+            w.pass().await;
+        }
+        w.is_quiet(act).await;
+        let now = w.standing().await;
+        let due = if act == "rename" { week(2) } else { to };
+        assert_eq!((now.effective(), now.id), (Some(due), armed.id), "{act}");
+        let title = if act == "rename" {
+            "Water them all"
+        } else {
+            "Water the plants"
+        };
+        let side = w.there("s1");
+        assert_eq!((side.due, side.title.as_str()), (Some(due), title), "{act}");
+        assert!(w.link().await.refused.is_none(), "{act}");
+    }
+}
