@@ -1323,4 +1323,393 @@ mod tests {
             "metadata that is not JSON still loses the filing"
         );
     }
+
+    /// The tables of `schema` without the columns `migrator` adds: a base from before all of them.
+    /// Tables only; the indexes and triggers come with the migration.
+    fn schema_before(schema: &str, migrator: &str) -> String {
+        let production = migrator.split("#[cfg(test)]").next().unwrap();
+        let added: Vec<(&str, &str)> = production
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("\"ALTER TABLE "))
+            .filter_map(|l| l.split_once(" ADD COLUMN "))
+            .map(|(table, rest)| (table, rest.split(' ').next().unwrap()))
+            .collect();
+        assert!(added.len() >= 8, "the list was not found: {added:?}");
+        let mut dropped = 0;
+        let mut out = String::new();
+        for block in schema.split("CREATE TABLE IF NOT EXISTS ").skip(1) {
+            let (table, body) = block.split_once(" (\n").unwrap();
+            let (body, _) = body.split_once("\n)").unwrap();
+            let kept: Vec<&str> = body
+                .lines()
+                .map(|l| l.split("--").next().unwrap().trim())
+                .filter(|l| !l.is_empty())
+                .filter(|l| {
+                    let column = l.split(' ').next().unwrap();
+                    let gone = added.contains(&(table, column));
+                    dropped += usize::from(gone);
+                    !gone
+                })
+                .collect();
+            let columns = kept.join("\n");
+            out.push_str(&format!(
+                "CREATE TABLE {table} (\n{}\n);\n",
+                columns.trim_end_matches(',')
+            ));
+        }
+        assert_eq!(dropped, added.len(), "a column was not in the schema");
+        out
+    }
+
+    async fn write_base(path: &std::path::Path, schema: String) {
+        let opts = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new().connect_with(opts).await.unwrap();
+        // runtime: an older schema, cut down from today's for this test.
+        sqlx::raw_sql(sqlx::AssertSqlSafe(schema))
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    }
+
+    /// Both databases from before every added column, opened by this build.
+    async fn updated_base(dir: &std::path::Path) -> Store {
+        let (knowledge, control) = (dir.join("engram.db"), dir.join("control.db"));
+        write_base(
+            &knowledge,
+            schema_before(include_str!("schema.sql"), include_str!("mod.rs")),
+        )
+        .await;
+        write_base(
+            &control,
+            schema_before(
+                include_str!("control_schema.sql"),
+                include_str!("control.rs"),
+            ),
+        )
+        .await;
+        let control = control::Control::connect(control.to_str().unwrap())
+            .await
+            .unwrap();
+        control
+            .provision(TEST_SUBJECT, Some("someone@example.org"))
+            .await
+            .unwrap();
+        let store = Store::connect(knowledge.to_str().unwrap(), control, TEST_SUBJECT)
+            .await
+            .unwrap();
+        // runtime: reads the live schema of the database at hand.
+        let last: String = sqlx::query_scalar(
+            "SELECT name FROM pragma_table_info('corpora') ORDER BY cid DESC LIMIT 1",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(last, "auto_reread_at", "the base has today's column order");
+        store
+    }
+
+    #[tokio::test]
+    async fn an_updated_base_reads_a_corpus_as_it_was_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = updated_base(dir.path()).await;
+        let other = store.insert_corpus("another", "web", None).await.unwrap();
+        let mut want = store
+            .insert_corpus_with_signature(
+                "a made up text",
+                "cli",
+                Some("a title"),
+                vec![1, 2, 3],
+                Some("https://example.org/a"),
+                &serde_json::json!({"tz": "Europe/Berlin"}),
+                corpora::Followup::Nothing,
+            )
+            .await
+            .unwrap()
+            .into_corpus();
+        let id = want.id.clone();
+        let meta = serde_json::json!({"tz": "Europe/Berlin", "lang": "de"});
+        store.set_corpus_metadata(&id, &meta).await.unwrap();
+        store.set_corpus_coverage(&id, Some(0.5)).await.unwrap();
+        store
+            .set_near_dupe(&id, Some(&other.id), Some(0.75))
+            .await
+            .unwrap();
+        store.retire_corpus(&id, 77).await.unwrap();
+
+        let got = store.get_corpus(&id).await.unwrap();
+        want.metadata = meta;
+        want.coverage = Some(0.5);
+        want.near_dupe_of = Some(other.id.clone());
+        want.near_dupe_score = Some(0.75);
+        want.updated_at = got.updated_at;
+        assert_eq!(format!("{got:?}"), format!("{want:?}"));
+
+        store.mark_auto_reread(&id).await.unwrap();
+        let got = store.get_corpus(&id).await.unwrap();
+        assert!(got.auto_reread_at.is_some_and(|at| at >= want.created_at));
+        want.auto_reread_at = got.auto_reread_at;
+        want.updated_at = got.updated_at;
+        let want = format!("{want:?}");
+        assert_eq!(format!("{got:?}"), want);
+        for read in [
+            store.find_by_hash(&got.content_hash).await.unwrap(),
+            store.list_corpora(10, 0).await.unwrap().into_iter().next(),
+            store.list_corpora_after(None, 10).await.unwrap().pop(),
+            store.corpora_between(0, i64::MAX).await.unwrap().pop(),
+        ] {
+            assert_eq!(format!("{:?}", read.unwrap()), want);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_updated_base_reads_an_artifact_as_it_was_written() {
+        use artifacts::{ArtifactStatus, CorpusSpan, NewArtifact};
+        let dir = tempfile::tempdir().unwrap();
+        let store = updated_base(dir.path()).await;
+        let corpus = store.insert_corpus("a text", "web", None).await.unwrap();
+        let new = |ordinal| NewArtifact {
+            ordinal,
+            text: format!("part {ordinal}"),
+            corpus_span: Some(CorpusSpan {
+                start_line: 1,
+                end_line: 2,
+                source: Default::default(),
+            }),
+            title: Some("a title".into()),
+            category: None,
+            tags: vec!["one".into()],
+            segment_idx: Some(3),
+            caveats: vec!["a caveat".into()],
+        };
+        let made = store
+            .insert_artifacts(&corpus.id, &[new(0), new(1)])
+            .await
+            .unwrap();
+        let (winner, mut want) = (made[0].clone(), made[1].clone());
+        let id = want.id.clone();
+        store
+            .update_artifact_category_by(&id, Some("howto"), "person")
+            .await
+            .unwrap();
+        store
+            .set_artifact_flags(&id, &["unchecked".into()], Some("why"))
+            .await
+            .unwrap();
+        assert!(store.mark_embedded(&id, "m", 0).await.unwrap());
+        store.set_last_verified_at(&id, 55).await.unwrap();
+        store.set_protected(&id, true).await.unwrap();
+        store.set_audited(&id, "era").await.unwrap();
+        want.category = Some("howto".into());
+        want.flags = vec!["unchecked".into()];
+        want.flag_detail = Some("why".into());
+        want.embed_state = artifacts::EmbedState::Embedded;
+        want.embed_model = Some("m".into());
+        want.last_verified_at = Some(55);
+        want.protected = true;
+        let got = store.get_artifact(&id).await.unwrap();
+        assert_eq!(format!("{got:?}"), format!("{want:?}"));
+
+        store
+            .set_superseded_by(&id, Some(&winner.id))
+            .await
+            .unwrap();
+        let got = store.get_artifact(&id).await.unwrap();
+        assert!(got.retired_at.is_some_and(|at| at >= want.created_at));
+        want.retired_at = got.retired_at;
+        want.superseded_by = Some(winner.id.clone());
+        want.status = ArtifactStatus::Superseded;
+        assert_eq!(format!("{got:?}"), format!("{want:?}"));
+        let listed = store.artifacts_for_corpus(&corpus.id).await.unwrap();
+        assert_eq!(format!("{listed:?}"), format!("{:?}", [&winner, &want]));
+
+        store.trash_artifact(&winner.id, 99).await.unwrap();
+        let trash = store.trash().await.unwrap();
+        assert_eq!(trash.len(), 1);
+        assert_eq!((trash[0].0.id.as_str(), trash[0].1), (&*winner.id, 99));
+        assert_eq!(trash[0].0.reaped_at, None);
+    }
+
+    #[tokio::test]
+    async fn an_updated_base_reads_a_moment_as_it_was_written() {
+        use moments::{Kind, NewMoment, Source};
+        let dir = tempfile::tempdir().unwrap();
+        let store = updated_base(dir.path()).await;
+        let corpus = store.insert_corpus("a text", "web", None).await.unwrap();
+        let new = artifacts::NewArtifact::default();
+        let made = store
+            .insert_artifacts(&corpus.id, std::slice::from_ref(&new))
+            .await
+            .unwrap();
+        let id = store
+            .insert_moment(&NewMoment {
+                artifact_id: made[0].id.clone(),
+                kind: Kind::Due,
+                at: Some(100),
+                tz: "UTC".into(),
+                rule: Some("FREQ=DAILY".into()),
+                source: Source::Classified,
+                span: Some("daily".into()),
+                series_id: None,
+            })
+            .await
+            .unwrap();
+        store.move_moment(&id, 200, "Europe/Berlin").await.unwrap();
+        assert!(store.snooze(&id, 300).await.unwrap());
+        store
+            .mark_notified(std::slice::from_ref(&id), 250)
+            .await
+            .unwrap();
+        let open = store.open_due_for_artifact(&made[0].id).await.unwrap();
+        assert_eq!(open.unwrap().id, id);
+        assert!(store.mark_done(&id, 400).await.unwrap());
+
+        let got = store.moment(&id).await.unwrap().unwrap();
+        assert!(got.moved_at.is_some_and(|at| at >= corpus.created_at));
+        assert!(got.created_at >= corpus.created_at);
+        let want = moments::Moment {
+            id: id.clone(),
+            artifact_id: made[0].id.clone(),
+            kind: Kind::Due,
+            at: Some(200),
+            until: None,
+            tz: "Europe/Berlin".into(),
+            rule: Some("FREQ=DAILY".into()),
+            source: Source::Classified,
+            span: Some("daily".into()),
+            done_at: Some(400),
+            snoozed_until: Some(300),
+            notified_at: Some(250),
+            moved_from: Some(100),
+            moved_at: got.moved_at,
+            series_id: Some(id.clone()),
+            origin_corpus_id: Some(corpus.id.clone()),
+            created_at: got.created_at,
+        };
+        assert_eq!(format!("{got:?}"), format!("{want:?}"));
+
+        // Through `held_moments` and back, whose columns stand in another order than here.
+        assert_eq!(store.forget_derived_rows(&corpus.id).await.unwrap(), 1);
+        let again = store.insert_artifacts(&corpus.id, &[new]).await.unwrap();
+        assert_eq!(store.return_held_moments(&corpus.id).await.unwrap(), 1);
+        let got = store.moment(&id).await.unwrap().unwrap();
+        let want = moments::Moment {
+            artifact_id: again[0].id.clone(),
+            ..want
+        };
+        assert_eq!(format!("{got:?}"), format!("{want:?}"));
+    }
+
+    #[tokio::test]
+    async fn an_updated_base_reads_pairs_and_links_as_they_were_written() {
+        use links::{LinkKind, LinkState};
+        use pairs::{DecidedBy, Net, PairState};
+        let dir = tempfile::tempdir().unwrap();
+        let store = updated_base(dir.path()).await;
+        let corpus = store.insert_corpus("a text", "web", None).await.unwrap();
+        let part = |ordinal| artifacts::NewArtifact {
+            ordinal,
+            ..Default::default()
+        };
+        let made = store
+            .insert_artifacts(&corpus.id, &[part(0), part(1)])
+            .await
+            .unwrap();
+        let (a, b) = links::canonical(&made[0].id, &made[1].id);
+
+        store
+            .record_pair_in(a, b, 0.5, Some(Net::Wide), Some("why"))
+            .await
+            .unwrap();
+        let pair = store.pair_between(a, b).await.unwrap().unwrap();
+        assert!(
+            store
+                .ask_pair_synthesis_by(pair.id, DecidedBy::Operator)
+                .await
+                .unwrap()
+        );
+        let pair = store.get_pair(pair.id).await.unwrap();
+        assert_eq!((pair.a_id.as_str(), pair.b_id.as_str()), (a, b));
+        assert_eq!((pair.score, pair.state), (0.5, PairState::Pending));
+        assert_eq!(pair.detail.as_deref(), Some("why"));
+        assert_eq!(pair.net, Some(Net::Wide));
+        assert!(pair.synthesis_asked);
+        assert_eq!(pair.synthesis_by, Some(DecidedBy::Operator));
+        assert_eq!((pair.decided_by, pair.moved_at), (None, None));
+
+        store.record_shown_link(a, b, 2.0, 0.0).await.unwrap();
+        store
+            .set_link_kind(
+                a,
+                b,
+                LinkState::Related,
+                Some(LinkKind::Continues),
+                Some(true),
+                Some((4, 5)),
+            )
+            .await
+            .unwrap();
+        let link = store.get_link(a, b).await.unwrap().unwrap();
+        assert_eq!((link.weight, link.queries), (2.0, 0));
+        assert_eq!(link.state, LinkState::Related);
+        assert_eq!((link.judged_rev_a, link.judged_rev_b), (Some(4), Some(5)));
+        assert_eq!(link.kind, Some(LinkKind::Continues));
+        assert_eq!(link.first_is_a, Some(true));
+        assert!(link.shown && link.created_at >= corpus.created_at);
+    }
+
+    #[tokio::test]
+    async fn an_updated_control_database_reads_users_tokens_and_jobs_as_they_were_written() {
+        use crate::web::prefs::{Density, Prefs, Theme};
+        let dir = tempfile::tempdir().unwrap();
+        let store = updated_base(dir.path()).await;
+        let control = &store.control;
+        let prefs = Prefs {
+            theme: Theme::Dark,
+            density: Density::Compact,
+        };
+        control.set_prefs(TEST_SUBJECT, prefs).await.unwrap();
+        let de = crate::infer::lang::Lang::parse("de");
+        assert!(de.is_some());
+        control.set_lang(TEST_SUBJECT, de).await.unwrap();
+        let notify = serde_json::json!({"push": true});
+        control.set_notify(TEST_SUBJECT, &notify).await.unwrap();
+        assert!(control.bind_issuer(TEST_SUBJECT, "iss").await.unwrap());
+
+        let got = control.prefs(TEST_SUBJECT).await.unwrap();
+        assert_eq!((got.theme, got.density), (prefs.theme, prefs.density));
+        assert_eq!(control.lang(TEST_SUBJECT).await.unwrap(), de);
+        assert_eq!(control.notify(TEST_SUBJECT).await.unwrap(), notify);
+        let issuer = control.issuer_of(TEST_SUBJECT).await.unwrap();
+        assert_eq!(issuer.as_deref(), Some("iss"));
+        let user = control.user(TEST_SUBJECT).await.unwrap().unwrap();
+        assert_eq!(user.subject, TEST_SUBJECT);
+        assert_eq!(user.email.as_deref(), Some("someone@example.org"));
+        assert!(user.created_at > 0);
+
+        control
+            .insert_token("t", "a tablet", "a hash", TEST_SUBJECT, Some("agent"))
+            .await
+            .unwrap();
+        let token = control.active_token("t").await.unwrap().unwrap();
+        assert_eq!(token.subject, TEST_SUBJECT);
+        assert_eq!(token.token_hash, "a hash");
+        let listed = control.list_tokens(TEST_SUBJECT).await.unwrap();
+        assert_eq!(listed[0].name, "a tablet");
+        assert_eq!(listed[0].user_agent.as_deref(), Some("agent"));
+        assert_eq!((listed[0].last_used_at, listed[0].revoked_at), (None, None));
+
+        store
+            .enqueue(jobs::Stage::Embed, "corpus", "c")
+            .await
+            .unwrap();
+        let job = store.claim_job().await.unwrap().unwrap();
+        assert_eq!(job.stage, jobs::Stage::Embed);
+        assert_eq!(
+            (job.target_kind.as_str(), job.target_id.as_str()),
+            ("corpus", "c")
+        );
+    }
 }

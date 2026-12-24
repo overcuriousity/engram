@@ -144,6 +144,23 @@ pub(crate) struct MomentRow {
     pub created_at: i64,
 }
 
+/// `query_as!` over `moments`, given what follows its `FROM`. Names the columns: the macro reads by
+/// position, and a base that gained a column by `ALTER TABLE` has it at the end.
+macro_rules! moment_rows {
+    ($($rest:tt)+) => {
+        sqlx::query_as!(
+            $crate::store::moments::MomentRow,
+            "SELECT moments.id, moments.artifact_id, moments.kind, moments.at, moments.until,
+                    moments.tz, moments.rule, moments.source, moments.span, moments.done_at,
+                    moments.snoozed_until, moments.notified_at, moments.moved_from,
+                    moments.moved_at, moments.series_id, moments.origin_corpus_id,
+                    moments.created_at
+               FROM moments "
+                + $($rest)+
+        )
+    };
+}
+
 fn moment_of(r: MomentRow) -> Moment {
     Moment {
         id: r.id.unwrap_or_default(),
@@ -702,22 +719,17 @@ impl Store {
     }
 
     pub async fn moment(&self, id: &str) -> Result<Option<Moment>> {
-        Ok(sqlx::query_as!(
-            crate::store::moments::MomentRow,
-            "SELECT * FROM moments WHERE id = ?",
-            id
-        )
-        .fetch_optional(&self.pool)
-        .await?
-        .map(moment_of))
+        Ok(moment_rows!("WHERE id = ?", id)
+            .fetch_optional(&self.pool)
+            .await?
+            .map(moment_of))
     }
 
     /// Not bounded to a horizon: the pane reports a fact about the artifact.
     pub async fn open_due_for_artifact(&self, artifact_id: &str) -> Result<Option<Moment>> {
         // Ordered on the snoozed instant, as `due_for` and `open_due` order.
-        Ok(sqlx::query_as!(
-            MomentRow,
-            "SELECT * FROM moments WHERE artifact_id = ? AND kind = 'due' AND done_at IS NULL
+        Ok(moment_rows!(
+            "WHERE artifact_id = ? AND kind = 'due' AND done_at IS NULL
              ORDER BY MAX(at, COALESCE(snoozed_until, at)) IS NULL, MAX(at, COALESCE(snoozed_until, at)) LIMIT 1",
             artifact_id
         )

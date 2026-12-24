@@ -70,6 +70,21 @@ pub(crate) struct PursuitRow {
     pub embed_model: Option<String>,
 }
 
+/// `query_as!` over `pursuits`, given what follows its `FROM`. Names the columns: the macro reads by
+/// position, and a base that gained a column by `ALTER TABLE` has it at the end.
+macro_rules! pursuit_rows {
+    ($($rest:tt)+) => {
+        sqlx::query_as!(
+            $crate::store::pursuits::PursuitRow,
+            "SELECT pursuits.id, pursuits.opened_at, pursuits.closed_at, pursuits.state,
+                    pursuits.reason, pursuits.queries, pursuits.sources, pursuits.artifact_id,
+                    pursuits.query_vec, pursuits.vec_dim, pursuits.embed_model
+               FROM pursuits "
+                + $($rest)+
+        )
+    };
+}
+
 fn row_to_pursuit(r: PursuitRow) -> Pursuit {
     Pursuit {
         id: r.id.unwrap_or_default(),
@@ -305,33 +320,24 @@ impl Store {
     }
 
     pub async fn get_pursuit(&self, id: &str) -> Result<Pursuit> {
-        let row = sqlx::query_as!(
-            crate::store::pursuits::PursuitRow,
-            "SELECT * FROM pursuits WHERE id = ?",
-            id
-        )
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(Error::NotFound)?;
+        let row = pursuit_rows!("WHERE id = ?", id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(Error::NotFound)?;
         Ok(row_to_pursuit(row))
     }
 
     pub async fn recent_pursuits(&self, limit: i64) -> Result<Vec<Pursuit>> {
-        let rows = sqlx::query_as!(
-            crate::store::pursuits::PursuitRow,
-            "SELECT * FROM pursuits ORDER BY opened_at DESC LIMIT ?",
-            limit.max(0)
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = pursuit_rows!("ORDER BY opened_at DESC LIMIT ?", limit.max(0))
+            .fetch_all(&self.pool)
+            .await?;
         Ok(rows.into_iter().map(row_to_pursuit).collect())
     }
 
     /// A day's sittings, oldest first — the day page's read.
     pub async fn pursuits_between(&self, from: i64, to: i64) -> Result<Vec<Pursuit>> {
-        let rows = sqlx::query_as!(
-            crate::store::pursuits::PursuitRow,
-            "SELECT * FROM pursuits WHERE opened_at >= ? AND opened_at < ? ORDER BY opened_at",
+        let rows = pursuit_rows!(
+            "WHERE opened_at >= ? AND opened_at < ? ORDER BY opened_at",
             from,
             to
         )

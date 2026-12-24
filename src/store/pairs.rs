@@ -258,6 +258,26 @@ pub(crate) struct PairRow {
     pub moved_at: Option<i64>,
 }
 
+/// `query_as!` over `artifact_pairs`, given what follows its `FROM`. Names the columns: the macro reads by
+/// position, and a base that gained a column by `ALTER TABLE` has it at the end.
+macro_rules! pair_rows {
+    ($($rest:tt)+) => {
+        sqlx::query_as!(
+            $crate::store::pairs::PairRow,
+            "SELECT artifact_pairs.id, artifact_pairs.a_id, artifact_pairs.b_id,
+                    artifact_pairs.score, artifact_pairs.state, artifact_pairs.detail,
+                    artifact_pairs.created_at, artifact_pairs.judge_attempts,
+                    artifact_pairs.judge_unreadable, artifact_pairs.obsolete_id,
+                    artifact_pairs.merged_into, artifact_pairs.decided_by,
+                    artifact_pairs.synthesis_asked, artifact_pairs.synthesis_by,
+                    artifact_pairs.net, artifact_pairs.moved_at
+               FROM artifact_pairs "
+                + $($rest)+
+        )
+    };
+}
+pub(crate) use pair_rows;
+
 pub(crate) fn row_to_pair(r: PairRow) -> ArtifactPair {
     ArtifactPair {
         id: r.id,
@@ -394,21 +414,16 @@ impl Store {
     }
 
     pub async fn get_pair(&self, id: i64) -> Result<ArtifactPair> {
-        let row = sqlx::query_as!(
-            crate::store::pairs::PairRow,
-            "SELECT * FROM artifact_pairs WHERE id = ?",
-            id
-        )
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(crate::error::Error::NotFound)?;
+        let row = pair_rows!("WHERE id = ?", id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(crate::error::Error::NotFound)?;
         Ok(row_to_pair(row))
     }
 
     pub async fn pairs_by_state(&self, state: PairState, limit: i64) -> Result<Vec<ArtifactPair>> {
-        let rows = sqlx::query_as!(
-            crate::store::pairs::PairRow,
-            "SELECT * FROM artifact_pairs WHERE state = ?
+        let rows = pair_rows!(
+            "WHERE state = ?
               ORDER BY score DESC, created_at DESC LIMIT ?",
             state.as_str(),
             limit
@@ -457,15 +472,13 @@ impl Store {
         state: PairState,
         limit: i64,
     ) -> Result<Vec<ArtifactPair>> {
-        let rows = sqlx::query_as!(
-            crate::store::pairs::PairRow,
-            "SELECT p.* FROM artifact_pairs p
-               JOIN artifacts a ON a.id = p.a_id
-               JOIN artifacts b ON b.id = p.b_id
-              WHERE p.state = ?
+        let rows = pair_rows!(
+            "JOIN artifacts a ON a.id = artifact_pairs.a_id
+               JOIN artifacts b ON b.id = artifact_pairs.b_id
+              WHERE artifact_pairs.state = ?
                 AND a.status = 'active' AND a.superseded_by IS NULL
                 AND b.status = 'active' AND b.superseded_by IS NULL
-              ORDER BY p.score DESC, p.created_at DESC LIMIT ?",
+              ORDER BY artifact_pairs.score DESC, artifact_pairs.created_at DESC LIMIT ?",
             state.as_str(),
             limit
         )
@@ -602,10 +615,8 @@ impl Store {
     /// Not by state: `synthesis_asked` says the writing is owed, `merged_into` whether done.
     /// Held back past `MAX_UNREADABLE_JUDGEMENTS`: the writer's own cap on unreadable replies.
     pub async fn pairs_awaiting_synthesis(&self, limit: i64) -> Result<Vec<ArtifactPair>> {
-        let rows = sqlx::query_as!(
-            crate::store::pairs::PairRow,
-            "SELECT * FROM artifact_pairs
-              WHERE synthesis_asked = 1 AND merged_into IS NULL
+        let rows = pair_rows!(
+            "WHERE synthesis_asked = 1 AND merged_into IS NULL
                 AND judge_unreadable < ?
               ORDER BY judge_attempts ASC, score DESC, created_at DESC LIMIT ?",
             MAX_UNREADABLE_JUDGEMENTS,
@@ -688,15 +699,9 @@ impl Store {
             if o == new_id {
                 continue;
             }
-            let rows = sqlx::query_as!(
-                crate::store::pairs::PairRow,
-                "SELECT * FROM artifact_pairs
-                  WHERE state = 'pending' AND (a_id = ? OR b_id = ?)",
-                o,
-                o
-            )
-            .fetch_all(&self.pool)
-            .await?;
+            let rows = pair_rows!("WHERE state = 'pending' AND (a_id = ? OR b_id = ?)", o, o)
+                .fetch_all(&self.pool)
+                .await?;
             for p in rows.into_iter().map(row_to_pair) {
                 let other = if p.a_id == *o {
                     p.b_id.clone()
@@ -762,14 +767,9 @@ impl Store {
     /// For the one caller that acts on the row itself.
     pub async fn pair_between(&self, a: &str, b: &str) -> Result<Option<ArtifactPair>> {
         let (a, b) = if a <= b { (a, b) } else { (b, a) };
-        let row = sqlx::query_as!(
-            crate::store::pairs::PairRow,
-            "SELECT * FROM artifact_pairs WHERE a_id = ? AND b_id = ?",
-            a,
-            b
-        )
-        .fetch_optional(&self.pool)
-        .await?;
+        let row = pair_rows!("WHERE a_id = ? AND b_id = ?", a, b)
+            .fetch_optional(&self.pool)
+            .await?;
         Ok(row.map(row_to_pair))
     }
 

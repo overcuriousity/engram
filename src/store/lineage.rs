@@ -3,8 +3,8 @@
 
 use super::Store;
 use crate::error::Result;
-use crate::store::artifacts::{Chunk, CorpusSpan};
-use crate::store::pairs::ArtifactPair;
+use crate::store::artifacts::{Chunk, CorpusSpan, artifact_rows};
+use crate::store::pairs::{ArtifactPair, pair_rows};
 use std::collections::BTreeMap;
 
 /// Derived from lineage, never stored, so it cannot drift.
@@ -77,13 +77,12 @@ impl Store {
     }
 
     pub async fn artifacts_originating_in(&self, corpus_id: &str) -> Result<Vec<Chunk>> {
-        let rows = sqlx::query_as!(
-            crate::store::artifacts::ArtifactRow,
-            "SELECT DISTINCT m.* FROM artifacts m
-               JOIN artifact_sources s ON s.child_id = m.id
+        let rows = artifact_rows!(
+            DISTINCT,
+            "JOIN artifact_sources s ON s.child_id = artifacts.id
                JOIN artifacts r ON r.id = s.root_id
-              WHERE r.corpus_id = ? AND m.provenance IN ('merged', 'synthesized')
-              ORDER BY m.created_at",
+              WHERE r.corpus_id = ? AND artifacts.provenance IN ('merged', 'synthesized')
+              ORDER BY artifacts.created_at",
             corpus_id
         )
         .fetch_all(&self.pool)
@@ -97,10 +96,8 @@ impl Store {
         &self,
         limit: i64,
     ) -> Result<Vec<crate::store::artifacts::Chunk>> {
-        let rows = sqlx::query_as!(
-            crate::store::artifacts::ArtifactRow,
-            "SELECT * FROM artifacts
-              WHERE provenance = 'merged'
+        let rows = artifact_rows!(
+            "WHERE provenance = 'merged'
                 AND status = 'active'
                 AND superseded_by IS NULL
               ORDER BY created_at DESC, id LIMIT ?",
@@ -288,14 +285,9 @@ impl Store {
         for (i, a) in ids.iter().enumerate() {
             for b in &ids[i + 1..] {
                 let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-                if let Some(row) = sqlx::query_as!(
-                    crate::store::pairs::PairRow,
-                    "SELECT * FROM artifact_pairs WHERE a_id = ? AND b_id = ?",
-                    lo,
-                    hi
-                )
-                .fetch_optional(&self.pool)
-                .await?
+                if let Some(row) = pair_rows!("WHERE a_id = ? AND b_id = ?", lo, hi)
+                    .fetch_optional(&self.pool)
+                    .await?
                 {
                     out.push(crate::store::pairs::row_to_pair(row));
                 }

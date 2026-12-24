@@ -266,6 +266,24 @@ pub(crate) struct LinkRow {
     pub shown: i64,
 }
 
+/// `query_as!` over `artifact_links`, given what follows its `FROM`. Names the columns: the macro reads by
+/// position, and a base that gained a column by `ALTER TABLE` has it at the end.
+macro_rules! link_rows {
+    ($($rest:tt)+) => {
+        sqlx::query_as!(
+            $crate::store::links::LinkRow,
+            "SELECT artifact_links.a_id, artifact_links.b_id, artifact_links.weight,
+                    artifact_links.bumped_at, artifact_links.queries, artifact_links.cues,
+                    artifact_links.state, artifact_links.reason, artifact_links.judged_rev_a,
+                    artifact_links.judged_rev_b, artifact_links.judge_attempts,
+                    artifact_links.created_at, artifact_links.kind, artifact_links.first,
+                    artifact_links.shown
+               FROM artifact_links "
+                + $($rest)+
+        )
+    };
+}
+
 pub(crate) fn row_to_link(r: LinkRow) -> Link {
     Link {
         a_id: r.a_id,
@@ -442,10 +460,8 @@ impl Store {
     /// Links a judge ruled on and a person may have dismissed since, newest first; what the
     /// replay compares with. Synthesized links (no searches) are no judge's verdict.
     pub async fn judged_links(&self) -> Result<Vec<Link>> {
-        let rows = sqlx::query_as!(
-            crate::store::links::LinkRow,
-            "SELECT * FROM artifact_links
-              WHERE state IN ('related', 'unrelated', 'dismissed')
+        let rows = link_rows!(
+            "WHERE state IN ('related', 'unrelated', 'dismissed')
                 AND judged_rev_a IS NOT NULL AND queries > 0
               ORDER BY created_at DESC, a_id DESC, b_id DESC"
         )
@@ -455,14 +471,9 @@ impl Store {
     }
 
     pub async fn links_touching(&self, id: &str) -> Result<Vec<Link>> {
-        let rows = sqlx::query_as!(
-            crate::store::links::LinkRow,
-            "SELECT * FROM artifact_links WHERE a_id = ? OR b_id = ?",
-            id,
-            id
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = link_rows!("WHERE a_id = ? OR b_id = ?", id, id)
+            .fetch_all(&self.pool)
+            .await?;
         Ok(rows.into_iter().map(row_to_link).collect())
     }
 
@@ -487,15 +498,10 @@ impl Store {
         let (a, b) = canonical(new, other);
         let incoming = decayed(from.weight, from.bumped_at, at, half_life_days);
         let mut tx = self.pool.begin_with(IMMEDIATE).await?;
-        let existing = sqlx::query_as!(
-            crate::store::links::LinkRow,
-            "SELECT * FROM artifact_links WHERE a_id = ? AND b_id = ?",
-            a,
-            b
-        )
-        .fetch_optional(&mut *tx)
-        .await?
-        .map(row_to_link);
+        let existing = link_rows!("WHERE a_id = ? AND b_id = ?", a, b)
+            .fetch_optional(&mut *tx)
+            .await?
+            .map(row_to_link);
         match existing {
             None => {
                 let state = if from.state == LinkState::Dismissed {
@@ -560,15 +566,10 @@ impl Store {
 
     pub async fn get_link(&self, a: &str, b: &str) -> Result<Option<Link>> {
         let (a, b) = canonical(a, b);
-        Ok(sqlx::query_as!(
-            crate::store::links::LinkRow,
-            "SELECT * FROM artifact_links WHERE a_id = ? AND b_id = ?",
-            a,
-            b
-        )
-        .fetch_optional(&self.pool)
-        .await?
-        .map(row_to_link))
+        Ok(link_rows!("WHERE a_id = ? AND b_id = ?", a, b)
+            .fetch_optional(&self.pool)
+            .await?
+            .map(row_to_link))
     }
 
     /// The freeze switch: while set the base changes nothing on its own. See `Core::may_act`.
@@ -703,22 +704,20 @@ impl Store {
     ) -> Result<Vec<Link>> {
         // SQLite reads a negative LIMIT as unbounded.
         let cap = limit.max(0).saturating_mul(4);
-        let rows = sqlx::query_as!(
-            LinkRow,
-            "SELECT l.* FROM artifact_links l
-               JOIN artifacts a ON a.id = l.a_id
-               JOIN artifacts b ON b.id = l.b_id
-              WHERE l.state = 'learning'
-                AND (l.shown = 1 OR (l.weight >= ? AND l.queries >= ?))
+        let rows = link_rows!(
+            "JOIN artifacts a ON a.id = artifact_links.a_id
+               JOIN artifacts b ON b.id = artifact_links.b_id
+              WHERE artifact_links.state = 'learning'
+                AND (artifact_links.shown = 1 OR (artifact_links.weight >= ? AND artifact_links.queries >= ?))
                 AND a.status = 'active' AND a.superseded_by IS NULL
                 AND b.status = 'active' AND b.superseded_by IS NULL
                 AND NOT EXISTS (
                     SELECT 1 FROM decisions d
                      WHERE d.question_id = 'link_kind' AND d.subject_kind IN ('link', 'shown')
-                       AND d.subject_a = l.a_id AND d.subject_b = l.b_id AND d.era = ?
+                       AND d.subject_a = artifact_links.a_id AND d.subject_b = artifact_links.b_id AND d.era = ?
                        AND d.rev_a = a.embed_rev AND d.rev_b = b.embed_rev
                        AND d.reason IS NOT 'asked_again' AND d.reason IS NOT 'changed')
-              ORDER BY l.shown DESC, l.weight DESC LIMIT ?",
+              ORDER BY artifact_links.shown DESC, artifact_links.weight DESC LIMIT ?",
             min_weight,
             min_queries,
             era,
