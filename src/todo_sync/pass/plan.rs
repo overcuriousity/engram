@@ -230,6 +230,13 @@ pub async fn plan(core: &Core, client: &Client, s: &Settings<'_>) -> Result<Plan
         p.export(c.local, c.side, list, None, false, &remote.missing);
     }
 
+    // A copy in a list not read now is still one when the list is back.
+    let away = |s: &&Seen| {
+        s.why == Why::Twice
+            && (!remote.ticked.contains(&s.list) || remote.missing.contains(&s.list))
+            && !remote.entries.iter().any(|e| e.href == s.href)
+    };
+    p.seen.extend(known.iter().filter(away).cloned());
     p.seen.sort_by(|a, b| a.href.cmp(&b.href));
     if p.seen != known {
         core.store.replace_todo_seen(&p.account, &p.seen).await?;
@@ -277,7 +284,13 @@ async fn locate(
         }
     }
     adopt(remote, locals, &seen, &mut at);
-    let lost = |(l, at): (&Local, &Option<usize>)| at.is_none() && l.link.state == State::Linked;
+    // A reminder open again may have left its to-do there, finished. One still finished needs
+    // nothing, and would have everything fetched in every pass once its to-do is cleared.
+    let lost = |(l, at): (&Local, &Option<usize>)| {
+        let reopened = || matches!(l.here(None), Some(Here::Open(_)));
+        at.is_none()
+            && (l.link.state == State::Linked || l.link.state == State::Removed && reopened())
+    };
     if locals.iter().zip(&at).any(lost) {
         // One of those passed over as known may be the lost one.
         remote.fetch(tz, |e| !e.taken).await?;

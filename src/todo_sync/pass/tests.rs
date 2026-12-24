@@ -86,6 +86,13 @@ impl World {
     async fn is_quiet(&self, case: &str) {
         let (writes, links) = (self.writes(), self.links().await);
         let plan = self.plan().await.unwrap();
+        let named = [
+            plan.added_here(),
+            plan.added_there(),
+            plan.removed_here(),
+            plan.removed_there(),
+        ];
+        assert_eq!(named.concat(), [""; 0], "{case}: a second pass names some");
         assert_eq!(plan.steps.len(), 0, "{case}: a second pass has steps");
         assert_eq!(self.apply(plan).await.unwrap(), Outcome::default());
         assert_eq!(self.writes(), writes, "{case}: a second pass wrote");
@@ -891,6 +898,62 @@ async fn a_copy_left_in_a_second_list_brings_nothing_back() {
     w.is_quiet("the copy").await;
     assert!(w.open().await.is_empty());
     assert_eq!(w.seen().await[0].why, Why::Twice);
+}
+
+#[tokio::test]
+async fn a_finished_todo_left_there_is_opened_again_with_its_reminder() {
+    let w = world().await;
+    let l = w.arrived().await;
+    w.core.complete_moment(&l.moment_id).await.unwrap();
+    w.pass().await;
+    w.core.trash_artifact(&l.artifact_id).await.unwrap();
+    w.pass().await;
+    w.pass().await;
+    w.core.restore_artifact(&l.artifact_id).await.unwrap();
+    let fetched = w.nc.count("calendar-multiget");
+    w.is_quiet("restored, still finished").await;
+    assert_eq!(w.nc.count("calendar-multiget"), fetched);
+    w.core.uncomplete_moment(&l.moment_id).await.unwrap();
+    w.pass().await;
+    assert!(!w.there("u1").done);
+    assert_eq!(w.nc.uids("tasks"), ["u1"]);
+    assert_eq!(w.link().await.state, State::Linked);
+    assert_eq!(w.open().await.len(), 1);
+    w.is_quiet("opened").await;
+
+    // Ticked there while the note of an open one went to Trash.
+    let w = world().await;
+    let l = w.arrived().await;
+    w.core.trash_artifact(&l.artifact_id).await.unwrap();
+    w.change("u1", done(true));
+    w.pass().await;
+    w.pass().await;
+    w.core.restore_artifact(&l.artifact_id).await.unwrap();
+    w.pass().await;
+    assert!(w.moment(&l.moment_id).await.unwrap().done_at.is_some());
+    w.is_quiet("the tick arrived").await;
+    w.core.uncomplete_moment(&l.moment_id).await.unwrap();
+    w.pass().await;
+    assert!(!w.there("u1").done);
+    assert_eq!(w.nc.uids("tasks"), ["u1"]);
+    w.is_quiet("opened again").await;
+}
+
+#[tokio::test]
+async fn a_known_copy_in_a_list_that_was_away_brings_nothing_back() {
+    let mut w = world().await;
+    let l = w.arrived().await;
+    w.nc.put("home", "u1", &todo("u1", PLANTS));
+    w.pass().await;
+    w.core.trash_artifact(&l.artifact_id).await.unwrap();
+    w.pass().await;
+    let home = w.account.lists.pop().unwrap();
+    w.pass().await;
+    w.account.lists.push(home);
+    w.pass().await;
+    assert!(w.open().await.is_empty());
+    assert_eq!(w.nc.uids("home"), ["u1"]);
+    w.is_quiet("ticked again").await;
 }
 
 #[tokio::test]
