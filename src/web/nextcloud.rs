@@ -93,6 +93,8 @@ enum Ask {
     Nothing,
     Start,
     DeleteOrKeep,
+    /// Nothing is lost that could be deleted.
+    Keep,
 }
 
 struct Standing {
@@ -255,9 +257,18 @@ fn standing(s: Sync, now: i64, paused: bool, busy: bool) -> Standing {
     let todos = count(shown.added_here.len(), "to-do", "to-dos");
     let reminders = count(shown.added_there.len(), "reminder", "reminders");
     let gone = !shown.removed_here.is_empty() || !shown.removed_there.is_empty();
+    let only_unclear = !gone && !s.unclear.is_empty();
+    let mut changes = String::new();
     if s.phase != Phase::Held {
         group(format!("{todos} for engram"), shown.added_here);
         group(format!("{reminders} for Nextcloud"), shown.added_there);
+        if !s.changed_here.is_empty() || !s.changed_there.is_empty() {
+            let here = count(s.changed_here.len(), "reminder", "reminders");
+            let there = count(s.changed_there.len(), "to-do", "to-dos");
+            changes = format!(" {here} would change in engram, {there} in Nextcloud.");
+            group(format!("{here} to change in engram"), s.changed_here);
+            group(format!("{there} to change in Nextcloud"), s.changed_there);
+        }
     }
     // In Preview they go with Start, so it is said what that does.
     let (from_nextcloud, from_engram) = match s.phase {
@@ -274,16 +285,23 @@ fn standing(s: Sync, now: i64, paused: bool, busy: bool) -> Standing {
     group(text, shown.removed_here);
     let text = format!("{} {from_engram}", entries(&shown.removed_there));
     group(text, shown.removed_there);
+    if s.phase == Phase::Held {
+        let n = count(s.unclear.len(), "entry", "entries");
+        group(format!("{n} could not be checked."), s.unclear);
+    }
 
     (out.headline, out.ask) = match s.phase {
         Phase::Review => (
-            "engram was restored from a backup. Check what differs, then start again.".into(),
+            format!(
+                "engram was restored from a backup. Check what differs, then start again.{changes}"
+            ),
             if gone { Ask::DeleteOrKeep } else { Ask::Start },
         ),
+        Phase::Held if only_unclear => (String::new(), Ask::Keep),
         Phase::Held => (String::new(), Ask::DeleteOrKeep),
         _ => (
             format!(
-                "Nothing is written yet. {todos} would be added to engram, {reminders} to Nextcloud."
+                "Nothing is written yet. {todos} would be added to engram, {reminders} to Nextcloud.{changes}"
             ),
             Ask::Start,
         ),
@@ -1178,6 +1196,9 @@ mod tests {
             unreadable: 0,
             digest: "d1".into(),
             held_back: false,
+            unclear: Vec::new(),
+            changed_here: Vec::new(),
+            changed_there: Vec::new(),
         }
     }
 
@@ -1335,6 +1356,48 @@ mod tests {
             &["Paused.", ">Resume<"],
             &[">Pause<"],
         );
+    }
+
+    #[test]
+    fn entries_that_could_not_be_checked_are_named_and_offer_no_deletion() {
+        let mut s = sync_in(Phase::Held);
+        s.shown = Some(Found::default());
+        s.unclear = titles(2, "Parcel");
+        let html = said(s, false, false);
+        assert!(html.contains("2 entries could not be checked."), "{html}");
+        assert!(html.contains("Parcel 2"), "{html}");
+        assert!(html.contains(">Keep and restore<"), "{html}");
+        assert!(!html.contains(">Delete them<"), "{html}");
+
+        let mut gone = Found::default();
+        gone.removed_here = titles(1, "Bill");
+        let mut s = sync_in(Phase::Held);
+        s.shown = Some(gone);
+        s.unclear = titles(1, "Parcel");
+        let html = said(s, false, false);
+        assert!(html.contains("1 entry could not be checked."), "{html}");
+        assert!(html.contains(">Delete them<"), "{html}");
+    }
+
+    #[test]
+    fn changes_are_named_before_start_and_left_out_when_there_are_none() {
+        for phase in [Phase::Preview, Phase::Review] {
+            let mut s = sync_in(phase);
+            s.shown = Some(Found::default());
+            assert!(!said(s, false, false).contains("change in"));
+            let mut s = sync_in(phase);
+            s.shown = Some(Found::default());
+            s.changed_here = titles(2, "Errand");
+            s.changed_there = titles(1, "Call");
+            let html = said(s, false, false);
+            let text = "2 reminders would change in engram, 1 to-do in Nextcloud.";
+            assert!(html.contains(text), "{html}");
+            assert!(
+                html.contains("Errand 2") && html.contains("Call 1"),
+                "{html}"
+            );
+            assert!(html.contains(">Start<"), "{html}");
+        }
     }
 
     #[test]

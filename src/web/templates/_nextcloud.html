@@ -56,16 +56,18 @@
     <input type="hidden" name="digest" value="{{ s.digest }}">
     <button class="oc-btn" type="submit">Start</button>
   </form>
-  {% else if s.ask == crate::web::nextcloud::Ask::DeleteOrKeep %}
+  {% else if s.ask == crate::web::nextcloud::Ask::DeleteOrKeep || s.ask == crate::web::nextcloud::Ask::Keep %}
   <div class="oc-row">
     <form hx-post="/ui/settings/nextcloud/answer">
       <input type="hidden" name="digest" value="{{ s.digest }}"><input type="hidden" name="answer" value="keep">
       <button class="oc-btn" type="submit">Keep and restore</button>
     </form>
+    {% if s.ask == crate::web::nextcloud::Ask::DeleteOrKeep %}
     <form hx-post="/ui/settings/nextcloud/answer">
       <input type="hidden" name="digest" value="{{ s.digest }}"><input type="hidden" name="answer" value="delete">
       <button class="oc-btn oc-btn--danger" type="submit">Delete them</button>
     </form>
+    {% endif %}
   </div>
   {% endif %}
   {% if !s.unsynced.is_empty() %}
