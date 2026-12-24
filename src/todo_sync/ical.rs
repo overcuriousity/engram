@@ -574,6 +574,8 @@ struct Standing {
     is_over: bool,
     /// Dates follow the open one.
     has_more: bool,
+    /// What `EXDATE` names. Stepped over, never a sign that the dates before it have passed.
+    left_out: Vec<(NaiveDate, i64)>,
 }
 
 impl Standing {
@@ -586,7 +588,7 @@ impl Standing {
         let count = Count::of(c, lines, default_tz)?;
         let uid = |c: &Component| c.find(lines, "UID").map(|l| l.value.clone());
 
-        // The latest date ticked, cancelled or left out: whatever is before it has passed.
+        // The latest date ticked or cancelled: whatever is before it has passed.
         let mut passed: Option<(NaiveDate, i64)> = None;
         let mut open = Vec::new();
         for (i, other) in todos.iter().enumerate().filter(|(i, _)| *i != master) {
@@ -600,26 +602,35 @@ impl Standing {
                 false => open.push((date.0, i)),
             }
         }
+        let mut left_out = Vec::new();
         for line in c.props.iter().map(|&i| &lines[i]) {
             if line.name == "EXDATE" {
                 for value in line.value.split(',') {
-                    passed = passed.max(Some(count.named_by(line, value)?));
+                    left_out.push(count.named_by(line, value)?);
                 }
             }
         }
 
         let first = resolve_local(count.first, count.zone)?;
-        // An entry moved to a later hour of the day it was last ticked is ahead of that tick.
+        // An entry moved to a later hour of the day it was last ticked is ahead of that tick, and
+        // is not the date left out on that day.
+        let is_later = |n: usize, at: i64| n == 0 && first > at;
         let is_ahead = |n: usize, day: NaiveDate| {
-            passed.is_none_or(|(p, at)| day > p || (n == 0 && day == p && first > at))
+            passed.is_none_or(|(p, at)| day > p || (day == p && is_later(n, at)))
         };
+        let is_out =
+            |n: usize, day: NaiveDate| left_out.iter().any(|&(d, at)| d == day && !is_later(n, at));
         let (mut before, mut last) = (0, None);
         let mut starts = count.starts();
         let found = starts.by_ref().enumerate().find(|&(n, day)| {
-            (before, last) = (n, Some(day));
-            is_ahead(n, day)
+            before = n;
+            let is_out = is_out(n, day);
+            if !is_out || last.is_none() {
+                last = Some(day);
+            }
+            !is_out && is_ahead(n, day)
         });
-        let has_more = found.is_some() && starts.next().is_some();
+        let has_more = found.is_some() && starts.any(|day| !is_out(1, day));
         drop(starts);
         // Given up on, not come to an end.
         if before + 1 >= MAX_DATES {
@@ -634,7 +645,26 @@ impl Standing {
             day,
             is_over: found.is_none(),
             has_more,
+            left_out,
         })
+    }
+
+    fn is_left_out(&self, day: NaiveDate) -> bool {
+        self.left_out.iter().any(|(d, _)| *d == day)
+    }
+
+    /// `to` where it is not left out, else the next date that is not, and how many lie between.
+    /// `None` where none follows.
+    fn step_over(&self, to: i64) -> Option<(i64, u32)> {
+        let start = self.count.start_for(to)?;
+        let at = resolve_local(start, self.count.zone)?;
+        let is_out = |&(d, left_out): &(NaiveDate, i64)| d == start.date() && at <= left_out;
+        if !self.left_out.iter().any(is_out) {
+            return Some((to, 0));
+        }
+        let ahead = self.count.starts().skip_while(|&day| day < start.date());
+        let (n, day) = ahead.enumerate().find(|&(_, day)| !self.is_left_out(day))?;
+        Some((self.count.due(day)?, u32::try_from(n).ok()?))
     }
 
     fn left(&self) -> Option<u32> {
@@ -1167,7 +1197,8 @@ fn edit_alone(
 /// `restore`: lines to put back first. `to` is a due, as `Series::slot`; without one the entry is
 /// completed.
 ///
-/// `None` where there is no rule engram can follow, or an `EXDATE` keeps the entry from `to`.
+/// A date left out by `EXDATE` is stepped over and counted, so read the result for where it stands.
+/// `None` where there is no rule engram can follow.
 pub fn advance(
     ics: &str,
     to: Option<i64>,
@@ -1191,13 +1222,15 @@ pub fn advance(
     // The alarms belong to the due the entry came with.
     let rang = old.or_else(|| date_of(todo, &lines, tz))?.at;
 
-    let Some(to) = to else {
+    let to = to.and_then(|to| s.step_over(to));
+    let Some((to, skipped)) = to else {
         // Dates missed before the end are passed over: only at its last one does it read as done.
         let days: Vec<NaiveDate> = match s.has_more {
             true => s.count.starts().collect(),
             false => Vec::new(),
         };
-        let last = days.last().filter(|_| days.len() < MAX_DATES);
+        let last = days.iter().rfind(|&&day| !s.is_left_out(day));
+        let last = last.filter(|_| days.len() < MAX_DATES);
         let last = last.and_then(|&day| s.count.due(day));
         let (new, moved) = rewrite(&restored, &lines, todo, |e| {
             e.set_done(true, now);
@@ -1208,6 +1241,7 @@ pub fn advance(
         return moved.then_some(new);
     };
 
+    let left = left.map(|n| n.saturating_sub(skipped));
     let (mut new, moved) = rewrite(&restored, &lines, todo, |e| {
         e.set_done(false, now);
         e.stamp(now);
@@ -1505,11 +1539,11 @@ mod tests {
 
     #[test]
     fn the_open_date_follows_the_latest_one_passed() {
-        let left_out = |line| read_berlin(&todo(&[&WEEKLY[..], &[line]].concat()));
         // The dates before it, which nobody ticked, have passed too.
-        let t = left_out("EXDATE;TZID=Europe/Berlin:20260908T080000,20260915T080000");
+        let id = "RECURRENCE-ID:20260915T060000Z";
+        let t = read_berlin(&with_exceptions(&WEEKLY, &[&[id, "STATUS:COMPLETED"]]));
         assert_eq!(t.side.due, Some(AT + 3 * WEEK));
-        assert_eq!(series_of(&t).left, Some(2), "left out, but counted");
+        assert_eq!(series_of(&t).left, Some(2));
         // The same date as a day, in UTC, and in a zone where it is another time.
         for id in [
             ";VALUE=DATE:20260901",
@@ -1834,11 +1868,53 @@ mod tests {
         let out = advance(&ticked, Some(AT), Some(5), None, BERLIN, NOW).unwrap();
         let t = read_berlin(&out);
         assert_eq!((t.side.due, series_of(&t).left), (Some(AT), Some(5)));
-        let left_out = todo(&[&WEEKLY[..], &["EXDATE:20260901T060000Z"]].concat());
+    }
+
+    #[test]
+    fn a_date_left_out_is_only_stepped_over() {
+        const DAY: i64 = 86_400;
+        let daily = |rule, left_out| todo(&["DUE:20260901T070000Z", rule, left_out]);
+        let far = daily("RRULE:FREQ=DAILY", "EXDATE:20261225T070000Z");
         assert_eq!(
-            advance(&left_out, Some(AT), Some(5), None, BERLIN, NOW),
-            None
+            read_berlin(&far).side.due,
+            Some(AT),
+            "not a day after Christmas"
         );
+        let christmas = at(Tz::UTC, (2026, 12, 25), (7, 0));
+        let out = advance(&far, Some(christmas), None, None, BERLIN, NOW).unwrap();
+        assert_eq!(read_berlin(&out).side.due, Some(christmas + DAY), "{out}");
+        assert!(has(&out, "EXDATE:20261225T070000Z"));
+
+        // The one after a tick, and two in a row: passed over, but counted.
+        let left_out = "EXDATE:20260902T070000Z,20260903T070000Z";
+        let ics = daily("RRULE:FREQ=DAILY;COUNT=5", left_out);
+        let read_left = |ics: &str| {
+            let t = read_berlin(ics);
+            (t.side.due, series_of(&t).left, t.side.done)
+        };
+        assert_eq!(read_left(&ics), (Some(AT), Some(5), false));
+        let next = (Some(AT + 3 * DAY), Some(2), false);
+        let ticked = ics.replace(
+            "END:VCALENDAR",
+            "BEGIN:VTODO\r\nUID:u1\r\nRECURRENCE-ID:20260901T070000Z\r\n\
+             STATUS:COMPLETED\r\nEND:VTODO\r\nEND:VCALENDAR",
+        );
+        assert_eq!(read_left(&ticked), next);
+        let out = advance(&ics, Some(AT + DAY), Some(4), None, BERLIN, NOW).unwrap();
+        assert_eq!(read_left(&out), next, "{out}");
+
+        // With nothing but dates left out ahead, the open one is the last.
+        let ics = daily("RRULE:FREQ=DAILY;COUNT=3", left_out);
+        let closed = edit(&ics, &done(true), BERLIN, NOW).unwrap();
+        assert_eq!(read_left(&closed), (Some(AT), Some(0), true));
+        for to in [Some(AT + DAY), None] {
+            let out = advance(&ics, to, Some(2), None, BERLIN, NOW).unwrap();
+            assert_eq!(read_left(&out), (Some(AT), Some(0), true), "{out}");
+        }
+        // Late, the last date itself being left out.
+        let ics = daily("RRULE:FREQ=DAILY;COUNT=3", "EXDATE:20260903T070000Z");
+        let out = advance(&ics, None, None, None, BERLIN, NOW).unwrap();
+        assert_eq!(read_left(&out), (Some(AT + DAY), Some(0), true), "{out}");
     }
 
     #[test]
