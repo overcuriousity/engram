@@ -207,6 +207,8 @@ pub struct Run {
     pub skipped: i64,
     /// A person agreed to repeating to-dos coming in.
     pub series_ok: bool,
+    /// They were asked and have not agreed yet. Kept in the same column.
+    pub series_asked: bool,
 }
 
 impl Default for Run {
@@ -223,6 +225,7 @@ impl Default for Run {
             held_back: false,
             skipped: 0,
             series_ok: false,
+            series_asked: false,
         }
     }
 }
@@ -735,12 +738,18 @@ impl Store {
             shown: r.shown,
             held_back: r.held_back != 0,
             skipped: r.skipped,
-            series_ok: r.series_ok != 0,
+            series_ok: r.series_ok == 1,
+            series_asked: r.series_ok == 2,
         })
         .unwrap_or_default())
     }
 
     pub async fn save_todo_run(&self, r: &Run) -> Result<()> {
+        let series_ok = match (r.series_ok, r.series_asked) {
+            (true, _) => 1,
+            (false, true) => 2,
+            (false, false) => 0,
+        };
         sqlx::query!(
             "INSERT OR REPLACE INTO todo_sync (id, phase, last_ok, failures, next_try, problem,
                                                account, lists, shown, held_back,
@@ -756,7 +765,7 @@ impl Store {
             &r.shown,
             r.held_back,
             r.skipped,
-            r.series_ok
+            series_ok
         )
         .execute(&self.pool)
         .await?;
@@ -1341,6 +1350,7 @@ pub(crate) mod tests {
             held_back: true,
             skipped: 1,
             series_ok: true,
+            series_asked: false,
         };
         core.store.save_todo_run(&r).await.unwrap();
         r.failures = 3;
@@ -1364,6 +1374,7 @@ pub(crate) mod tests {
                 held_back: false,
                 skipped: 0,
                 series_ok: false,
+                series_asked: true,
             };
             core.store.save_todo_run(&r).await.unwrap();
             core.store.renew_todo_run().await.unwrap();
@@ -1372,6 +1383,7 @@ pub(crate) mod tests {
                 last_ok: r.last_ok,
                 account: r.account,
                 lists: r.lists,
+                series_asked: true,
                 ..Run::default()
             };
             assert_eq!(core.store.todo_run().await.unwrap(), want);

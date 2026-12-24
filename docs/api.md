@@ -278,8 +278,9 @@ reminder, which stands at the open date.
   the month, "second Tuesday" or "last Friday" of a month, and an end by date or count. It cannot
   follow hourly rules, several days of the month or its last day, yearly rules by weekday, or
   dates added singly (`RDATE`). Such to-dos stay untouched, and the page names them.
-- An account connected before engram synced repeating to-dos is asked once more: the page lists
-  those that would come in, and they wait for **Start** while everything else keeps syncing.
+- An account connected before engram synced repeating to-dos is asked once more if there are any:
+  the page lists those that would come in, and they wait for **Start** while everything else keeps
+  syncing.
 
 **Not synced.** Appointments, in either direction, and the dates engram reads out of notes.
 To-dos that repeat in a way engram cannot follow; one that gets such a rule later loses

@@ -2052,3 +2052,59 @@ async fn the_question_outlasts_a_failure_a_pause_and_a_restore() {
     w.answer(Answer::Start).await;
     assert_eq!((w.waits().await.len(), w.open().await), (0, 3));
 }
+
+/// The only one is ticked on the BOOX calendar, which drops its rule, or deleted, before anybody
+/// answered.
+#[tokio::test]
+async fn a_question_that_lost_its_todos_is_no_consent() {
+    for ticked in [true, false] {
+        let w = running(1).await;
+        w.update().await;
+        put_weekly(&w.nc, "r1", "Take out the bins");
+        w.once().await;
+        assert_eq!(w.waits().await.len(), 1);
+        if ticked {
+            put(&w.nc, "tasks", "r1", "Take out the bins");
+            w.tick("r1");
+        } else {
+            w.nc.delete("tasks", "r1");
+        }
+        w.once().await;
+        w.once().await;
+        assert!(w.waits().await.is_empty(), "ticked: {ticked}");
+        assert!(!w.agreed().await, "ticked: {ticked}");
+        w.answer_to(Answer::Start, "").await;
+        assert!(!w.agreed().await, "there is nothing to say Start to");
+        // Clears what was shown, as a stored account does.
+        w.store_account(&w.account().await).await;
+        w.once().await;
+
+        put_weekly(&w.nc, "r2", "Water the plants");
+        w.once().await;
+        assert_eq!(w.waits().await, ["Water the plants"], "ticked: {ticked}");
+        assert_eq!(w.open().await, 1);
+        w.answer(Answer::Start).await;
+        assert_eq!((w.waits().await.len(), w.open().await), (0, 2));
+    }
+}
+
+/// Removed in engram, and given a rule there before the next pass.
+#[tokio::test]
+async fn a_removed_reminder_that_repeats_there_now_waits_too() {
+    let w = running(2).await;
+    w.update().await;
+    w.delete(1, true).await;
+    put_weekly(&w.nc, "u0", "Errand 0");
+    for _ in 0..2 {
+        w.once().await;
+        assert_eq!(w.waits().await, ["Errand 0"]);
+        assert_eq!(open_in(&w.core).await, ["Errand 1"]);
+        assert!(w.nc.get("tasks", "u0").is_some());
+    }
+    w.answer(Answer::Start).await;
+    assert_eq!(open_in(&w.core).await, errands(0..2));
+    assert!(w.waits().await.is_empty());
+    // One that comes back takes the series on in the pass after.
+    w.once().await;
+    w.is_quiet("started").await;
+}

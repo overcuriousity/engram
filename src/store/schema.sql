@@ -1053,7 +1053,7 @@ CREATE TABLE IF NOT EXISTS todo_sync (
   held_back INTEGER NOT NULL DEFAULT 0,
   -- Entries the last pass left out because Nextcloud failed on them.
   skipped   INTEGER NOT NULL DEFAULT 0,
-  -- 1: a person agreed to repeating to-dos coming in.
+  -- 1: a person agreed to repeating to-dos coming in. 2: they were asked and have not answered.
   series_ok INTEGER NOT NULL DEFAULT 0
 );
 

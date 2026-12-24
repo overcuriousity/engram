@@ -579,16 +579,18 @@ impl<'a> Sync<'a> {
     }
 
     /// Before a person agreed to repeating to-dos, those that would come in are taken out of the
-    /// plan and shown. With none there is nothing to ask, now or when somebody adds the first.
+    /// plan and shown. With none there is nothing to ask, now or when somebody adds the first; but
+    /// a question that lost its to-dos before it was answered is asked again with the next one.
     fn hold_series(&self, run: &mut Run, plan: &mut Plan) {
         if run.series_ok {
             return;
         }
         let mut new = plan.new_series();
         if new.is_empty() {
-            run.series_ok = !plan.is_partial;
+            run.series_ok = !plan.is_partial && !run.series_asked;
             return;
         }
+        run.series_asked = true;
         plan.hold_new_series();
         // In whatever order they are listed, it is the same question.
         new.sort();
