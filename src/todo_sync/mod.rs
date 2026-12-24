@@ -1,5 +1,8 @@
 //! engram's reminders and Nextcloud's to-dos, kept the same.
 
+pub mod client;
+#[cfg(test)]
+pub mod fake;
 pub mod ical;
 pub mod merge;
 
@@ -11,4 +14,58 @@ pub struct Side {
     pub due: Option<i64>,
     pub all_day: bool,
     pub done: bool,
+}
+
+/// One person's Nextcloud, as entered in Settings, and what takes part.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct Account {
+    pub url: String,
+    pub user: String,
+    pub password: String,
+    /// The hrefs of the ticked lists.
+    pub lists: Vec<String>,
+    /// The href of the list new reminders go to.
+    pub target: String,
+    pub paused: bool,
+}
+
+impl Account {
+    /// Which account the links belong to, so that connecting it again continues with them.
+    pub fn key(&self) -> String {
+        format!("{}@{}", self.user, self.url)
+    }
+}
+
+/// Neither address, names nor password: the hrefs hold the user name too.
+impl std::fmt::Debug for Account {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Account")
+            .field("lists", &self.lists.len())
+            .field("paused", &self.paused)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why Nextcloud could not be read or written. Shown on the page and logged, so no text of these
+/// carries anything of the account or of an entry.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TodoError {
+    #[error("Nextcloud refused the user name or password.")]
+    Auth,
+    #[error("Nextcloud refused the request.")]
+    Refused,
+    #[error("Nextcloud has no such list or entry.")]
+    NotFound,
+    #[error("The entry was changed in Nextcloud meanwhile.")]
+    Changed,
+    #[error("Nextcloud answered with status {0}.")]
+    Status(u16),
+    #[error("Nextcloud could not be reached.")]
+    Unreachable,
+    #[error("Nextcloud redirected to another address or too many times; not followed.")]
+    Redirect,
+    #[error("Nextcloud sent an answer that could not be read.")]
+    Unreadable,
+    #[error("No to-do list was found for this account.")]
+    NoLists,
 }
