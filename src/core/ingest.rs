@@ -1641,55 +1641,63 @@ impl Core {
     /// re-reads, or puts back a linked reminder as it was. Returns whether the refusal removed
     /// anything.
     pub async fn set_reminder(&self, artifact_id: &str, on: bool) -> Result<bool> {
-        let art = self.store.get_artifact(artifact_id).await?;
-        if on && self.store.restore_dropped(artifact_id).await? {
+        use crate::store::todo_links::Restored;
+        if !on {
+            return self.refuse_reminder(artifact_id, false, None).await;
+        }
+        let restored = self.store.undo_removal(artifact_id).await?;
+        let back = restored != Restored::Nothing;
+        if back {
             self.store.rearm_remind().await?;
+        }
+        if restored == Restored::All {
             return Ok(true);
         }
-        let intent = crate::core::moments::Intent::Remind;
-        let Some(cid) = art.corpus_id.as_deref() else {
-            // A merge has no corpus, but `carry_moments` moves due rows onto it: `off` still
-            // deletes them.
-            if on {
-                return Ok(false);
-            }
-            let gone = self.forget_refused_due(artifact_id).await?;
-            self.store.rearm_remind().await?;
-            return Ok(gone > 0);
+        let art = match self.store.get_artifact(artifact_id).await {
+            // Undone under an id the note no longer has.
+            Err(Error::NotFound) if back => return Ok(true),
+            art => art?,
         };
-        let src = self.store.get_corpus(cid).await?;
-        let mut meta = src.metadata.clone();
-        if on {
-            // One question, shared with the band's undo; see `reminder_reread`.
-            let Some(idx) = self.reminder_reread(artifact_id).await? else {
-                return Ok(false);
-            };
-            crate::core::moments::allow_intent(&mut meta, intent);
-            self.store.set_corpus_metadata(cid, &meta).await?;
-            // Armed as every automatic arming is: `enqueue_seq` would rewrite a `running` row and
-            // double the work.
-            self.store.reset_segment(cid, idx, true).await?;
-            self.store
-                .rearm_idle_seq(
-                    Stage::SegmentWindow,
-                    "segment",
-                    &crate::jobs::window::unit_target(cid, idx),
-                    idx,
-                )
-                .await?;
-            return Ok(true);
-        }
-        crate::core::moments::refuse_intent(&mut meta, intent);
+        // One question, shared with the band's undo; see `reminder_reread`.
+        let (Some(cid), Some(idx)) = (
+            art.corpus_id.as_deref(),
+            self.reminder_reread(artifact_id).await?,
+        ) else {
+            return Ok(back);
+        };
+        let mut meta = self.store.get_corpus(cid).await?.metadata;
+        crate::core::moments::allow_intent(&mut meta, crate::core::moments::Intent::Remind);
         self.store.set_corpus_metadata(cid, &meta).await?;
-        let gone = self.forget_refused_due(artifact_id).await?;
-        self.store.rearm_remind().await?;
-        Ok(gone > 0)
+        // Armed as every automatic arming is: `enqueue_seq` would rewrite a `running` row and
+        // double the work.
+        self.store.reset_segment(cid, idx, true).await?;
+        self.store
+            .rearm_idle_seq(
+                Stage::SegmentWindow,
+                "segment",
+                &crate::jobs::window::unit_target(cid, idx),
+                idx,
+            )
+            .await?;
+        Ok(true)
     }
 
-    /// The linked ones first, each remembered: the sync deletes their to-dos.
-    async fn forget_refused_due(&self, artifact_id: &str) -> Result<u64> {
-        let linked = self.store.drop_linked_due(artifact_id, false).await?;
-        Ok(linked + self.store.delete_refused_due(artifact_id).await?)
+    /// One press: the refusal is recorded first, then the rows go as `Store::remove_due` says.
+    pub(crate) async fn refuse_reminder(
+        &self,
+        artifact_id: &str,
+        set_too: bool,
+        pressed: Option<&str>,
+    ) -> Result<bool> {
+        // A merge has no corpus, but `carry_moments` moves due rows onto it: they go all the same.
+        if let Some(cid) = self.store.get_artifact(artifact_id).await?.corpus_id {
+            let mut meta = self.store.get_corpus(&cid).await?.metadata;
+            crate::core::moments::refuse_intent(&mut meta, crate::core::moments::Intent::Remind);
+            self.store.set_corpus_metadata(&cid, &meta).await?;
+        }
+        let gone = self.store.remove_due(artifact_id, set_too, pressed).await?;
+        self.store.rearm_remind().await?;
+        Ok(gone > 0)
     }
 
     /// One reminder said not to be one. A row somebody set stays, unless it is linked to a to-do:
@@ -1705,11 +1713,9 @@ impl Core {
                 .can_be_a_reminder(&m.artifact_id)
                 .await
                 .unwrap_or(false);
-        let mut removed = self.set_reminder(&m.artifact_id, false).await?;
-        if linked && self.store.drop_linked(moment_id).await? {
-            self.store.rearm_remind().await?;
-            removed = true;
-        }
+        let removed = self
+            .refuse_reminder(&m.artifact_id, false, Some(moment_id))
+            .await?;
         self.store
             .undo_action_on(
                 moment_id,

@@ -303,7 +303,7 @@ impl Store {
     }
 }
 
-/// On a connection, so `drop_linked` keeps the row it deletes.
+/// On a connection, so `drop_linked` reads in its own transaction.
 pub(super) async fn moment_on(
     conn: &mut sqlx::SqliteConnection,
     id: &str,
@@ -835,19 +835,6 @@ impl Store {
         .rows_affected())
     }
 
-    /// The operator's button: removes every stage-made row including `armed`, history or not.
-    /// `set` and done rows stay. Returns whether anything went.
-    pub async fn delete_refused_due(&self, artifact_id: &str) -> Result<u64> {
-        Ok(sqlx::query!(
-            "DELETE FROM moments
-              WHERE artifact_id = ? AND kind = 'due' AND source <> 'set' AND done_at IS NULL",
-            artifact_id
-        )
-        .execute(&self.pool)
-        .await?
-        .rows_affected())
-    }
-
     /// The horizon and order use the effective (snoozed) instant, as `uncovered` and
     /// `next_notify_at` push on it.
     pub async fn open_due(&self, now: i64, to: i64) -> Result<Vec<DueRow>> {
@@ -1092,17 +1079,6 @@ impl Store {
         .await?
         .rows_affected()
             > 0)
-    }
-
-    /// Unlike `delete_refused_due`, spares nothing: the operator is taking back their own.
-    pub async fn delete_open_due(&self, artifact_id: &str) -> Result<u64> {
-        Ok(sqlx::query!(
-            "DELETE FROM moments WHERE artifact_id = ? AND kind = 'due' AND done_at IS NULL",
-            artifact_id
-        )
-        .execute(&self.pool)
-        .await?
-        .rows_affected())
     }
 
     /// `source = 'armed'` and untouched only: a row this completion did not create, or with a
