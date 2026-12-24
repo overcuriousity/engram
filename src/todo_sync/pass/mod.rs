@@ -83,7 +83,7 @@ struct Entry {
 }
 
 impl Pair {
-    fn finished(&self) -> bool {
+    pub fn finished(&self) -> bool {
         self.link.base.done || self.local.is_done()
     }
 

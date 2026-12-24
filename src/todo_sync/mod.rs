@@ -6,6 +6,7 @@ pub mod fake;
 pub mod ical;
 pub mod merge;
 pub mod pass;
+pub mod run;
 
 /// What both sides are compared by. `due` is an instant; `all_day` says it stands for a whole day.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -18,7 +19,7 @@ pub struct Side {
 }
 
 /// One person's Nextcloud, as entered in Settings, and what takes part.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Account {
     pub url: String,
     pub user: String,

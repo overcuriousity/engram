@@ -123,10 +123,13 @@ fn remove_if_present(path: &Path) -> Result<()> {
     }
 }
 
-/// A byte copy is whole: the source is an archive copy with no WAL. A leftover `dst` is replaced.
+/// A byte copy is whole: the source is an archive copy with no WAL. A leftover `dst` is replaced,
+/// and its logs go first: SQLite would play an interrupted restore's into the new copy.
 pub fn stage(src: &Path, dst: &Path, sha256: &str) -> Result<()> {
     let io = |p: &Path, e: std::io::Error| Error::Store(format!("{}: {e}", p.display()));
-    remove_if_present(dst)?;
+    for ext in ["-journal", "-wal", "-shm", ""] {
+        remove_if_present(&with_suffix(dst, ext))?;
+    }
     let staged = (|| {
         let mut from = std::fs::File::open(src).map_err(|e| io(src, e))?;
         let mut to = create_private(dst)?;
@@ -238,6 +241,23 @@ pub(crate) mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(left, ["t.db"], "{left:?}");
+    }
+
+    #[test]
+    fn staging_removes_the_logs_of_an_interrupted_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, dst) = (dir.path().join("a.db"), dir.path().join("t.db.restoring"));
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(&dst, b"half").unwrap();
+        for ext in ["-journal", "-wal", "-shm"] {
+            std::fs::write(with_suffix(&dst, ext), b"stale").unwrap();
+        }
+        let (sha, _) = super::super::manifest::sha256_file(&src).unwrap();
+
+        stage(&src, &dst, &sha).unwrap();
+
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[tokio::test]

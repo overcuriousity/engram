@@ -716,9 +716,10 @@ async fn main() -> anyhow::Result<()> {
     // Sweeps re-arm themselves in the queue; repair recovers that schedule, so it stays outside.
     let repair =
         engram::core::background::spawn_repair_ticker(tenants.clone(), shutdown_rx.clone());
+    let todos = engram::todo_sync::run::spawn_ticker(tenants.clone(), shutdown_rx.clone());
     let mut handles = engram::jobs::Worker::spawn(tenants.clone(), cfg.server.workers, shutdown_rx);
-    // Joined with the workers, so shutdown does not drop it mid-enqueue.
-    handles.push(repair);
+    // Joined with the workers, so shutdown does not drop them mid-enqueue.
+    handles.extend([repair, todos]);
 
     let listener = tokio::net::TcpListener::bind(&cfg.server.bind).await?;
     tracing::info!(bind = %listener.local_addr()?, mode = ?cfg.auth.mode, "engram listening");

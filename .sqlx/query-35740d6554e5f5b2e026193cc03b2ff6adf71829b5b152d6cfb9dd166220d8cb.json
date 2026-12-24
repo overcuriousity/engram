@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT phase, last_ok, failures, next_try, problem FROM todo_sync WHERE id = 1",
+  "query": "SELECT phase, last_ok, failures, next_try, problem, account, lists, shown\n               FROM todo_sync WHERE id = 1",
   "describe": {
     "columns": [
       {
@@ -57,6 +57,39 @@
             "name": "problem"
           }
         }
+      },
+      {
+        "name": "account",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_sync",
+            "name": "account"
+          }
+        }
+      },
+      {
+        "name": "lists",
+        "ordinal": 6,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_sync",
+            "name": "lists"
+          }
+        }
+      },
+      {
+        "name": "shown",
+        "ordinal": 7,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "todo_sync",
+            "name": "shown"
+          }
+        }
       }
     ],
     "parameters": {
@@ -67,8 +100,11 @@
       true,
       false,
       false,
+      true,
+      true,
+      true,
       true
     ]
   },
-  "hash": "a13f6d06eac40f8c574557d21499844530229914a52b36c0ca4cb1de55a346c3"
+  "hash": "35740d6554e5f5b2e026193cc03b2ff6adf71829b5b152d6cfb9dd166220d8cb"
 }

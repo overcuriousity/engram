@@ -175,6 +175,11 @@ pub struct Run {
     pub failures: i64,
     pub next_try: i64,
     pub problem: Option<String>,
+    /// `Account::key` of the account this speaks of.
+    pub account: Option<String>,
+    /// JSON, as `todo_sync::run` writes it; so is `shown`.
+    pub lists: Option<String>,
+    pub shown: Option<String>,
 }
 
 impl Default for Run {
@@ -185,6 +190,9 @@ impl Default for Run {
             failures: 0,
             next_try: 0,
             problem: None,
+            account: None,
+            lists: None,
+            shown: None,
         }
     }
 }
@@ -504,7 +512,8 @@ impl Store {
 
     pub async fn todo_run(&self) -> Result<Run> {
         Ok(sqlx::query!(
-            "SELECT phase, last_ok, failures, next_try, problem FROM todo_sync WHERE id = 1"
+            "SELECT phase, last_ok, failures, next_try, problem, account, lists, shown
+               FROM todo_sync WHERE id = 1"
         )
         .fetch_optional(&self.pool)
         .await?
@@ -514,19 +523,39 @@ impl Store {
             failures: r.failures,
             next_try: r.next_try,
             problem: r.problem,
+            account: r.account,
+            lists: r.lists,
+            shown: r.shown,
         })
         .unwrap_or_default())
     }
 
     pub async fn save_todo_run(&self, r: &Run) -> Result<()> {
         sqlx::query!(
-            "INSERT OR REPLACE INTO todo_sync (id, phase, last_ok, failures, next_try, problem)
-             VALUES (1, ?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO todo_sync (id, phase, last_ok, failures, next_try, problem,
+                                               account, lists, shown)
+             VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)",
             &r.phase,
             r.last_ok,
             r.failures,
             r.next_try,
-            &r.problem
+            &r.problem,
+            &r.account,
+            &r.lists,
+            &r.shown
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// After a person stored the account: what was wrong with it, or shown for it, no longer
+    /// counts. One statement, so that it need not wait for a pass.
+    pub async fn renew_todo_run(&self) -> Result<()> {
+        sqlx::query!(
+            "UPDATE todo_sync
+                SET phase = CASE phase WHEN 'stopped' THEN 'running' ELSE phase END,
+                    failures = 0, next_try = 0, problem = NULL, shown = NULL"
         )
         .execute(&self.pool)
         .await?;
@@ -996,11 +1025,41 @@ pub(crate) mod tests {
             failures: 2,
             next_try: 9,
             problem: Some("Nextcloud did not answer.".into()),
+            account: Some(ACCOUNT.into()),
+            lists: Some("[]".into()),
+            shown: Some("{}".into()),
         };
         core.store.save_todo_run(&r).await.unwrap();
         r.failures = 3;
         core.store.save_todo_run(&r).await.unwrap();
         assert_eq!(core.store.todo_run().await.unwrap(), r);
+    }
+
+    #[tokio::test]
+    async fn a_stored_account_starts_a_stopped_sync_again_and_no_other() {
+        let core = test_core().await;
+        for (before, after) in [("stopped", "running"), ("held", "held")] {
+            let r = Run {
+                phase: before.into(),
+                last_ok: Some(5),
+                failures: 2,
+                next_try: 9,
+                problem: Some("Nextcloud did not answer.".into()),
+                account: Some(ACCOUNT.into()),
+                lists: Some("[]".into()),
+                shown: Some("{}".into()),
+            };
+            core.store.save_todo_run(&r).await.unwrap();
+            core.store.renew_todo_run().await.unwrap();
+            let want = Run {
+                phase: after.into(),
+                last_ok: r.last_ok,
+                account: r.account,
+                lists: r.lists,
+                ..Run::default()
+            };
+            assert_eq!(core.store.todo_run().await.unwrap(), want);
+        }
     }
 
     /// A person can press while a pass still holds the link as it read it.

@@ -87,6 +87,8 @@ pub struct Tenants {
     /// The gate and the decode permits every tenant's `Core` is built in front of.
     shared: crate::core::Shared,
     live: Mutex<HashMap<String, crate::web::live::Live>>,
+    /// Has the to-do sync look now and not at its next minute.
+    todo_wake: tokio::sync::Notify,
     /// Whether one tenant answers for every subject; see `Tenants::single`.
     solo: bool,
     #[cfg(feature = "contained")]
@@ -113,6 +115,7 @@ impl Tenants {
             provisioning: Mutex::new(HashMap::new()),
             working: Mutex::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
+            todo_wake: tokio::sync::Notify::new(),
             solo: false,
             #[cfg(feature = "contained")]
             local: None,
@@ -123,6 +126,15 @@ impl Tenants {
     /// Whether this instance can generate now: always on a server; a phone gates it.
     pub fn generation(&self) -> Arc<std::sync::atomic::AtomicBool> {
         self.generation.clone()
+    }
+
+    /// A press made while a pass runs is kept for the next one.
+    pub fn wake_todo_sync(&self) {
+        self.todo_wake.notify_one();
+    }
+
+    pub async fn todo_sync_woken(&self) {
+        self.todo_wake.notified().await;
     }
 
     pub fn control(&self) -> &Control {

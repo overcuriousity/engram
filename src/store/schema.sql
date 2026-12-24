@@ -1036,7 +1036,13 @@ CREATE TABLE IF NOT EXISTS todo_sync (
   last_ok  INTEGER,
   failures INTEGER NOT NULL DEFAULT 0,
   next_try INTEGER NOT NULL DEFAULT 0,
-  problem  TEXT
+  problem  TEXT,
+  -- The account this row speaks of, as in `todo_links`; another one starts anew.
+  account  TEXT,
+  -- The lists a person pressed Start for, as JSON; a further one asks again.
+  lists    TEXT,
+  -- `todo_sync::run::Shown` as JSON: what waits for a person's word.
+  shown    TEXT
 );
 
 -- Where a reaped artifact's text goes. Never read by search, FTS, or the
