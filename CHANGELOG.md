@@ -5,6 +5,8 @@ Versions are CalVer (`YYYY.MMDD.N`); the release workflow turns `[Unreleased]` i
 
 ## [Unreleased]
 
+## [2026.1224.0] - 2026-12-24
+
 ### Added
 - Reminders sync with Nextcloud's to-dos, both ways. Each person connects in Settings → Nextcloud reminders with an app password, ticks the lists, sees what would be added and presses Start. A to-do becomes a note; engram's open reminders go to one list you choose, with an alarm at the due time. When a pass would delete much at once, and after a restored backup, the sync waits for your answer. Appointments and repeating to-dos made in Nextcloud are not synced. [docs/api.md](docs/api.md#nextcloud-reminders)
 
