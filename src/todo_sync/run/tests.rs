@@ -453,6 +453,24 @@ async fn keep_and_restore_restores() {
     }
 }
 
+/// A write of a stopped answer that lands after the look: nothing is done unseen, and the next
+/// answer goes through.
+#[tokio::test]
+async fn what_was_kept_only_after_the_look_is_shown_before_it_goes_out() {
+    let w = running(8).await;
+    w.delete(6, false).await;
+    w.once().await;
+    let key = w.account().await.key();
+    let kept = w.core.store.keep_todo_link(&key, "u0", true).await;
+    kept.unwrap();
+    w.answer(Answer::KeepAndRestore).await;
+    assert_eq!((w.phase().await, w.open().await), (Phase::Held, 8));
+    assert_eq!(w.nc.uids("tasks").len(), 2);
+    w.answer(Answer::KeepAndRestore).await;
+    assert_eq!((w.phase().await, w.open().await), (Phase::Running, 8));
+    assert_eq!(w.nc.uids("tasks").len(), 8);
+}
+
 /// An answer dropped at one point after another, as a stop of engram would.
 #[tokio::test]
 async fn an_answer_stopped_anywhere_is_kept_to_or_asked_for_again() {
@@ -487,8 +505,12 @@ async fn an_answer_stopped_anywhere_is_kept_to_or_asked_for_again() {
                 .await;
                 drop(work);
                 w.once().await;
-                if w.phase().await == Phase::Held {
-                    w.answer(a).await;
+                // Twice at most: a write that was under way when the answer was dropped can land
+                // after this look, and what was not shown is asked about again.
+                for _ in 0..2 {
+                    if w.phase().await == Phase::Held {
+                        w.answer(a).await;
+                    }
                 }
                 let case = format!("{a:?}, in engram: {in_engram}, after {turns}");
                 let want = if a == Answer::DeleteThem { 2 } else { 8 };

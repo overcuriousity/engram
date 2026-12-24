@@ -34,7 +34,7 @@
 {% if let Some(a) = nc.account %}
 <p class="break-long"><span class="mono">{{ a.server }}</span> · {{ a.user }}</p>
 {% if a.plain_http %}
-<div class="oc-notice oc-notice--warning" role="status">{{ crate::web::icons::icon("triangle-alert", 16) }}<span class="oc-notice__text">This address starts with http://, so the password travels unencrypted.</span></div>
+<div class="oc-notice oc-notice--warning" role="status">{{ crate::web::icons::icon("triangle-alert", 16) }}<span class="oc-notice__text">This address has no https, so the password travels unencrypted.</span></div>
 {% endif %}
 {% if let Some(s) = a.standing %}
 {% include "_nextcloud_state.html" %}
