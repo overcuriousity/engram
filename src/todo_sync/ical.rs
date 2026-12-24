@@ -387,17 +387,15 @@ impl Edit<'_> {
         self.set(name, &params, &escape(text));
     }
 
-    fn set_due(&mut self, due: Option<i64>) {
+    fn set_due(&mut self, due: Option<i64>, default_tz: Tz) {
         let (lines, todo) = (self.lines, self.todo);
         self.remove("DURATION");
         let Some(at) = due else {
             return self.remove("DUE");
         };
-        // There is no default zone here: days, floating times and unknown zones count as UTC,
-        // which is only used to measure how far things moved.
-        let old = due_of(todo, lines, Tz::UTC);
+        let old = due_of(todo, lines, default_tz);
         let start_line = todo.find(lines, "DTSTART");
-        let start = start_line.and_then(|l| when(l, Tz::UTC));
+        let start = start_line.and_then(|l| when(l, default_tz));
         // The zone of the old due, else of the start, with the parameter as the file spells it.
         let source = todo.find(lines, "DUE").or(start_line);
         let zone = source.and_then(|l| {
@@ -405,7 +403,7 @@ impl Edit<'_> {
                 .params
                 .iter()
                 .find(|p| p.to_ascii_uppercase().starts_with(";TZID="))?;
-            Some((when(l, Tz::UTC)?.zone?, param.as_str()))
+            Some((when(l, default_tz)?.zone?, param.as_str()))
         });
         let (params, value) = timed(at, zone);
         self.set("DUE", &params, &value);
@@ -417,7 +415,7 @@ impl Edit<'_> {
                 Some(at.saturating_sub(distance))
             } else {
                 start.day.map(|day| {
-                    let tz = zone.map_or(Tz::UTC, |z| z.0);
+                    let tz = zone.map_or(default_tz, |z| z.0);
                     day.and_hms_opt(DEFAULT_HOUR, 0, 0)
                         .and_then(|local| resolve_local(local, tz))
                         .unwrap_or(start.at)
@@ -432,8 +430,9 @@ impl Edit<'_> {
         let Some(old) = old else { return };
         // A day given an hour keeps its alarms' time of day: they move by whole days.
         let shift = match old.day {
-            Some(day) => chrono::DateTime::from_timestamp(at, 0)
-                .map_or(0, |d| (d.date_naive() - day).num_days() * 86_400),
+            Some(day) => chrono::DateTime::from_timestamp(at, 0).map_or(0, |d| {
+                (d.with_timezone(&default_tz).date_naive() - day).num_days() * 86_400
+            }),
             None => at.saturating_sub(old.at),
         };
         for &i in &todo.triggers {
@@ -478,7 +477,7 @@ impl Edit<'_> {
 }
 
 /// The entry with `change` made to it, every other line as it was. `None` where there is no VTODO.
-pub fn edit(ics: &str, change: &Change, now: i64) -> Option<String> {
+pub fn edit(ics: &str, change: &Change, default_tz: Tz, now: i64) -> Option<String> {
     let lines = content_lines(ics);
     let todos = vtodos(&lines);
     let todo = master(&todos, &lines)?;
@@ -496,7 +495,7 @@ pub fn edit(ics: &str, change: &Change, now: i64) -> Option<String> {
         e.set_text("DESCRIPTION", description);
     }
     if let Some(due) = change.due {
-        e.set_due(due);
+        e.set_due(due, default_tz);
     }
     if let Some(done) = change.done {
         e.set_done(done, now);
@@ -513,7 +512,7 @@ pub fn edit(ics: &str, change: &Change, now: i64) -> Option<String> {
 }
 
 /// A whole new entry, with an alarm at its due time.
-pub fn create(uid: &str, side: &Side, link: Option<&str>, now: i64) -> String {
+pub fn create(uid: &str, side: &Side, link: Option<&str>, tz: Tz, now: i64) -> String {
     let mut out = String::new();
     let mut line = |head: &str, value: &str| out.push_str(&written(head, value, "\r\n"));
     line("BEGIN", "VCALENDAR");
@@ -533,9 +532,9 @@ pub fn create(uid: &str, side: &Side, link: Option<&str>, now: i64) -> String {
     }
     if let Some(at) = side.due {
         if side.all_day {
-            // 09:00 somewhere: three hours on is still that day from UTC-11 to UTC+12.
-            let day = chrono::DateTime::from_timestamp(at.saturating_add(3 * 3_600), 0)
-                .unwrap_or_default();
+            let day = chrono::DateTime::from_timestamp(at, 0)
+                .unwrap_or_default()
+                .with_timezone(&tz);
             line("DUE;VALUE=DATE", &day.format("%Y%m%d").to_string());
         } else {
             line("DUE", &utc(at));
@@ -645,7 +644,7 @@ mod tests {
     fn a_start_and_a_duration_say_when_it_is_due() {
         let ics = todo(&["DTSTART:20260901T060000Z", "DURATION:PT1H"]);
         assert_eq!(read_berlin(&ics).side.due, Some(AT));
-        let moved = edit(&ics, &due_to(AT + 3_600), NOW).unwrap();
+        let moved = edit(&ics, &due_to(AT + 3_600), BERLIN, NOW).unwrap();
         assert!(has(&moved, "DUE:20260901T080000Z"), "{moved}");
         assert!(has(&moved, "DTSTART:20260901T060000Z"));
         assert!(!moved.contains("DURATION"));
@@ -676,10 +675,10 @@ mod tests {
         let ics = todo(&["STATUS:CANCELLED"]);
         assert!(read_berlin(&ics).side.done);
         assert!(has(
-            &edit(&ics, &done(true), NOW).unwrap(),
+            &edit(&ics, &done(true), BERLIN, NOW).unwrap(),
             "STATUS:CANCELLED"
         ));
-        let open = edit(&ics, &done(false), NOW).unwrap();
+        let open = edit(&ics, &done(false), BERLIN, NOW).unwrap();
         assert!(has(&open, "STATUS:NEEDS-ACTION") && !open.contains("CANCELLED"));
     }
 
@@ -698,7 +697,7 @@ mod tests {
             description: Some("mine".into()),
             ..Change::default()
         };
-        let out = edit(&ics, &change, NOW).unwrap();
+        let out = edit(&ics, &change, BERLIN, NOW).unwrap();
         assert!(has(&out, "DESCRIPTION:ring"));
         assert!(
             out.find("DESCRIPTION:mine").unwrap() < out.find("BEGIN:VALARM").unwrap(),
@@ -716,7 +715,7 @@ mod tests {
         ] {
             assert_eq!(read(&ics, BERLIN), None, "{ics:?}");
         }
-        assert_eq!(edit("", &done(true), NOW), None);
+        assert_eq!(edit("", &done(true), BERLIN, NOW), None);
     }
 
     #[test]
@@ -761,7 +760,7 @@ mod tests {
                 &format!("LAST-MODIFIED:{stamp}"),
             )
             .replace("SEQUENCE:4", "SEQUENCE:5");
-        assert_eq!(edit(&before, &change, NOW).unwrap(), expected);
+        assert_eq!(edit(&before, &change, BERLIN, NOW).unwrap(), expected);
     }
 
     #[test]
@@ -771,18 +770,18 @@ mod tests {
             description: Some("new".into()),
             ..Change::default()
         };
-        let out = edit(&ics, &change, NOW).unwrap();
+        let out = edit(&ics, &change, BERLIN, NOW).unwrap();
         assert!(has(&out, "DESCRIPTION;LANGUAGE=en:new"), "{out}");
     }
 
     #[test]
     fn done_and_back() {
-        let closed = edit(&todo(&["SUMMARY:s"]), &done(true), NOW).unwrap();
+        let closed = edit(&todo(&["SUMMARY:s"]), &done(true), BERLIN, NOW).unwrap();
         assert!(has(&closed, "STATUS:COMPLETED"));
         assert!(has(&closed, &format!("COMPLETED:{}", utc(NOW))));
         assert!(has(&closed, "PERCENT-COMPLETE:100"));
         assert!(read_berlin(&closed).side.done);
-        let open = edit(&closed, &done(false), NOW).unwrap();
+        let open = edit(&closed, &done(false), BERLIN, NOW).unwrap();
         assert!(has(&open, "STATUS:NEEDS-ACTION"));
         assert!(has(&open, "PERCENT-COMPLETE:0"));
         assert!(!open.contains("COMPLETED:"));
@@ -792,13 +791,13 @@ mod tests {
     #[test]
     fn a_moved_due_keeps_its_zone() {
         let berlin = todo(&["DUE;TZID=Europe/Berlin:20260901T090000"]);
-        let out = edit(&berlin, &due_to(AT + 3_600), NOW).unwrap();
+        let out = edit(&berlin, &due_to(AT + 3_600), BERLIN, NOW).unwrap();
         assert!(has(&out, "DUE;TZID=Europe/Berlin:20260901T100000"), "{out}");
         let nowhere = todo(&["DUE;TZID=Nowhere:20260901T090000"]);
-        let out = edit(&nowhere, &due_to(AT), NOW).unwrap();
+        let out = edit(&nowhere, &due_to(AT), BERLIN, NOW).unwrap();
         assert!(has(&out, "DUE:20260901T070000Z"), "{out}");
         let day = todo(&["DUE;VALUE=DATE:20260901"]);
-        let out = edit(&day, &due_to(AT), NOW).unwrap();
+        let out = edit(&day, &due_to(AT), BERLIN, NOW).unwrap();
         assert!(has(&out, "DUE:20260901T070000Z"), "{out}");
         assert!(!read_berlin(&out).side.all_day);
     }
@@ -808,19 +807,19 @@ mod tests {
         // 01:30 UTC on 2026-10-25 is the second 02:30 in Berlin.
         let at = 1_792_891_800;
         let ics = todo(&["DUE;TZID=Europe/Berlin:20260901T090000"]);
-        let out = edit(&ics, &due_to(at), NOW).unwrap();
+        let out = edit(&ics, &due_to(at), BERLIN, NOW).unwrap();
         assert_eq!(read_berlin(&out).side.due, Some(at), "{out}");
     }
 
     #[test]
     fn a_due_can_be_added_and_taken_away() {
-        let added = edit(&todo(&["SUMMARY:s"]), &due_to(AT), NOW).unwrap();
+        let added = edit(&todo(&["SUMMARY:s"]), &due_to(AT), BERLIN, NOW).unwrap();
         assert!(has(&added, "DUE:20260901T070000Z"), "{added}");
         let none = Change {
             due: Some(None),
             ..Change::default()
         };
-        let gone = edit(&added, &none, NOW).unwrap();
+        let gone = edit(&added, &none, BERLIN, NOW).unwrap();
         assert_eq!(read_berlin(&gone).side.due, None);
     }
 
@@ -835,7 +834,7 @@ mod tests {
             "TRIGGER:-PT5M",
             "END:VALARM",
         ]);
-        let out = edit(&ics, &due_to(AT + 3_600), NOW).unwrap();
+        let out = edit(&ics, &due_to(AT + 3_600), BERLIN, NOW).unwrap();
         assert!(
             has(&out, "TRIGGER;VALUE=DATE-TIME:20260901T073000Z"),
             "{out}"
@@ -849,19 +848,19 @@ mod tests {
             "DTSTART;TZID=Europe/Berlin:20260901T080000",
             "DUE;TZID=Europe/Berlin:20260901T090000",
         ]);
-        let out = edit(&timed, &due_to(AT - 86_400), NOW).unwrap();
+        let out = edit(&timed, &due_to(AT - 86_400), BERLIN, NOW).unwrap();
         assert!(
             has(&out, "DTSTART;TZID=Europe/Berlin:20260831T080000"),
             "{out}"
         );
-        let later = edit(&timed, &due_to(AT + 86_400), NOW).unwrap();
+        let later = edit(&timed, &due_to(AT + 86_400), BERLIN, NOW).unwrap();
         assert!(has(&later, "DTSTART;TZID=Europe/Berlin:20260901T080000"));
 
         // Start and due must be the same kind of value, or Nextcloud refuses the entry.
         let days = todo(&["DTSTART;VALUE=DATE:20260830", "DUE;VALUE=DATE:20260901"]);
-        let out = edit(&days, &due_to(AT), NOW).unwrap();
-        assert!(has(&out, "DTSTART:20260830T090000Z"), "{out}");
-        let out = edit(&days, &due_to(AT - 4 * 86_400), NOW).unwrap();
+        let out = edit(&days, &due_to(AT), BERLIN, NOW).unwrap();
+        assert!(has(&out, "DTSTART:20260830T070000Z"), "{out}");
+        let out = edit(&days, &due_to(AT - 4 * 86_400), BERLIN, NOW).unwrap();
         assert!(has(&out, "DTSTART:20260826T070000Z"), "{out}");
     }
 
@@ -875,7 +874,7 @@ mod tests {
             done: false,
         };
         let link = "https://engram.example/ui/artifacts/a1";
-        let ics = create("u9", &side, Some(link), NOW);
+        let ics = create("u9", &side, Some(link), BERLIN, NOW);
         assert!(has(&ics, "BEGIN:VALARM"));
         assert!(has(&ics, "ACTION:DISPLAY"));
         assert!(has(&ics, "TRIGGER;RELATED=END:PT0S"));
@@ -895,9 +894,48 @@ mod tests {
                 ..side.clone()
             },
         ] {
-            let ics = create("u9", &other, None, NOW);
+            let ics = create("u9", &other, None, BERLIN, NOW);
             assert_eq!(ics.contains("BEGIN:VALARM"), other.due.is_some());
             assert_eq!(read_berlin(&ics).side, other);
         }
+    }
+
+    #[test]
+    fn a_new_all_day_due_keeps_its_day_in_the_zone() {
+        for tz in [Tz::Pacific__Auckland, Tz::America__Los_Angeles] {
+            // 09:00 on 2026-12-01 there; in Auckland that is still 30 November in UTC.
+            let day = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+            let due = resolve_local(day.and_hms_opt(9, 0, 0).unwrap(), tz);
+            let side = Side {
+                title: "s".into(),
+                due,
+                all_day: true,
+                ..Side::default()
+            };
+            let ics = create("u9", &side, None, tz, NOW);
+            assert!(has(&ics, "DUE;VALUE=DATE:20261201"), "{tz}: {ics}");
+            assert_eq!(read(&ics, tz).unwrap().side, side);
+        }
+    }
+
+    #[test]
+    fn an_unknown_zone_is_the_default_one_when_things_move() {
+        let ics = todo(&[
+            "DTSTART;TZID=Nowhere:20260901T083000",
+            "DUE;TZID=Nowhere:20260901T090000",
+            "BEGIN:VALARM",
+            "TRIGGER;VALUE=DATE-TIME:20260901T063000Z",
+            "END:VALARM",
+        ]);
+        // 09:00 in Berlin is AT, so this is one hour later and nothing more.
+        let out = edit(&ics, &due_to(AT + 3_600), BERLIN, NOW).unwrap();
+        assert!(
+            has(&out, "TRIGGER;VALUE=DATE-TIME:20260901T073000Z"),
+            "{out}"
+        );
+        assert!(has(&out, "DTSTART;TZID=Nowhere:20260901T083000"), "{out}");
+        // A due before the start takes the start along, at its old distance.
+        let out = edit(&ics, &due_to(AT - 3_600), BERLIN, NOW).unwrap();
+        assert!(has(&out, "DTSTART:20260901T053000Z"), "{out}");
     }
 }
