@@ -178,6 +178,13 @@ impl Followup {
     }
 }
 
+/// See `Store::standing_of`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Standing {
+    pub todo: bool,
+    pub finished: bool,
+}
+
 /// A to-do on its way to being a note; see `Core::note_from_todo`.
 pub struct NewTodoNote<'a> {
     pub title: &'a str,
@@ -806,8 +813,8 @@ impl Store {
     }
 
     /// In the shape of a finished reading, so no stage finds anything left to do but the embed:
-    /// one window, done and never promoted, and one protected note over all of it. No shingles:
-    /// a capture is not held against a to-do that resembles it. The caller queues the embed.
+    /// one window, done and never promoted, and one note over all of it. `protected` stays a
+    /// person's mark: the origin alone keeps the base off this text. No shingles: a capture is not held against a to-do that resembles it. The caller queues the embed.
     pub async fn insert_todo_note(&self, n: NewTodoNote<'_>, mut link: Link) -> Result<Link> {
         let at = now();
         let mut src = Corpus {
@@ -865,9 +872,6 @@ impl Store {
         .await?
         .pop()
         .ok_or_else(|| Error::Internal("a to-do's note was not written".into()))?;
-        sqlx::query!("UPDATE artifacts SET protected = 1 WHERE id = ?", &note.id)
-            .execute(&mut *tx)
-            .await?;
         let moment_id = super::moments::insert_moment_on(
             &mut tx,
             &NewMoment {
@@ -916,17 +920,29 @@ impl Store {
         Ok(n > 0)
     }
 
-    pub async fn names_a_todo_note(&self, a_id: &str, b_id: &str) -> Result<bool> {
-        let n: i64 = sqlx::query_scalar!(
-            "SELECT COUNT(*) FROM artifacts a JOIN corpora c ON c.id = a.corpus_id
-              WHERE a.id IN (?, ?) AND c.origin = ?",
-            a_id,
-            b_id,
-            ORIGIN_TODO
+    /// Whether the note was made from a to-do, and whether it is finished: its last reminder was
+    /// ticked off, which retired its source, and none has been put on it since.
+    pub async fn standing_of(&self, artifact_id: &str) -> Result<Standing> {
+        let row = sqlx::query!(
+            r#"SELECT c.origin = ?1 AS "todo!: bool",
+                      c.retired_at IS NOT NULL AND NOT EXISTS (
+                          SELECT 1 FROM moments m JOIN artifacts h ON h.id = m.artifact_id
+                           WHERE m.kind = 'due' AND m.done_at IS NULL
+                             AND (m.artifact_id = a.id
+                                  OR COALESCE(m.origin_corpus_id, h.corpus_id) = c.id)
+                      ) AS "finished!: bool"
+                 FROM artifacts a JOIN corpora c ON c.id = a.corpus_id
+                WHERE a.id = ?2"#,
+            ORIGIN_TODO,
+            artifact_id
         )
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await?;
-        Ok(n > 0)
+        // A merge has no source of its own.
+        Ok(row.map_or_else(Standing::default, |r| Standing {
+            todo: r.todo,
+            finished: r.finished,
+        }))
     }
 
     /// Source, window and note together. The note's id where its own text or title changed and it

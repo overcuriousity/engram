@@ -1618,10 +1618,13 @@ impl Store {
 
     /// Shared verbatim by `reap_candidates` and `bury`'s re-check, so they cannot drift; binds
     /// three copies of `now - min_age_secs`. Aliased `art` because the reminder clause joins
-    /// `artifacts` again, and a merged candidate's corpora come from `artifact_sources`.
+    /// `artifacts` again, and a merged candidate's corpora come from `artifact_sources`. A to-do's
+    /// note (`ORIGIN_TODO`) is never a candidate: Nextcloud may open it again.
     const REAPABLE: &str = "(art.status != 'active' OR art.superseded_by IS NOT NULL)
                 AND art.status != 'trashed'
                 AND art.protected = 0
+                AND NOT EXISTS (SELECT 1 FROM corpora todo
+                                 WHERE todo.id = art.corpus_id AND todo.origin = 'nextcloud')
                 AND art.reaped_at IS NULL
                 AND art.retired_at IS NOT NULL AND art.retired_at < ?
                 AND NOT EXISTS (SELECT 1 FROM moments m

@@ -678,12 +678,49 @@ impl crate::core::Core {
                 .delete_armed_occurrence(&m.artifact_id, rule, next, m.label.as_deref())
                 .await?;
         }
+        // Before the row is open again: a failure here leaves it done, to be pressed once more.
+        if m.done_at.is_some() {
+            self.show_the_note_again(&m.artifact_id).await?;
+        }
         self.store.undo_done(id).await?;
         // Unconditional: a corpus that was never retired is already NULL here.
         if let Some(cid) = self.store.corpus_of_moment(id).await? {
             self.store.unretire_corpus(&cid).await?;
         }
         self.store.rearm_remind().await?;
+        Ok(())
+    }
+
+    /// A finished note may have been hidden for another. With a reminder open it is wanted, whoever
+    /// hid it: on a hidden note the reminder would never fire. Trash is left alone, and so is a note
+    /// a person retired.
+    async fn show_the_note_again(&self, artifact_id: &str) -> crate::error::Result<()> {
+        use crate::store::actions::{Kind, UndoneBy};
+        use crate::store::artifacts::ArtifactStatus;
+        let note = self.store.get_artifact(artifact_id).await?;
+        let kind = match note.status {
+            ArtifactStatus::Trashed => return Ok(()),
+            _ if note.superseded_by.is_some() => Kind::Supersede,
+            ArtifactStatus::Deprecated
+                if self
+                    .store
+                    .open_action_on(artifact_id, Kind::Discard)
+                    .await?
+                    .is_some() =>
+            {
+                Kind::Discard
+            }
+            _ => return Ok(()),
+        };
+        self.reactivate(artifact_id).await?;
+        self.store
+            .undo_action_on(
+                artifact_id,
+                kind,
+                UndoneBy::Evidence,
+                "its reminder was opened again",
+            )
+            .await?;
         Ok(())
     }
 

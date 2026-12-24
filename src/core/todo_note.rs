@@ -322,7 +322,11 @@ mod tests {
         let all = core.store.artifacts_for_corpus(&c.id).await.unwrap();
         assert_eq!(all.len(), 1);
         let n = &all[0];
-        assert!(n.in_results() && n.protected);
+        assert!(n.in_results());
+        assert!(
+            !n.protected,
+            "the mark is a person's; the origin keeps the text"
+        );
         assert_eq!(n.title.as_deref(), Some("Water the plants"));
         assert_eq!(n.text, "Water the plants\n\nThe fern first.");
         assert_eq!(l.note_text.as_deref(), Some(n.text.as_str()));
@@ -410,6 +414,13 @@ mod tests {
         crate::jobs::consolidate::run(&core).await.unwrap();
         drain(&core).await;
 
+        for l in [&a, &b] {
+            assert!(core.complete_moment(&l.moment_id).await.unwrap());
+        }
+        crate::jobs::consolidate::run(&core).await.unwrap();
+        crate::jobs::dedupe::carry_out(&core, &pair, "duplicate", "d")
+            .await
+            .unwrap();
         for l in [&a, &b] {
             assert!(note(&core, l).await.in_results());
             assert_eq!(moment(&core, l).await.unwrap().artifact_id, l.artifact_id);
@@ -767,6 +778,18 @@ mod tests {
             .unwrap();
     }
 
+    async fn near_identical(core: &Core, pair: i64) {
+        core.store
+            .set_pair_state(
+                pair,
+                PairState::NearIdentical,
+                None,
+                crate::store::pairs::DecidedBy::Model,
+            )
+            .await
+            .unwrap();
+    }
+
     async fn both_visible(core: &Core, l: &Link, ordinary: &str) {
         assert!(note(core, l).await.in_results());
         assert!(
@@ -785,21 +808,13 @@ mod tests {
             let (l, ordinary, pair) = beside_an_equal_note(&core).await;
             made_at(&core, &l.artifact_id, 100 + i64::from(todo_is_newer)).await;
             made_at(&core, &ordinary, 101 - i64::from(todo_is_newer)).await;
-            core.store
-                .set_pair_state(
-                    pair,
-                    PairState::NearIdentical,
-                    None,
-                    crate::store::pairs::DecidedBy::Model,
-                )
-                .await
-                .unwrap();
+            near_identical(&core, pair).await;
             crate::jobs::consolidate::run(&core).await.unwrap();
             both_visible(&core, &l, &ordinary).await;
             assert_eq!(
                 core.store.get_pair(pair).await.unwrap().state,
-                PairState::NoConflict,
-                "settled, not met again by every sweep"
+                PairState::NearIdentical,
+                "kept for when the to-do is finished"
             );
         }
     }
@@ -833,31 +848,216 @@ mod tests {
         assert!(core.store.get_artifact(&other).await.unwrap().in_results());
     }
 
+    /// Whether a sweep would have the pair judged.
+    async fn is_up_for_judging(core: &Core) -> bool {
+        !core
+            .store
+            .pairs_to_judge("era", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    }
+
     #[tokio::test]
-    async fn no_model_is_asked_whether_a_todo_repeats_a_note() {
+    async fn a_pair_with_an_open_todo_waits_unasked() {
         for pick in ["a_replaces_b", "b_replaces_a", "duplicate", "vacuous"] {
             let mut core = test_core().await;
             let (l, ordinary, pair) = beside_an_equal_note(&core).await;
             let decider = crate::jobs::dedupe::tests::deciding(&mut core, pick, 0.99);
-            // The mark is a person's to take off; the origin is not.
-            core.store
-                .set_protected(&l.artifact_id, false)
-                .await
-                .unwrap();
+            assert!(!is_up_for_judging(&core).await);
             crate::jobs::dedupe::run(&core, &pair.to_string())
                 .await
                 .unwrap();
             assert_eq!(decider.calls(), 0);
-            let settled = core.store.get_pair(pair).await.unwrap();
-            assert_eq!(settled.state, PairState::NoConflict);
 
-            // A decision made before this rule, on its way to being applied.
-            crate::jobs::dedupe::carry_out(&core, &settled, pick, "d")
+            // Reopened between the answer and the act.
+            let p = core.store.get_pair(pair).await.unwrap();
+            crate::jobs::dedupe::carry_out(&core, &p, pick, "d")
                 .await
                 .unwrap();
             both_visible(&core, &l, &ordinary).await;
-            assert!(!core.store.get_pair(pair).await.unwrap().synthesis_asked);
+            let p = core.store.get_pair(pair).await.unwrap();
+            assert_eq!(p.state, PairState::Pending, "settled, it is never asked");
+            assert!(!p.synthesis_asked);
+
+            assert!(core.complete_moment(&l.moment_id).await.unwrap());
+            assert!(is_up_for_judging(&core).await);
         }
+    }
+
+    /// The answer that hides `obsolete`, in the letters of this pair.
+    async fn replacing(core: &Core, pair: i64, obsolete: &str) -> &'static str {
+        if core.store.get_pair(pair).await.unwrap().a_id == obsolete {
+            "b_replaces_a"
+        } else {
+            "a_replaces_b"
+        }
+    }
+
+    /// A finished to-do hidden by the base behind the note it repeats.
+    async fn finished_and_hidden(core: &mut Core) -> (Link, String, i64) {
+        let (l, ordinary, pair) = beside_an_equal_note(core).await;
+        assert!(core.complete_moment(&l.moment_id).await.unwrap());
+        crate::jobs::dedupe::tests::deciding(core, "duplicate", 0.99);
+        crate::jobs::dedupe::run(core, &pair.to_string())
+            .await
+            .unwrap();
+        (l, ordinary, pair)
+    }
+
+    #[tokio::test]
+    async fn a_finished_todo_is_the_one_hidden() {
+        for todo_is_newer in [true, false] {
+            for same in [true, false] {
+                let mut core = test_core().await;
+                let (l, ordinary, pair) = beside_an_equal_note(&core).await;
+                made_at(&core, &l.artifact_id, 100 + i64::from(todo_is_newer)).await;
+                made_at(&core, &ordinary, 101 - i64::from(todo_is_newer)).await;
+                assert!(core.complete_moment(&l.moment_id).await.unwrap());
+                let pick = match same {
+                    true => "duplicate",
+                    false => replacing(&core, pair, &l.artifact_id).await,
+                };
+                crate::jobs::dedupe::tests::deciding(&mut core, pick, 0.99);
+                crate::jobs::dedupe::run(&core, &pair.to_string())
+                    .await
+                    .unwrap();
+
+                let n = note(&core, &l).await;
+                assert_eq!(
+                    n.superseded_by.as_deref(),
+                    Some(ordinary.as_str()),
+                    "{pick}"
+                );
+                assert_eq!(n.text, "Water the plants");
+                assert!(
+                    core.store
+                        .get_artifact(&ordinary)
+                        .await
+                        .unwrap()
+                        .in_results()
+                );
+                assert!(!core.store.get_pair(pair).await.unwrap().synthesis_asked);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_finished_todo_hides_nothing() {
+        for vacuous in [true, false] {
+            let mut core = test_core().await;
+            let (l, ordinary, pair) = beside_an_equal_note(&core).await;
+            made_at(&core, &ordinary, 100).await;
+            assert!(core.complete_moment(&l.moment_id).await.unwrap());
+            let pick = match vacuous {
+                true => "vacuous",
+                false => replacing(&core, pair, &ordinary).await,
+            };
+            crate::jobs::dedupe::tests::deciding(&mut core, pick, 0.99);
+            crate::jobs::dedupe::run(&core, &pair.to_string())
+                .await
+                .unwrap();
+            both_visible(&core, &l, &ordinary).await;
+            assert_eq!(
+                core.store.get_pair(pair).await.unwrap().state,
+                PairState::NoConflict
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_finished_todo_a_person_marked_stays() {
+        let mut core = test_core().await;
+        let (l, ordinary, pair) = beside_an_equal_note(&core).await;
+        core.store
+            .set_protected(&l.artifact_id, true)
+            .await
+            .unwrap();
+        assert!(core.complete_moment(&l.moment_id).await.unwrap());
+        crate::jobs::dedupe::tests::deciding(&mut core, "duplicate", 0.99);
+        crate::jobs::dedupe::run(&core, &pair.to_string())
+            .await
+            .unwrap();
+        both_visible(&core, &l, &ordinary).await;
+        near_identical(&core, pair).await;
+        crate::jobs::consolidate::run(&core).await.unwrap();
+        both_visible(&core, &l, &ordinary).await;
+    }
+
+    #[tokio::test]
+    async fn the_sweep_hides_a_finished_todo_whichever_is_newer() {
+        for todo_is_newer in [true, false] {
+            let core = test_core().await;
+            let (l, ordinary, pair) = beside_an_equal_note(&core).await;
+            made_at(&core, &l.artifact_id, 100 + i64::from(todo_is_newer)).await;
+            made_at(&core, &ordinary, 101 - i64::from(todo_is_newer)).await;
+            assert!(core.complete_moment(&l.moment_id).await.unwrap());
+            near_identical(&core, pair).await;
+            crate::jobs::consolidate::run(&core).await.unwrap();
+            assert_eq!(
+                note(&core, &l).await.superseded_by.as_deref(),
+                Some(ordinary.as_str())
+            );
+            assert_eq!(
+                core.store.get_pair(pair).await.unwrap().state,
+                PairState::NoConflict
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reopening_a_todo_shows_its_hidden_note_again() {
+        use crate::store::actions::Kind;
+        let mut core = test_core().await;
+        let (l, ordinary, _) = finished_and_hidden(&mut core).await;
+        assert!(!note(&core, &l).await.in_results());
+        let journaled = core
+            .store
+            .open_action_on(&l.artifact_id, Kind::Supersede)
+            .await
+            .unwrap();
+        assert!(journaled.is_some());
+
+        core.uncomplete_moment(&l.moment_id).await.unwrap();
+        both_visible(&core, &l, &ordinary).await;
+        assert!(
+            !core
+                .store
+                .is_retired(&corpus_of(&core, &l).await.id)
+                .await
+                .unwrap()
+        );
+        assert!(
+            core.store
+                .open_action_on(&l.artifact_id, Kind::Supersede)
+                .await
+                .unwrap()
+                .is_none(),
+            "an open row would claim it is still hidden"
+        );
+        let open = core.store.open_due(NOW, i64::MAX).await.unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].moment.id, l.moment_id);
+    }
+
+    #[tokio::test]
+    async fn a_reopened_todo_in_trash_stays_there() {
+        let mut core = test_core().await;
+        let (l, _, _) = finished_and_hidden(&mut core).await;
+        core.trash_artifact(&l.artifact_id).await.unwrap();
+        core.uncomplete_moment(&l.moment_id).await.unwrap();
+        assert_eq!(note(&core, &l).await.status, ArtifactStatus::Trashed);
+    }
+
+    #[tokio::test]
+    async fn a_hidden_todo_is_never_buried() {
+        let mut core = test_core().await;
+        let (l, _, _) = finished_and_hidden(&mut core).await;
+        crate::jobs::reap::test_support::backdate_retired_at(&core, &l.artifact_id, 400 * 86_400)
+            .await;
+        let n = note(&core, &l).await;
+        assert!(!n.in_results() && !n.protected);
+        assert!(!core.store.reapable(&l.artifact_id, 0).await.unwrap());
     }
 
     #[tokio::test]

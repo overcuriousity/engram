@@ -3,6 +3,7 @@
 
 use crate::core::Core;
 use crate::error::{Error, Result};
+use crate::jobs::dedupe::{Side, side_of};
 use crate::store::artifacts::Chunk;
 use crate::store::jobs::Stage;
 use std::collections::{HashMap, HashSet};
@@ -47,8 +48,11 @@ impl Clusters {
 }
 
 /// Newest by capture time, id as tie-break: the most re-captured thing is a document since updated.
-fn keeper(members: &[Chunk]) -> Option<&Chunk> {
-    members.iter().max_by_key(|c| (c.created_at, c.id.as_str()))
+/// One whose reminder is finished only where all are.
+fn keeper<'a>(members: &'a [Chunk], finished: &HashSet<String>) -> Option<&'a Chunk> {
+    members
+        .iter()
+        .max_by_key(|c| (!finished.contains(&c.id), c.created_at, c.id.as_str()))
 }
 
 /// How a pair this pass closed on similarity alone begins its detail; no judge ruled on it.
@@ -207,22 +211,21 @@ pub async fn run(core: &Core) -> Result<Outcome> {
 
     // Group first, then decide: resolving pairwise leaves A pointing at a hidden B.
     let mut filed = Vec::new();
+    // Not clustered: a to-do ties no two notes together, and is never the one kept.
+    let mut todos = Vec::new();
     for p in core
         .store
         .pairs_by_state(crate::store::pairs::PairState::NearIdentical, 500)
         .await?
     {
-        // Out before the clustering, or a to-do would tie two notes together that are not alike.
-        if core.store.names_a_todo_note(&p.a_id, &p.b_id).await? {
-            crate::jobs::dedupe::leave_both(
-                core,
-                &p,
-                crate::jobs::dedupe::TODO,
-                crate::store::pairs::DecidedBy::Model,
-            )
-            .await?;
-        } else {
-            filed.push(p);
+        match side_of(core, &p.a_id, &p.b_id).await? {
+            Side::Waits => {}
+            Side::GivesWay {
+                hidden,
+                kept,
+                todo: true,
+            } => todos.push((p, hidden, kept)),
+            _ => filed.push(p),
         }
     }
     let mut clusters = Clusters::default();
@@ -236,6 +239,7 @@ pub async fn run(core: &Core) -> Result<Outcome> {
     let mut members: HashMap<String, Vec<Chunk>> = HashMap::new();
     // Unreadable is not gone: a briefly unwell store must not settle a pair.
     let mut live: HashSet<String> = HashSet::new();
+    let mut finished: HashSet<String> = HashSet::new();
     let mut unknown: HashSet<String> = HashSet::new();
     for id in &in_a_cluster {
         let c = match core.store.get_artifact(id).await {
@@ -256,6 +260,9 @@ pub async fn run(core: &Core) -> Result<Outcome> {
             continue;
         }
         live.insert(id.clone());
+        if core.store.standing_of(id).await?.finished {
+            finished.insert(id.clone());
+        }
         let root = clusters.find(id);
         members.entry(root).or_default().push(c);
     }
@@ -265,7 +272,7 @@ pub async fn run(core: &Core) -> Result<Outcome> {
         if group.len() < 2 {
             continue;
         }
-        let Some(keep) = keeper(group) else {
+        let Some(keep) = keeper(group, &finished) else {
             continue;
         };
         // A note a person marked stays in results beside its twin.
@@ -276,6 +283,33 @@ pub async fn run(core: &Core) -> Result<Outcome> {
                 out.superseded += 1;
             }
         }
+    }
+
+    for (p, todo, kept) in todos {
+        // The note it repeats may itself have just gone behind another.
+        let kept = core
+            .store
+            .get_artifact(&kept)
+            .await?
+            .superseded_by
+            .unwrap_or(kept);
+        let note = core.store.get_artifact(&todo).await?;
+        if note.in_results()
+            && !note.protected
+            && crate::jobs::try_supersede(core, &todo, &kept, "a finished to-do's note").await
+        {
+            hidden.insert(todo.clone());
+            out.superseded += 1;
+        }
+        for (id, c) in [
+            (&todo, &note),
+            (&kept, &core.store.get_artifact(&kept).await?),
+        ] {
+            if c.in_results() {
+                live.insert(id.clone());
+            }
+        }
+        filed.push(p);
     }
 
     // Close answered rows, or the 500-row window fills and new pairs never enter it.
@@ -2294,6 +2328,35 @@ pub(crate) mod tests {
         assert_eq!(out.superseded, 0, "{out:?}");
         for id in &ids {
             assert!(core.store.get_artifact(id).await.unwrap().in_results());
+        }
+    }
+
+    #[tokio::test]
+    async fn of_near_identical_notes_the_finished_one_is_hidden() {
+        for done in [0, 1] {
+            let core = test_core().await;
+            let mut ids = Vec::new();
+            for corpus in ["one list", "another list"] {
+                ids.extend(
+                    seed_rows(&core, corpus, &[(None, "Water the plants", [1.0, 0.0])]).await,
+                );
+            }
+            let cid = core.store.get_artifact(&ids[done]).await.unwrap().corpus_id;
+            core.store.retire_corpus(&cid.unwrap(), 1).await.unwrap();
+            core.store
+                .record_settled_pair(&ids[0], &ids[1], 0.999, PairState::NearIdentical)
+                .await
+                .unwrap();
+            run(&core).await.unwrap();
+            assert_eq!(
+                core.store
+                    .get_artifact(&ids[done])
+                    .await
+                    .unwrap()
+                    .superseded_by
+                    .as_deref(),
+                Some(ids[1 - done].as_str())
+            );
         }
     }
 }

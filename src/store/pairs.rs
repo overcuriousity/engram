@@ -2,6 +2,7 @@
 //! must stay dismissed, since the sweep re-finds it every run.
 
 use super::{Store, now};
+use crate::core::todo_note::ORIGIN_TODO;
 use crate::error::Result;
 use sqlx::Row;
 use std::collections::{HashMap, HashSet};
@@ -1178,6 +1179,17 @@ impl Store {
                  JOIN artifacts a ON a.id = p.a_id
                  JOIN artifacts b ON b.id = p.b_id
                 WHERE p.state = 'pending' AND p.synthesis_asked = 0
+                  -- `dedupe::Side::Waits`, here too so waiting pairs do not fill the window.
+                  AND NOT EXISTS (
+                      SELECT 1 FROM artifacts x JOIN corpora c ON c.id = x.corpus_id
+                       WHERE x.id IN (p.a_id, p.b_id) AND c.origin = ?
+                         AND (c.retired_at IS NULL OR EXISTS (
+                              SELECT 1 FROM moments m JOIN artifacts h ON h.id = m.artifact_id
+                               WHERE m.kind = 'due' AND m.done_at IS NULL
+                                 AND (m.artifact_id = x.id
+                                      OR COALESCE(m.origin_corpus_id, h.corpus_id) = c.id))))
+                  AND (SELECT COUNT(*) FROM artifacts x JOIN corpora c ON c.id = x.corpus_id
+                        WHERE x.id IN (p.a_id, p.b_id) AND c.origin = ?) < 2
                   AND NOT EXISTS (
                       SELECT 1 FROM decisions d
                        WHERE d.question_id = 'pair_relation' AND d.subject_kind = 'pair'
@@ -1188,6 +1200,8 @@ impl Store {
                 ORDER BY (COALESCE(p.net = 'decide', 0) AND p.judge_attempts = 0) DESC,
                          (p.score = 0 AND p.judge_attempts = 0) DESC,
                          p.judge_attempts ASC, p.score DESC, p.created_at DESC LIMIT ?"#,
+            ORIGIN_TODO,
+            ORIGIN_TODO,
             era,
             limit
         )

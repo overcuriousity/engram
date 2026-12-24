@@ -65,9 +65,44 @@ pub(crate) const TAKEN_BACK_OLD: &str =
 /// The reason on a pair left because the base's pick would have hidden a note a person marked.
 pub(crate) const PROTECTED: &str = "protected";
 
-/// The reason on a pair with a to-do's note in it. Nextcloud can put other text on that note at any
-/// time, so it stands for no other note, and no other for it. A person may still pick.
-pub(crate) const TODO: &str = "a to-do's note takes part in no replacement; both stay as they are";
+/// The reason on a pair left because the base's pick would have kept a to-do's note for another.
+pub(crate) const TODO: &str = "a to-do's note stands for no other note; both stay as they are";
+
+/// What finished reminders say about which of two notes gives way, before any judging.
+pub(crate) enum Side {
+    /// Nothing: the judged side goes.
+    AsJudged,
+    /// A to-do's note stays out until the to-do is finished: Nextcloud can put other text on it at
+    /// any time. The pair is kept unasked until then. So are two to-dos: neither may be the keeper.
+    Waits,
+    /// `hidden` is finished and `kept` is not, or `hidden` is a finished to-do (`todo`), which is
+    /// never kept for another.
+    GivesWay {
+        hidden: String,
+        kept: String,
+        todo: bool,
+    },
+}
+
+pub(crate) async fn side_of(core: &Core, a: &str, b: &str) -> Result<Side> {
+    let sa = core.store.standing_of(a).await?;
+    let sb = core.store.standing_of(b).await?;
+    if (sa.todo && !sa.finished) || (sb.todo && !sb.finished) || (sa.todo && sb.todo) {
+        return Ok(Side::Waits);
+    }
+    let a_goes = match (sa.todo, sb.todo) {
+        (true, _) => true,
+        (_, true) => false,
+        _ if sa.finished == sb.finished => return Ok(Side::AsJudged),
+        _ => sa.finished,
+    };
+    let (hidden, kept) = if a_goes { (a, b) } else { (b, a) };
+    Ok(Side::GivesWay {
+        hidden: hidden.to_string(),
+        kept: kept.to_string(),
+        todo: sa.todo || sb.todo,
+    })
+}
 
 /// Whether carrying out `pick` would hide a note marked "keep as written".
 async fn hides_a_protected(core: &Core, pair: &ArtifactPair, pick: &str) -> Result<bool> {
@@ -262,8 +297,9 @@ pub async fn run(core: &Core, pair_id: &str) -> Result<()> {
     if p.state != PairState::Pending || p.synthesis_asked {
         return Ok(());
     }
-    if core.store.names_a_todo_note(&p.a_id, &p.b_id).await? {
-        return leave_both(core, &p, TODO, DecidedBy::Model).await;
+    let side = side_of(core, &p.a_id, &p.b_id).await?;
+    if matches!(side, Side::Waits) {
+        return Ok(());
     }
     let Some(Members {
         members,
@@ -316,8 +352,12 @@ pub async fn run(core: &Core, pair_id: &str) -> Result<()> {
         && restricted_now(core, &p)
     {
         judging::demote_to_leave(core, d, "restricted").await?
-    // Nothing can write a merge: a sure duplicate is left as it is.
-    } else if d.band == Band::Act && d.pick == "duplicate" && core.pair_synthesizer.is_none() {
+    // Nothing can write a merge: a sure duplicate is left as it is, unless one side just goes.
+    } else if d.band == Band::Act
+        && d.pick == "duplicate"
+        && core.pair_synthesizer.is_none()
+        && matches!(side, Side::AsJudged)
+    {
         judging::demote_to_leave(core, d, "no_writer").await?
     } else {
         d
@@ -334,9 +374,35 @@ pub(crate) async fn carry_out(
     decision_id: &str,
 ) -> Result<Vec<String>> {
     let by = DecidedBy::Model;
-    if core.store.names_a_todo_note(&pair.a_id, &pair.b_id).await? {
-        leave_both(core, pair, TODO, by).await?;
-        return Ok(vec![]);
+    match side_of(core, &pair.a_id, &pair.b_id).await? {
+        Side::AsJudged => {}
+        // Opened again since it was asked: put back, to be asked once it is finished.
+        Side::Waits => {
+            core.store
+                .set_decision_reason(decision_id, "changed")
+                .await?;
+            return Ok(vec![]);
+        }
+        Side::GivesWay { hidden, kept, todo } => {
+            // The judged direction and the finished reminder agree, or there is no direction.
+            let goes = match pick {
+                "duplicate" => true,
+                "a_replaces_b" | "keep_a" => hidden == pair.b_id,
+                "b_replaces_a" | "keep_b" => hidden == pair.a_id,
+                _ => false,
+            };
+            if goes {
+                if core.store.get_artifact(&hidden).await?.protected {
+                    leave_both(core, pair, PROTECTED, by).await?;
+                    return Ok(vec![]);
+                }
+                return replace(core, pair, &hidden, &kept, decision_id).await;
+            }
+            if todo && !matches!(pick, "distinct" | "conflict") {
+                leave_both(core, pair, TODO, by).await?;
+                return Ok(vec![]);
+            }
+        }
     }
     if hides_a_protected(core, pair, pick).await? {
         leave_both(core, pair, PROTECTED, by).await?;
@@ -2851,5 +2917,220 @@ pub(crate) mod tests {
             Some(ids[1].as_str()),
             "the mark is on the survivor, which nothing hides"
         );
+    }
+
+    /// Two notes of one captured text each, their pair queued; `finished` had their last reminder
+    /// ticked off. The second is the newer one.
+    async fn two_captures(core: &Core, finished: [bool; 2]) -> ([String; 2], i64) {
+        let rows = [
+            ("engram needs Rust 1.21.4 to build.", [1.0, 0.0]),
+            ("engram needs Rust 1.30.0 to build.", [0.93, 0.37]),
+        ];
+        let mut ids = Vec::new();
+        for (i, (text, v)) in rows.into_iter().enumerate() {
+            let id = crate::jobs::consolidate::tests::seed_rows(core, text, &[(None, text, v)])
+                .await
+                .remove(0);
+            let at = 100 + i as i64;
+            sqlx::query!("UPDATE artifacts SET created_at = ? WHERE id = ?", at, id)
+                .execute(&core.store.pool)
+                .await
+                .unwrap();
+            if finished[i] {
+                let cid = core.store.get_artifact(&id).await.unwrap().corpus_id;
+                core.store.retire_corpus(&cid.unwrap(), 1).await.unwrap();
+            }
+            ids.push(id);
+        }
+        let pair = queue_pair(core, &ids[0], &ids[1]).await;
+        ([ids.remove(0), ids.remove(0)], pair)
+    }
+
+    async fn hides(core: &Core, pair: i64, obsolete: &str) -> &'static str {
+        if core.store.get_pair(pair).await.unwrap().a_id == obsolete {
+            "b_replaces_a"
+        } else {
+            "a_replaces_b"
+        }
+    }
+
+    #[tokio::test]
+    async fn of_two_that_say_the_same_the_finished_one_is_hidden() {
+        for done in [0, 1] {
+            let mut core = test_core().await;
+            deciding(&mut core, "duplicate", 0.95);
+            let (ids, pair) = two_captures(&core, [done == 0, done == 1]).await;
+            // The mark is on the note that stays, which nothing touches.
+            core.store
+                .set_protected(&ids[1 - done], true)
+                .await
+                .unwrap();
+
+            run(&core, &pair.to_string()).await.unwrap();
+
+            assert_eq!(
+                superseded_by(&core, &ids[done]).await.as_deref(),
+                Some(ids[1 - done].as_str())
+            );
+            let p = core.store.get_pair(pair).await.unwrap();
+            assert_eq!(p.state, PairState::Dismissed);
+            assert!(!p.synthesis_asked, "no merge is needed");
+            assert!(
+                core.store
+                    .open_action_on(&ids[done], Kind::Supersede)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn two_finished_or_two_open_notes_are_merged_as_before() {
+        for finished in [true, false] {
+            let mut core = test_core().await;
+            core.pair_synthesizer = Some(Arc::new(ScriptedCompleter::new(vec![])));
+            deciding(&mut core, "duplicate", 0.95);
+            let (_, pair) = two_captures(&core, [finished; 2]).await;
+            run(&core, &pair.to_string()).await.unwrap();
+            assert!(core.store.get_pair(pair).await.unwrap().synthesis_asked);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_finished_note_that_is_the_newer_statement_still_replaces_the_older() {
+        let mut core = test_core().await;
+        let (ids, pair) = two_captures(&core, [false, true]).await;
+        let pick = hides(&core, pair, &ids[0]).await;
+        deciding(&mut core, pick, 0.95);
+        run(&core, &pair.to_string()).await.unwrap();
+        assert_eq!(
+            superseded_by(&core, &ids[0]).await.as_deref(),
+            Some(ids[1].as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_finished_note_judged_outdated_is_hidden_though_it_is_the_newer() {
+        let mut core = test_core().await;
+        let (ids, pair) = two_captures(&core, [false, true]).await;
+        let pick = hides(&core, pair, &ids[1]).await;
+        deciding(&mut core, pick, 0.95);
+        run(&core, &pair.to_string()).await.unwrap();
+        assert_eq!(
+            superseded_by(&core, &ids[1]).await.as_deref(),
+            Some(ids[0].as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_finished_note_stays_where_it_is_marked_or_the_pair_may_not_act() {
+        for marked in [true, false] {
+            let mut core = test_core().await;
+            deciding(&mut core, "duplicate", 0.95);
+            let (ids, pair) = two_captures(&core, [true, false]).await;
+            if marked {
+                core.store.set_protected(&ids[0], true).await.unwrap();
+            } else {
+                sqlx::query!("UPDATE artifact_pairs SET net = 'wide' WHERE id = ?", pair)
+                    .execute(&core.store.pool)
+                    .await
+                    .unwrap();
+            }
+            run(&core, &pair.to_string()).await.unwrap();
+            for id in &ids {
+                assert!(core.store.get_artifact(id).await.unwrap().in_results());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retired_note_with_a_reminder_still_open_is_not_finished() {
+        use crate::store::moments::{Kind as Moment, NewMoment, Source};
+        let mut core = test_core().await;
+        core.pair_synthesizer = Some(Arc::new(ScriptedCompleter::new(vec![])));
+        deciding(&mut core, "duplicate", 0.95);
+        let (ids, pair) = two_captures(&core, [true, false]).await;
+        core.store
+            .insert_moment(&NewMoment {
+                artifact_id: ids[0].clone(),
+                kind: Moment::Due,
+                at: None,
+                tz: "UTC".into(),
+                rule: None,
+                source: Source::Set,
+                span: None,
+                series_id: None,
+            })
+            .await
+            .unwrap();
+        run(&core, &pair.to_string()).await.unwrap();
+        assert!(core.store.get_artifact(&ids[0]).await.unwrap().in_results());
+        assert!(core.store.get_pair(pair).await.unwrap().synthesis_asked);
+    }
+
+    #[tokio::test]
+    async fn a_merge_asked_for_before_one_was_finished_is_asked_about_again() {
+        let mut core = test_core().await;
+        core.pair_synthesizer = Some(Arc::new(ScriptedCompleter::new(vec![])));
+        deciding(&mut core, "duplicate", 0.95);
+        let (ids, pair) = two_captures(&core, [false, false]).await;
+        run(&core, &pair.to_string()).await.unwrap();
+        assert!(core.store.get_pair(pair).await.unwrap().synthesis_asked);
+
+        let cid = core.store.get_artifact(&ids[0]).await.unwrap().corpus_id;
+        core.store.retire_corpus(&cid.unwrap(), 1).await.unwrap();
+        crate::jobs::merge_unit::run(&core, &pair.to_string())
+            .await
+            .unwrap();
+        assert!(!core.store.get_pair(pair).await.unwrap().synthesis_asked);
+        run(&core, &pair.to_string()).await.unwrap();
+        assert_eq!(
+            superseded_by(&core, &ids[0]).await.as_deref(),
+            Some(ids[1].as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn opening_a_reminder_again_shows_the_note_the_base_hid() {
+        use crate::store::moments::{Kind as Moment, NewMoment, Source};
+        // Hidden behind the other note, or retired with it.
+        for pick in ["duplicate", "vacuous"] {
+            let mut core = test_core().await;
+            deciding(&mut core, pick, 0.95);
+            let (ids, pair) = two_captures(&core, [false, false]).await;
+            let moment = core
+                .store
+                .insert_moment(&NewMoment {
+                    artifact_id: ids[0].clone(),
+                    kind: Moment::Due,
+                    at: None,
+                    tz: "UTC".into(),
+                    rule: None,
+                    source: Source::Classified,
+                    span: None,
+                    series_id: None,
+                })
+                .await
+                .unwrap();
+            assert!(core.complete_moment(&moment).await.unwrap());
+            run(&core, &pair.to_string()).await.unwrap();
+            assert!(!core.store.get_artifact(&ids[0]).await.unwrap().in_results());
+
+            core.uncomplete_moment(&moment).await.unwrap();
+            assert!(
+                core.store.get_artifact(&ids[0]).await.unwrap().in_results(),
+                "{pick}"
+            );
+            for kind in [Kind::Supersede, Kind::Discard] {
+                assert!(
+                    core.store
+                        .open_action_on(&ids[0], kind)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
     }
 }

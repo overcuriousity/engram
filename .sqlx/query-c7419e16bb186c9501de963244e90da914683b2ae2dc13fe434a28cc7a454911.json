@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT p.id AS \"id!\", p.a_id, p.b_id, p.score, p.state, p.detail, p.created_at,\n                      p.judge_attempts, p.judge_unreadable, p.obsolete_id, p.merged_into,\n                      p.decided_by, p.synthesis_asked, p.synthesis_by, p.net, p.moved_at\n                 FROM artifact_pairs p\n                 JOIN artifacts a ON a.id = p.a_id\n                 JOIN artifacts b ON b.id = p.b_id\n                WHERE p.state = 'pending' AND p.synthesis_asked = 0\n                  AND NOT EXISTS (\n                      SELECT 1 FROM decisions d\n                       WHERE d.question_id = 'pair_relation' AND d.subject_kind = 'pair'\n                         AND d.subject_a = CAST(p.id AS TEXT) AND d.era = ?\n                         AND d.rev_a = a.embed_rev AND d.rev_b = b.embed_rev\n                         AND d.decided_at > COALESCE(p.moved_at, 0)\n                         AND d.reason IS NOT 'asked_again' AND d.reason IS NOT 'changed')\n                ORDER BY (COALESCE(p.net = 'decide', 0) AND p.judge_attempts = 0) DESC,\n                         (p.score = 0 AND p.judge_attempts = 0) DESC,\n                         p.judge_attempts ASC, p.score DESC, p.created_at DESC LIMIT ?",
+  "query": "SELECT p.id AS \"id!\", p.a_id, p.b_id, p.score, p.state, p.detail, p.created_at,\n                      p.judge_attempts, p.judge_unreadable, p.obsolete_id, p.merged_into,\n                      p.decided_by, p.synthesis_asked, p.synthesis_by, p.net, p.moved_at\n                 FROM artifact_pairs p\n                 JOIN artifacts a ON a.id = p.a_id\n                 JOIN artifacts b ON b.id = p.b_id\n                WHERE p.state = 'pending' AND p.synthesis_asked = 0\n                  -- `dedupe::Side::Waits`, here too so waiting pairs do not fill the window.\n                  AND NOT EXISTS (\n                      SELECT 1 FROM artifacts x JOIN corpora c ON c.id = x.corpus_id\n                       WHERE x.id IN (p.a_id, p.b_id) AND c.origin = ?\n                         AND (c.retired_at IS NULL OR EXISTS (\n                              SELECT 1 FROM moments m JOIN artifacts h ON h.id = m.artifact_id\n                               WHERE m.kind = 'due' AND m.done_at IS NULL\n                                 AND (m.artifact_id = x.id\n                                      OR COALESCE(m.origin_corpus_id, h.corpus_id) = c.id))))\n                  AND (SELECT COUNT(*) FROM artifacts x JOIN corpora c ON c.id = x.corpus_id\n                        WHERE x.id IN (p.a_id, p.b_id) AND c.origin = ?) < 2\n                  AND NOT EXISTS (\n                      SELECT 1 FROM decisions d\n                       WHERE d.question_id = 'pair_relation' AND d.subject_kind = 'pair'\n                         AND d.subject_a = CAST(p.id AS TEXT) AND d.era = ?\n                         AND d.rev_a = a.embed_rev AND d.rev_b = b.embed_rev\n                         AND d.decided_at > COALESCE(p.moved_at, 0)\n                         AND d.reason IS NOT 'asked_again' AND d.reason IS NOT 'changed')\n                ORDER BY (COALESCE(p.net = 'decide', 0) AND p.judge_attempts = 0) DESC,\n                         (p.score = 0 AND p.judge_attempts = 0) DESC,\n                         p.judge_attempts ASC, p.score DESC, p.created_at DESC LIMIT ?",
   "describe": {
     "columns": [
       {
@@ -181,7 +181,7 @@
       }
     ],
     "parameters": {
-      "Right": 2
+      "Right": 4
     },
     "nullable": [
       null,
@@ -202,5 +202,5 @@
       true
     ]
   },
-  "hash": "c2dce11bc5c074b4dee4d961211b26d8b44cb7159213a00cbb0fa78d626bdd82"
+  "hash": "c7419e16bb186c9501de963244e90da914683b2ae2dc13fe434a28cc7a454911"
 }

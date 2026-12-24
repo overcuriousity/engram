@@ -5,6 +5,9 @@ Versions are CalVer (`YYYY.MMDD.N`); the release workflow turns `[Unreleased]` i
 
 ## [Unreleased]
 
+### Changed
+- When upkeep finds that one of two notes can be hidden for the other, it hides the one whose reminder is already done. Opening that reminder again brings the note back.
+
 ## [2026.1223.0] - 2026-12-23
 
 ### Changed
