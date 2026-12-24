@@ -65,11 +65,11 @@ mime_guess = "2"
 askama = "0.16.0"
 rmcp = { version = "3.1.2", features = ["server", "transport-streamable-http-server"] }
 # Readability: strips the page chrome, leaving the article.
-dom_smoothie = "0.19.0"
+dom_smoothie = "0.20.0"
 # The parser dom_smoothie already brings, for a page's own charset declaration.
-dom_query = "0.29.0"
+dom_query = "0.30.1"
 # HTML to markdown; `html2md` lost the ATX headings `src/infer/split.rs` splits on first.
-htmd = "0.5.5"
+htmd = "0.8.1"
 # htmd's own version, not ours to bump: a second copy's `NodeData` is a different type.
 markup5ever_rcdom = "0.38"
 # Decoding fetched pages that are not UTF-8.
@@ -82,10 +82,10 @@ ipnet = "2"
 sd-notify = "0.5"
 tower-sessions = "0.15"
 tower-sessions-sqlx-store = { version = "0.16", features = ["sqlite"] }
-jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_rs"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 
 # The pairing QR as inline SVG; default features off, since `image` only writes an unserved PNG.
-qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
+qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 
 # RFC 8291/8292 Web Push in `src/jobs/webpush.rs`; `web-push-native` pinned a p256 hit by RUSTSEC-2026-0387.
 p256 = { version = "0.14.0", features = ["ecdsa", "ecdh", "getrandom"] }
@@ -110,7 +110,7 @@ text-splitter = { version = "0.32", features = ["markdown"] }
 
 # The contained build's vector index, pinned exactly; `libsqlite3-sys` must stay on sqlx's version.
 sqlite-vec = { version = "=0.1.9", optional = true }
-libsqlite3-sys = { version = "0.37", optional = true }
+libsqlite3-sys = { version = "0.40", optional = true }
 # CPU only (Android ships no OpenMP), pinned exactly: the C++ under it moves fast.
 llama-cpp-2 = { version = "=0.1.156", default-features = false, optional = true }
 # Direct, at the same pin, so build.rs gets DEP_LLAMA_GGML_CMAKE_DIR for whisper.cpp.
