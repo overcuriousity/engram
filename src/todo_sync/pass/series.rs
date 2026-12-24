@@ -9,7 +9,7 @@ use super::local::{Local, is_misplaced};
 use super::turn::{Act, Ask, Turn};
 use super::{Entry, Pair};
 use crate::core::moments::Completed;
-use crate::store::moments::Place;
+use crate::store::moments::{Moment, Place};
 use crate::store::todo_links::Link;
 use crate::todo_sync::ical::{self, Change, Refusal, Todo};
 use crate::todo_sync::merge::{Here, Verdict};
@@ -38,8 +38,18 @@ fn compose(
         Some(Some(_)) if !turn.over => Ask::Advance,
         _ => turn.ask,
     };
+    let with_rule = |ics: &str| {
+        let rule = turn.rule.as_ref().and_then(|r| r.as_deref());
+        let rule = rule.map(|r| ical::without_count(r).0);
+        ical::set_rule(ics, rule.as_deref(), left, tz, now)
+    };
     match ask {
         Ask::Nothing => {}
+        // Only by a new rule may this date be the last one.
+        Ask::Finish if matches!(turn.rule, Some(Some(_))) => {
+            new = with_rule(&new)?;
+            new = ical::advance(&new, None, None, None, tz, now)?;
+        }
         Ask::Finish => new = ical::advance(&new, None, None, restore, tz, now)?,
         Ask::Advance => {
             new = ical::advance(&new, turn.due, left, restore, tz, now)?;
@@ -51,14 +61,8 @@ fn compose(
         }
         Ask::Move => change.due = Some(turn.due),
     }
-    if let Some(rule) = &turn.rule {
-        new = ical::set_rule(
-            &new,
-            rule.as_deref().map(|r| ical::without_count(r).0).as_deref(),
-            left,
-            tz,
-            now,
-        )?;
+    if turn.rule.is_some() && ask != Ask::Finish {
+        new = with_rule(&new)?;
     }
     if change != Change::default() {
         new = ical::edit(&new, &change, tz, now)?;
@@ -206,11 +210,15 @@ impl Applier<'_> {
         if is_sent && !is_refused && is_owed_here {
             // Where engram's row is due as the entry is, both stand at the new date already. Else
             // the old one stays the known one, or engram's row would look moved.
+            // Nor may a rule from there count as known before the row has it.
+            let has_rule = |m: &Moment| {
+                turn.rule.is_some() || m.rule.as_ref() == turn.series.as_ref().map(|s| &s.rule)
+            };
             let is_there = turn.act == Act::Keep
                 && local
                     .moment
                     .as_ref()
-                    .is_none_or(|m| m.effective() == turn.due);
+                    .is_none_or(|m| m.effective() == turn.due && has_rule(m));
             let mut now = if is_there {
                 settled(&link)
             } else {

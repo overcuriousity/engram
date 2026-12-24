@@ -950,6 +950,8 @@ const CASES: &[&str] = &[
     "left out",
     "rule here",
     "off here",
+    "rule and tick here",
+    "off and tick here",
     "off there",
     "repeats now",
     "gone there",
@@ -1021,6 +1023,11 @@ async fn stopped(case: &str, stop: Stop) -> (bool, String) {
         }
         "rule here" => drop(edit(week(0), Some("FREQ=DAILY;COUNT=5")).await.unwrap()),
         "off here" => drop(edit(week(0), None).await.unwrap()),
+        "rule and tick here" | "off and tick here" => {
+            let rule = case.starts_with("rule").then_some("FREQ=DAILY;COUNT=5");
+            drop(edit(week(0), rule).await.unwrap());
+            assert!(w.core.complete_moment(&first.id).await.unwrap());
+        }
         "off there" => {
             w.tick(App::Engram).await;
             w.set(&w.ics().replace("RRULE:FREQ=WEEKLY;COUNT=10\r\n", ""));

@@ -45,6 +45,8 @@ pub(super) struct Ours {
     pub open: Option<Row>,
     /// The dates finished since the link was last alike, in order, each where a person moved it to.
     pub since: Vec<i64>,
+    /// The last of those that a person gave another rule before it was finished, and that rule.
+    pub restated: Option<(i64, Option<String>)>,
     /// Every date finished in engram.
     pub finished: Vec<i64>,
 }
@@ -204,11 +206,23 @@ fn place(known: &Known, theirs: &Theirs, due: Option<i64>, tz: Tz) -> (Moved, Se
 }
 
 /// The series at the last date finished in engram since. One that was moved first goes on from there
-/// as `moved_to` says, the same as where a pass had seen the move.
-fn walked(known: &Series, since: &[i64], zone: Tz) -> Series {
+/// as `moved_to` says, and by a new rule from the date it was given with: the same as where a pass had
+/// seen it.
+fn walked(known: &Series, ours: &Ours, since: &[i64], zone: Tz) -> Series {
     since
         .iter()
         .fold(known.clone(), |s, &date| match s.steps_to(date, zone) {
+            _ if let Some((at, Some(rule))) = &ours.restated
+                && *at == date =>
+            {
+                let (rule, left) = ical::without_count(rule);
+                Series {
+                    rule,
+                    left,
+                    slot: date,
+                    ..s
+                }
+            }
             Some(n) => Series {
                 slot: date,
                 left: s.left.map(|left| left.saturating_sub(n).max(1)),
@@ -243,7 +257,7 @@ pub(super) fn ours_at(
             Some((s, r.due))
         }
         Stand::Ticked { at } => {
-            let done = walked(known, &ours.since, zone);
+            let done = walked(known, ours, &ours.since, zone);
             let next = done.after(at, zone);
             match open {
                 // engram armed it by a reckoning that knows less, and a person has moved it since.
@@ -279,9 +293,9 @@ fn last_at(known: &Series, seen: &Series, ours: &Ours, act: Act, tz: Tz) -> Seri
     let last = match (ours.stand, act) {
         (Stand::Ticked { .. }, Act::Complete) => {
             let since: Vec<i64> = ours.since.iter().copied().chain(open).collect();
-            walked(known, &since, zone)
+            walked(known, ours, &since, zone)
         }
-        (Stand::Ticked { .. }, _) => walked(known, &ours.since, zone),
+        (Stand::Ticked { .. }, _) => walked(known, ours, &ours.since, zone),
         _ => {
             let slot = open.unwrap_or(known.slot);
             let passed = known.steps_to(slot, zone).unwrap_or(0);
@@ -299,11 +313,12 @@ fn last_at(known: &Series, seen: &Series, ours: &Ours, act: Act, tz: Tz) -> Seri
     }
 }
 
-/// The rule a person gave the reminder since both sides were last alike. A row engram armed has
-/// the one it was armed with.
+/// The rule a person gave the open reminder since both sides were last alike. A row engram armed has
+/// the one it was armed with, which is a change only where `Ours::restated` says so.
 fn restated(known: &Known, ours: &Ours) -> Option<Option<String>> {
     let row = ours.open.as_ref().filter(|r| r.moved && !known.is_new)?;
-    let is_same = |rule: &String| is_same_rule(rule, &known.series.rule);
+    let old = ours.restated.as_ref().and_then(|(_, rule)| rule.as_ref());
+    let is_same = |rule: &String| is_same_rule(rule, old.unwrap_or(&known.series.rule));
     (!row.rule.as_ref().is_some_and(is_same)).then(|| row.rule.clone())
 }
 
@@ -365,8 +380,22 @@ pub(super) fn judge(known: &Known, ours: &Ours, theirs: &Theirs, now: i64, tz: T
     let is_changed_there = theirs
         .series
         .is_some_and(|t| !is_same_rule(&t.rule, &known.series.rule));
+    // Where the server has another rule than both, that one wins. Where it has engram's, a pass was
+    // stopped after it was written.
+    let has_ours = ours.restated.as_ref().is_some_and(|(_, rule)| {
+        let same = |t: &Series, r: &str| is_same_rule(&t.rule, &ical::without_count(r).0);
+        matches!((theirs.series, rule), (Some(t), Some(r)) if same(t, r))
+    });
+    let ours = &Ours {
+        restated: ours
+            .restated
+            .clone()
+            .filter(|_| !known.is_new && (!is_changed_there || has_ours)),
+        ..ours.clone()
+    };
     let rule = restated(known, ours).filter(|_| !is_changed_there);
     let is_off = rule == Some(None);
+    let is_open_one = rule.is_some();
 
     // The repetition was taken away, by somebody who meant it.
     if theirs.series.is_none() && !side.done && (base.done || !is_lost) {
@@ -388,6 +417,15 @@ pub(super) fn judge(known: &Known, ours: &Ours, theirs: &Theirs, now: i64, tz: T
             t.due = row.due;
             t.all_day = false;
         }
+        return Some(t);
+    }
+
+    // Taken away in engram, and the one date left is done there: the next pass says so, as of any
+    // to-do.
+    if !base.done && !is_open && matches!(ours.restated, Some((_, None))) {
+        let mut t = turn(Act::Keep, Ask::Nothing, seen.clone(), side.due, false);
+        t.series = None;
+        t.rule = theirs.series.map(|_| None);
         return Some(t);
     }
 
@@ -423,7 +461,7 @@ pub(super) fn judge(known: &Known, ours: &Ours, theirs: &Theirs, now: i64, tz: T
         _ => known.series,
     };
     let has_ended = match ours.stand {
-        Stand::Ticked { at } => walked(from, &ours.since, zone).has_ended(at, zone),
+        Stand::Ticked { at } => walked(from, ours, &ours.since, zone).has_ended(at, zone),
         _ => false,
     };
     let mine = {
@@ -436,6 +474,14 @@ pub(super) fn judge(known: &Known, ours: &Ours, theirs: &Theirs, now: i64, tz: T
         }
         mine
     };
+    let rule = rule.or_else(|| {
+        let (_, new) = ours.restated.clone()?;
+        let count = ical::without_count(new.as_deref()?).1;
+        let left = mine.as_ref().map(|(at, _)| at.left);
+        let is_there = has_ours
+            && (count.is_none() || left.is_none_or(|n| theirs.series.is_some_and(|t| t.left == n)));
+        (!is_there).then_some(new)
+    });
     let mine_due = mine.as_ref().and_then(|(_, due)| *due);
     let is_mine = |due: Option<i64>| is_open && mine_due == due;
 
@@ -499,6 +545,17 @@ pub(super) fn judge(known: &Known, ours: &Ours, theirs: &Theirs, now: i64, tz: T
                 None => turn(Act::Keep, Ask::Nothing, seen.clone(), due, false),
             },
             (Moved::Same, _) => to_mine(mine, has_ended)?,
+            // By the new rule, from the first date that is not done there.
+            (Moved::Later, Stand::Ticked { .. }) if ours.restated.is_some() => {
+                let mine = match mine {
+                    Some((at, _)) if !is_put_off && at.slot < seen.slot => {
+                        let next = at.after(seen.slot - 1, zone);
+                        next.map(|s| (s.clone(), Some(s.slot)))
+                    }
+                    mine => mine,
+                };
+                to_mine(mine, true)?
+            }
             (Moved::Later, Stand::Ticked { .. })
                 if is_finished_here(seen.slot) || (is_put_off && due == Some(seen.slot)) =>
             {
@@ -506,7 +563,7 @@ pub(super) fn judge(known: &Known, ours: &Ours, theirs: &Theirs, now: i64, tz: T
             }
             // The date that was moved there is done here.
             (Moved::Elsewhere, Stand::Ticked { at }) => match mine {
-                Some(mine) if is_put_off => to_mine(Some(mine), false)?,
+                Some(mine) if is_put_off || ours.restated.is_some() => to_mine(Some(mine), false)?,
                 _ => {
                     let (from, next) = after_moved(known.series, &seen, ours, at, zone);
                     let has_ended = from.has_ended(at.max(from.slot), zone);
@@ -534,7 +591,8 @@ pub(super) fn judge(known: &Known, ours: &Ours, theirs: &Theirs, now: i64, tz: T
         // Where a date other than engram's own won, the rule goes along with it.
         if let (Some(at), Some(new)) = (&mut t.series, &new) {
             let (rule, left) = ical::without_count(new);
-            if at.rule != rule {
+            // Only a new COUNT is a change too; of a rule ticked since, the dates are counted already.
+            if at.rule != rule || (is_open_one && left.is_some()) {
                 (at.rule, at.left) = (rule, left);
             }
         }
@@ -603,6 +661,7 @@ mod tests {
             stand: Stand::Open,
             open: Some(row(D1)),
             since: vec![],
+            restated: None,
             finished: vec![],
         }
     }
@@ -613,6 +672,7 @@ mod tests {
             stand: Stand::Ticked { at: NOW },
             open: next.map(row),
             since: finished.to_vec(),
+            restated: None,
             finished: finished.to_vec(),
         }
     }
@@ -700,6 +760,7 @@ mod tests {
             stand: Stand::Reopened,
             open: Some(row(D1 - DAY)),
             since: vec![],
+            restated: None,
             finished: vec![],
         };
         for (case, ours, entry, act, ask, due, slot, left) in [

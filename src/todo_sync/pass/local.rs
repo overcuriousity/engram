@@ -123,6 +123,29 @@ impl Local {
                 at: last.map_or(known.slot, |f| f.done_at),
             }
         };
+        // engram's next rows have the rule of the one ticked before them, so only a change counts.
+        // `asked` alone is what the row had before the to-do repeated; refused, it is still owed.
+        let is_from_before = |rule: &Option<String>| {
+            self.link.refused.is_none()
+                && known.asked.as_deref() == Some(rule.as_deref().unwrap_or_default())
+        };
+        let mut restated: Option<(i64, Option<String>)> = None;
+        for f in since
+            .iter()
+            .filter(|f| f.touched && !is_from_before(&f.rule))
+        {
+            let old = match &restated {
+                Some((_, rule)) => rule.as_deref(),
+                None => Some(known.rule.as_str()),
+            };
+            let is_same = match (old, &f.rule) {
+                (Some(old), Some(new)) => ical::is_same_rule(old, new),
+                (old, new) => old.is_none() && new.is_none(),
+            };
+            if !is_same {
+                restated = Some((f.date, f.rule.clone()));
+            }
+        }
         let is_known_done = known_row.is_some();
         let stand = if m.done_at.is_some() || (*row != m.id && is_known_done) {
             ticked()
@@ -143,6 +166,7 @@ impl Local {
                 rule: m.rule.clone(),
             }),
             since: since.iter().map(|f| f.date).collect(),
+            restated,
             finished: self.finished.iter().map(|f| f.date).collect(),
         })
     }

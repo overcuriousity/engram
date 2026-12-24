@@ -324,3 +324,102 @@ async fn the_last_date_gone_out_by_itself_ends_the_series_too() {
     assert!(w.open().await.is_empty());
     assert!(w.nc.uids("tasks").iter().all(|u| w.there(u).done));
 }
+
+/// A rule changed and its date ticked before any pass: the same as with a pass between.
+#[tokio::test]
+async fn a_rule_changed_and_ticked_at_once_is_sent() {
+    // From Tuesday the 29th.
+    const FRIDAY: i64 = 3 * DAY;
+    let daily = "RRULE:FREQ=DAILY";
+    let tuesdays = "RRULE:FREQ=WEEKLY;BYDAY=TU;COUNT=10";
+    for (rule, new, next) in [
+        (daily, Some("FREQ=WEEKLY"), Some(week(1))),
+        (
+            tuesdays,
+            Some("FREQ=WEEKLY;BYDAY=FR"),
+            Some(week(0) + FRIDAY),
+        ),
+        (daily, Some("FREQ=WEEKLY;COUNT=3"), Some(week(1))),
+        (daily, Some("FREQ=DAILY;COUNT=3"), Some(week(0) + DAY)),
+        (daily, Some("FREQ=WEEKLY;COUNT=1"), None),
+        (daily, None, None),
+    ] {
+        for there in [false, true] {
+            let mut results = vec![];
+            for between in [true, false] {
+                let case = format!("{rule} to {new:?}, there too: {there}, between: {between}");
+                let w = World::series(&[LAST[0], LAST[1], rule]).await;
+                let m = w.standing().await;
+                assert!(w.core.store.restate_rule(&m.id, new).await.unwrap());
+                if there {
+                    w.set(&w.ics().replace(rule, "RRULE:FREQ=WEEKLY;INTERVAL=2"));
+                }
+                if between {
+                    w.pass().await;
+                    w.is_quiet(&case).await;
+                }
+                assert!(w.core.complete_moment(&m.id).await.unwrap());
+                for _ in 0..2 {
+                    w.pass().await;
+                }
+                w.is_quiet(&case).await;
+                let next = if there { Some(week(2)) } else { next };
+                let open: Vec<_> = w.open().await.into_iter().map(|(_, due)| due).collect();
+                assert_eq!(open, Vec::from_iter(next.map(Some)), "{case}");
+                let t = w.todo();
+                assert_eq!(t.side.done, next.is_none(), "{case}: {}", w.ics());
+                assert_eq!(w.nc.uids("tasks").len(), 1, "{case}");
+                let rule = match next {
+                    Some(_) => w.standing().await.rule,
+                    None => None,
+                };
+                let series = t.series.map(|s| (s.rule, s.slot, s.left));
+                results.push((t.side, series, rule));
+            }
+            assert_eq!(
+                results[0], results[1],
+                "{rule} to {new:?}, there too: {there}"
+            );
+        }
+    }
+}
+
+/// Once refused, it is not asked again, and the tick stands.
+#[tokio::test]
+async fn a_rule_changed_and_ticked_at_once_is_refused_once() {
+    let w = World::series(PLANTS).await;
+    let m = w.standing().await;
+    let store = &w.core.store;
+    assert!(store.restate_rule(&m.id, Some("FREQ=DAILY")).await.unwrap());
+    w.tick(App::Engram).await;
+    w.nc.read_only("tasks");
+    assert_eq!(w.pass().await.refused, 1);
+    w.is_quiet("refused").await;
+    assert_eq!(w.standing().await.at, Some(week(0) + DAY));
+}
+
+/// What the reminder was before its to-do repeated is no change of the rule.
+#[tokio::test]
+async fn a_rule_from_before_the_series_is_not_sent() {
+    for own in [None, Some("FREQ=WEEKLY")] {
+        let w = world().await;
+        let (m, uid) = w.sent("Pay rent", own).await;
+        let store = &w.core.store;
+        store
+            .move_moment(&m.id, AT + HOUR, "Europe/Berlin")
+            .await
+            .unwrap();
+        w.pass().await;
+        assert!(w.core.complete_moment(&m.id).await.unwrap());
+        let ics = w.nc.get("tasks", &uid).unwrap();
+        let ics = ics.replace("END:VTODO", "RRULE:FREQ=DAILY\r\nEND:VTODO");
+        w.nc.put("tasks", &uid, &ics);
+        for _ in 0..2 {
+            w.pass().await;
+        }
+        w.is_quiet("repeats now").await;
+        let now = w.standing().await;
+        assert_eq!(now.rule.as_deref(), Some("FREQ=DAILY"), "{own:?}");
+        assert_eq!(now.at, Some(AT + HOUR + DAY), "{own:?}");
+    }
+}

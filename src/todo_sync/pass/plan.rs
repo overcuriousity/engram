@@ -746,6 +746,9 @@ impl Planner<'_> {
             // Ticked here before it repeated: first the link takes the series on, and with it the
             // date engram may have armed. The next pass finds that date ticked.
             if m.done_at.is_some() && !link.base.done && !entry.side.done {
+                let mut series = series.clone();
+                // Its own rule is from before, and no change of this one.
+                series.asked = Some(m.rule.clone().unwrap_or_default());
                 return Some(Turn {
                     series: Some(series.clone()),
                     due: entry.side.due,
@@ -754,7 +757,7 @@ impl Planner<'_> {
                     act: Act::Keep,
                     ask: Ask::Nothing,
                     rule: None,
-                    seen: series.clone(),
+                    seen: series,
                 });
             }
         }

@@ -130,6 +130,9 @@ pub struct Finished {
     pub done_at: i64,
     /// The date is the one a person gave it, not the rule's.
     pub moved: bool,
+    /// A person gave it a date or a rule.
+    pub touched: bool,
+    pub rule: Option<String>,
 }
 
 /// See `Store::place_in_series`.
@@ -1380,10 +1383,12 @@ impl Store {
         Ok(sqlx::query_as!(
             Finished,
             r#"SELECT id AS "id!", COALESCE(slot, at) AS "date!: i64", done_at AS "done_at!",
-                      (moved_at IS NOT NULL AND slot IS NULL) AS "moved!: bool"
+                      (moved_at IS NOT NULL AND slot IS NULL) AS "moved!: bool",
+                      moved_at IS NOT NULL AS "touched!: bool", rule
                  FROM moments
                 WHERE kind = 'due' AND done_at IS NOT NULL AND at IS NOT NULL
-                  AND series_id IN (SELECT series_id FROM moments WHERE id IN (?1, ?2))
+                  AND (id IN (?1, ?2)
+                       OR series_id IN (SELECT series_id FROM moments WHERE id IN (?1, ?2)))
                 ORDER BY COALESCE(slot, at), id"#,
             a,
             b
