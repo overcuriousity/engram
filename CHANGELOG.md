@@ -5,10 +5,13 @@ Versions are CalVer (`YYYY.MMDD.N`); the release workflow turns `[Unreleased]` i
 
 ## [Unreleased]
 
+### Changed
+- "Nextcloud reminders" in Settings is now "CalDAV reminders", and its messages speak of the server. It always used standard CalDAV; besides Nextcloud, other CalDAV servers should work but have not been tried. Accounts and lists already set up stay. [docs/api.md](docs/api.md#caldav-reminders)
+
 ## [2026.1224.0] - 2026-12-24
 
 ### Added
-- Reminders sync with Nextcloud's to-dos, both ways. Each person connects in Settings → Nextcloud reminders with an app password, ticks the lists, sees what would be added and presses Start. A to-do becomes a note; engram's open reminders go to one list you choose, with an alarm at the due time. When a pass would delete much at once, and after a restored backup, the sync waits for your answer. Appointments and repeating to-dos made in Nextcloud are not synced. [docs/api.md](docs/api.md#nextcloud-reminders)
+- Reminders sync with Nextcloud's to-dos, both ways. Each person connects in Settings → Nextcloud reminders with an app password, ticks the lists, sees what would be added and presses Start. A to-do becomes a note; engram's open reminders go to one list you choose, with an alarm at the due time. When a pass would delete much at once, and after a restored backup, the sync waits for your answer. Appointments and repeating to-dos made in Nextcloud are not synced. [docs/api.md](docs/api.md#caldav-reminders)
 
 ### Changed
 - When upkeep finds that two notes say the same, it hides the one whose reminder is already done, if the other holds every number and command in it. Opening that reminder again brings the note back.

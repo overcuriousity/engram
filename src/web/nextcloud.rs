@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// More titles than this are folded away.
 const OPEN_TITLES: usize = 10;
-const REFUSED: &str = "Nextcloud refused the user name or password. Change it to go on.";
+const REFUSED: &str = "The server refused the user name or password. Change it to go on.";
 
 #[derive(Default)]
 struct Section {
@@ -221,7 +221,7 @@ fn unsynced_of(s: &Sync) -> Vec<String> {
         lines.push(format!("{n}: {}", titles.join(", ")));
     }
     for (n, why) in [
-        (s.refused, "Nextcloud refused"),
+        (s.refused, "the server refused"),
         (s.unreadable, "engram could not read"),
     ] {
         if n > 0 {
@@ -307,17 +307,17 @@ fn standing(s: Sync, now: i64, paused: bool, pending: bool) -> Standing {
         group(false, format!("{todos} for engram"), shown.added_here);
         group(
             false,
-            format!("{reminders} for Nextcloud"),
+            format!("{reminders} for the server"),
             shown.added_there,
         );
         if !s.changed_here.is_empty() || !s.changed_there.is_empty() {
             let here = count(s.changed_here.len(), "reminder", "reminders");
             let there = count(s.changed_there.len(), "to-do", "to-dos");
-            changes = format!(" {here} would change in engram, {there} in Nextcloud.");
+            changes = format!(" {here} would change in engram, {there} on the server.");
             group(false, format!("{here} to change in engram"), s.changed_here);
             group(
                 false,
-                format!("{there} to change in Nextcloud"),
+                format!("{there} to change on the server"),
                 s.changed_there,
             );
         }
@@ -325,11 +325,11 @@ fn standing(s: Sync, now: i64, paused: bool, pending: bool) -> Standing {
     // In Preview they go with Start, so it is said what that does.
     let (from_nextcloud, from_engram) = match s.phase {
         Phase::Preview => (
-            "gone from Nextcloud and would be deleted in engram.",
-            "gone from engram and would be deleted in Nextcloud.",
+            "gone from the server and would be deleted in engram.",
+            "gone from engram and would be deleted on the server.",
         ),
         _ => (
-            "gone from Nextcloud. Nothing was deleted.",
+            "gone from the server. Nothing was deleted.",
             "gone from engram. Nothing was deleted.",
         ),
     };
@@ -356,7 +356,7 @@ fn standing(s: Sync, now: i64, paused: bool, pending: bool) -> Standing {
         Phase::Held => ("The sync waits for your answer.".into(), Ask::DeleteOrKeep),
         _ => (
             format!(
-                "Nothing is written yet. {todos} would be added to engram, {reminders} to Nextcloud.{changes}"
+                "Nothing is written yet. {todos} would be added to engram, {reminders} to the server.{changes}"
             ),
             Ask::Start,
         ),
@@ -380,7 +380,7 @@ fn address(raw: &str) -> std::result::Result<String, &'static str> {
     let host = url.host().ok_or(UNREADABLE)?;
     if points_inward(&host) {
         return Err(
-            "That address is engram's own machine. Enter the address Nextcloud has on the network.",
+            "That address is engram's own machine. Enter the address the server has on the network.",
         );
     }
     let _ = url.set_username("");
@@ -620,7 +620,7 @@ async fn connect(
         Err(why) => return Ok(again("").refused(why)),
     };
     if user.is_empty() {
-        return Ok(again(&url).refused("Enter your Nextcloud user name."));
+        return Ok(again(&url).refused("Enter your user name."));
     }
     let same = before
         .as_ref()
@@ -844,7 +844,7 @@ async fn test(State(app): State<AppState>, _here: InBrowser, tenant: Tenant) -> 
     let said = count(lists.len(), "to-do list", "to-do lists");
     let rows = rows(lists, &account.lists, &account.target);
     let mut nc = Section::of(&tenant, &account, Some(rows)).await?;
-    nc.said = Some(format!("Nextcloud answered: {said}."));
+    nc.said = Some(format!("The server answered: {said}."));
     Ok(nc.page())
 }
 
@@ -1028,10 +1028,10 @@ mod tests {
         let w = world().await;
         let page = get_body(&w.app, &w.cookie, "/ui/settings").await;
         for here in [
-            "Nextcloud reminders",
+            "CalDAV reminders",
             "Server address",
             "User name",
-            "App password",
+            "Password or app password",
             "Connect",
         ] {
             assert!(page.contains(here), "{here}: {page}");
@@ -1059,7 +1059,7 @@ mod tests {
             assert!(html.contains(here), "{here}: {html}");
         }
         assert!(html.contains("Their text becomes notes and reaches the models engram uses."));
-        assert!(html.contains("can be revoked in Nextcloud"), "{html}");
+        assert!(html.contains("can be revoked alone"), "{html}");
         assert_eq!(html.matches("disabled").count(), 1, "{html}");
         let a = w.stored().await.unwrap();
         assert!(
@@ -1076,7 +1076,7 @@ mod tests {
         assert!(html.contains("Reading both sides"), "{html}");
         w.look().await;
         let html = w.get("").await;
-        assert!(html.contains("Nothing is written yet. 1 to-do would be added to engram, 0 reminders to Nextcloud."), "{html}");
+        assert!(html.contains("Nothing is written yet. 1 to-do would be added to engram, 0 reminders to the server."), "{html}");
         assert!(
             html.contains("Buy ink") && html.contains(">Start<"),
             "{html}"
@@ -1134,7 +1134,7 @@ mod tests {
         }
         let digest = w.sync().await.digest;
         for (path, part) in [
-            ("/test", "Nextcloud answered"),
+            ("/test", "The server answered"),
             ("/start", "Working on it"),
             ("/pause", "Paused."),
             ("/resume", ">Pause<"),
@@ -1346,7 +1346,7 @@ mod tests {
         gone.removed_there = titles(1, "Visit");
 
         let preview =
-            "Nothing is written yet. 3 to-dos would be added to engram, 1 reminder to Nextcloud.";
+            "Nothing is written yet. 3 to-dos would be added to engram, 1 reminder to the server.";
         let mut s = sync_in(Phase::Preview);
         s.shown = Some(added.clone());
         has(
@@ -1370,7 +1370,7 @@ mod tests {
         has(
             &said(s, false, false),
             &[
-                "7 entries are gone from Nextcloud and would be deleted in engram.",
+                "7 entries are gone from the server and would be deleted in engram.",
                 start,
             ],
             &["Nothing was deleted"],
@@ -1398,7 +1398,7 @@ mod tests {
             &said(s, false, false),
             &[
                 "Synced 2 hours ago",
-                "Nextcloud could not be reached. Trying again in 4 minutes.",
+                "The server could not be reached. Trying again in 4 minutes.",
             ],
             &["circle-check"],
         );
@@ -1408,7 +1408,7 @@ mod tests {
         has(
             &said(s, false, false),
             &[
-                "7 entries are gone from Nextcloud. Nothing was deleted.",
+                "7 entries are gone from the server. Nothing was deleted.",
                 "1 entry is gone from engram. Nothing was deleted.",
                 "Bill 7",
                 "Visit 1",
@@ -1450,9 +1450,9 @@ mod tests {
             &said(s, false, false),
             &[
                 "2 repeating to-dos: &#34;Pay rent&#34;, &#34;(no title)&#34;",
-                "1 entry Nextcloud refused",
+                "1 entry the server refused",
                 "2 entries engram could not read",
-                "A list could not be searched; deletions from Nextcloud wait.",
+                "A list could not be searched; deletions made there wait.",
             ],
             &[],
         );
@@ -1510,7 +1510,7 @@ mod tests {
             s.changed_here = titles(2, "Errand");
             s.changed_there = titles(1, "Call");
             let html = said(s, false, false);
-            let text = "2 reminders would change in engram, 1 to-do in Nextcloud.";
+            let text = "2 reminders would change in engram, 1 to-do on the server.";
             assert!(html.contains(text), "{html}");
             assert!(
                 html.contains("Errand 2") && html.contains("Call 1"),
@@ -1727,7 +1727,7 @@ mod tests {
         assert_eq!(w.sync().await.phase, Phase::Held);
         let html = w.get(&reread_uri(&html)).await;
         assert!(
-            html.contains("7 entries are gone from Nextcloud."),
+            html.contains("7 entries are gone from the server."),
             "{html}"
         );
         assert!(!html.contains("The list has changed"), "{html}");
@@ -1747,7 +1747,7 @@ mod tests {
             html.contains("engram was restored from a backup."),
             "{html}"
         );
-        let text = "1 reminder would change in engram, 0 to-dos in Nextcloud.";
+        let text = "1 reminder would change in engram, 0 to-dos on the server.";
         assert!(html.contains(text), "{html}");
         assert!(
             html.contains(r#"<li class="break-long">Errand 3</li>"#),
@@ -1989,7 +1989,7 @@ mod tests {
 
         let (_, html) = w.post("/test", &[]).await;
         assert!(
-            html.contains("Nextcloud answered: 2 to-do lists."),
+            html.contains("The server answered: 2 to-do lists."),
             "{html}"
         );
         assert_eq!(w.sync().await.phase, Phase::Running);

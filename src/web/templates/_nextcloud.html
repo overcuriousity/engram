@@ -1,7 +1,7 @@
 {# Every button answers with the whole section; `#nc-live` and `#nc-state` also move by themselves.
    The buttons have ids so that htmx gives the focus back to the one that was pressed. #}
 <section class="oc-stack" id="nextcloud" aria-labelledby="nextcloud-title" hx-target="this" hx-swap="outerHTML"{% if nc.oob %} hx-swap-oob="true"{% endif %}>
-<h2 class="oc-text-section" id="nextcloud-title">Nextcloud reminders</h2>
+<h2 class="oc-text-section" id="nextcloud-title">CalDAV reminders</h2>
 {% if let Some(why) = nc.error %}
 <div class="oc-notice oc-notice--danger" role="alert">{{ crate::web::icons::icon("circle-x", 16) }}<span class="oc-notice__text">{{ why }}</span></div>
 {% endif %}
@@ -10,7 +10,7 @@
 {% endif %}
 
 {% if let Some(f) = nc.form %}
-{% if !f.stored %}<p class="muted">Keeps engram's reminders and Nextcloud's to-dos the same</p>{% endif %}
+{% if !f.stored %}<p class="muted">Syncs reminders with Nextcloud and other CalDAV servers</p>{% endif %}
 {# `method` and `action` as well: a form sent without them would put the password into the address. #}
 <form class="oc-form" method="post" action="/ui/settings/nextcloud" hx-post="/ui/settings/nextcloud">
   <div class="oc-field"><label for="nc-url">Server address</label>
@@ -18,7 +18,7 @@
     <p class="muted" id="nc-url-hint">With http:// the password travels unencrypted.</p></div>
   <div class="oc-field"><label for="nc-user">User name</label>
     <input class="oc-input" id="nc-user" name="user" autocomplete="off" autocapitalize="off" spellcheck="false" value="{{ f.user }}" required></div>
-  <div class="oc-field"><label for="nc-password">App password{% if f.stored %} · kept unless you type a new one{% endif %}</label>
+  <div class="oc-field"><label for="nc-password">Password or app password{% if f.stored %} · kept unless you type a new one{% endif %}</label>
     <input class="oc-input" id="nc-password" name="password" type="password" autocomplete="off"{% if !f.stored %} required{% endif %}></div>
   <div class="oc-form__actions">
     {% if f.stored %}

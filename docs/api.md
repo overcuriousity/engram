@@ -216,14 +216,15 @@ refusal is a `401` with `WWW-Authenticate: Basic`, never the login page.
   are `403`.
 - `GET /dav/engram.ics` is the same calendar as one file, for apps that only subscribe.
 
-## Nextcloud reminders
+## CalDAV reminders
 
-Apart from `/dav/`, engram can itself connect to Nextcloud as a CalDAV client and keep its
-reminders and Nextcloud's to-dos the same. Each person sets this up in Settings → Nextcloud
-reminders: server address, user name and an app password, then the lists that take part and the
-list new reminders go to. Nothing is written until **Start**, after a list of what would be added
-where. It has no `/api/v1` endpoints. It is built for Nextcloud; other CalDAV servers have not
-been tried.
+Apart from `/dav/`, engram can itself connect to a CalDAV server, such as Nextcloud, and keep its
+reminders and the to-dos there the same. Each person sets this up in Settings → CalDAV
+reminders: server address, user name and password (in Nextcloud an app password), then the lists
+that take part and the list new reminders go to. Nothing is written until **Start**, after a list
+of what would be added where. It has no `/api/v1` endpoints. It uses standard CalDAV and is tested
+against a scripted server that answers as Nextcloud does; other servers should work but have not
+been tried. The address may be the server's or that of its CalDAV folder.
 
 Use either this or engram's `/dav/` calendar on a device, not both: with both, every reminder
 shows there twice.
@@ -237,26 +238,26 @@ the same title and time on both sides is linked, not doubled.
   searchable, so its text reaches the models engram is configured with. No date is read out of
   it. engram's upkeep does not rewrite or merge it, and may hide it only once it is done.
 - A reminder on a note written in engram goes out with the note's title, its opening as the
-  description and, where `server.public_url` is set, a link to it. A title changed in Nextcloud
+  description and, where `server.public_url` is set, a link to it. A title changed on the server
   becomes the reminder's title; a description changed there is not taken over. An edit in engram
-  sends a new description only while the one in Nextcloud is still exactly what engram sent last.
-- A to-do with a day and no time is due at 09:00 in engram. A snooze moves the due time in
-  Nextcloud.
-- The same thing changed on both sides between two passes: Nextcloud wins, except that done
+  sends a new description only while the one on the server is still exactly what engram sent last.
+- A to-do with a day and no time is due at 09:00 in engram. A snooze moves the due time on
+  the server.
+- The same thing changed on both sides between two passes: the server wins, except that done
   beats open.
 - Ticking completes the reminder in both, and reopening brings it back. Deleting a finished
   entry on one side leaves the other alone.
-- Deleting an open to-do in Nextcloud removes the reminder; a note made from it goes to Trash,
+- Deleting an open to-do on the server removes the reminder; a note made from it goes to Trash,
   unless you edited it or it carries another date or reminder. Removing the reminder or its note
-  in engram deletes the to-do. Nothing engram does by itself deletes in Nextcloud.
+  in engram deletes the to-do. Nothing engram does by itself deletes on the server.
 - Entries engram creates carry an alarm at the due time, so a calendar app can ring; one that is
   undated or already due gets it once engram moves the due time ahead. engram still
   pushes as for any reminder.
-- A repeating reminder of engram goes out one occurrence at a time. Moving that entry in
-  Nextcloud moves this occurrence only; deleting it while open ends the series.
+- A repeating reminder of engram goes out one occurrence at a time. Moving that entry on
+  the server moves this occurrence only; deleting it while open ends the series.
 
 **Not synced.** Appointments, in either direction, and the dates engram reads out of notes.
-Repeating to-dos made in Nextcloud: the page names them. A to-do moved to a list that is not
+Repeating to-dos made on the server: the page names them. A to-do moved to a list that is not
 ticked, or whose list you untick, stays on both sides and is not updated until the list is ticked
 again.
 

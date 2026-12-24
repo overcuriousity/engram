@@ -52,21 +52,21 @@ impl std::fmt::Debug for Account {
 /// carries anything of the account or of an entry.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TodoError {
-    #[error("Nextcloud refused the user name or password.")]
+    #[error("The server refused the user name or password.")]
     Auth,
-    #[error("Nextcloud refused the request.")]
+    #[error("The server refused the request.")]
     Refused,
-    #[error("Nextcloud has no such list or entry.")]
+    #[error("The server has no such list or entry.")]
     NotFound,
-    #[error("The entry was changed in Nextcloud meanwhile.")]
+    #[error("The entry was changed on the server meanwhile.")]
     Changed,
-    #[error("Nextcloud answered with status {0}.")]
+    #[error("The server answered with status {0}.")]
     Status(u16),
-    #[error("Nextcloud could not be reached.")]
+    #[error("The server could not be reached.")]
     Unreachable,
-    #[error("Nextcloud redirected to another address or too many times; not followed.")]
+    #[error("The server redirected to another address or too many times; not followed.")]
     Redirect,
-    #[error("Nextcloud sent an answer that could not be read.")]
+    #[error("The server sent an answer that could not be read.")]
     Unreadable,
     #[error("No to-do list was found for this account.")]
     NoLists,

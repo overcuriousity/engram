@@ -151,9 +151,9 @@ archives you made; encrypting and shipping them is yours to do.
 - **Calendar** — CalDAV at `/dav/`: reminders as to-dos, dates as events, and
   ticking a to-do done completes the reminder. Any name, an API token as the
   password; Settings shows the address. [docs/api.md](docs/api.md#calendar-caldav).
-- **Nextcloud** — reminders and Nextcloud's to-dos kept the same, both ways, for
-  the lists you tick; set up per person in Settings. The to-dos' text becomes
-  notes. [docs/api.md](docs/api.md#nextcloud-reminders).
+- **CalDAV reminders** — reminders and the to-dos on Nextcloud or another CalDAV
+  server kept the same, both ways, for the lists you tick; set up per person in
+  Settings. The to-dos' text becomes notes. [docs/api.md](docs/api.md#caldav-reminders).
 
 ## Configuration
 
