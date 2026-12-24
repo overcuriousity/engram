@@ -18,6 +18,19 @@ pub struct Side {
     pub done: bool,
 }
 
+/// What a pair remembers of a to-do that repeats on the server.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Series {
+    /// In engram's subset, without `COUNT`.
+    pub rule: String,
+    /// The open date by the rule, before anyone moved it alone.
+    pub slot: i64,
+    /// Dates left, the open one included; `None` without `COUNT`.
+    pub left: Option<u32>,
+    /// The `DTSTART`, `RRULE` and `EXDATE` lines as they stood, to be put back.
+    pub lines: Vec<String>,
+}
+
 /// One person's Nextcloud, as entered in Settings, and what takes part.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Account {
