@@ -52,9 +52,9 @@ pub fn fold(line: &str) -> String {
 
 /// `YYYYMMDDTHHMMSSZ`.
 pub fn utc(ts: i64) -> String {
-    chrono::DateTime::from_timestamp(ts, 0)
-        .unwrap_or_default()
-        .format("%Y%m%dT%H%M%SZ")
+    crate::core::zones::in_utc(ts)
+        .unwrap_or(jiff::civil::date(1970, 1, 1).at(0, 0, 0, 0))
+        .strftime("%Y%m%dT%H%M%SZ")
         .to_string()
 }
 

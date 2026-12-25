@@ -139,11 +139,11 @@ struct Meta<'a> {
     intent: Option<&'a str>,
 }
 
-/// The zone this process is in, or none where it is not a name `chrono_tz` takes: the server
+/// The zone this process is in, or none where it is not a name the built-in table has: the server
 /// answers 400 to one (`right/Europe/Berlin`, a POSIX `TZ`), failing every capture.
 pub(crate) fn local_zone() -> Option<String> {
     let name = iana_time_zone::get_timezone().ok()?;
-    if name.parse::<chrono_tz::Tz>().is_err() {
+    if crate::core::zones::named(&name).is_none() {
         tracing::debug!(zone = %name, "this host names a zone the server cannot read; sending none");
         return None;
     }

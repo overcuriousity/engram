@@ -9,7 +9,7 @@ mod series;
 mod tests;
 mod turn;
 
-use chrono_tz::Tz;
+use jiff::tz::TimeZone;
 
 use super::ical::Change;
 use super::merge::{Here, Verdict};
@@ -166,7 +166,7 @@ impl Pair {
     }
 
     fn is_misplaced(&self, t: &Turn) -> bool {
-        let tz = self.local.home;
+        let tz = &self.local.home;
         self.local.is_misplaced(t.series.as_ref(), t.due, tz)
     }
 
@@ -330,6 +330,6 @@ pub async fn is_current(core: &Core, account: &Account) -> crate::error::Result<
 }
 
 /// The zone of a day without an hour, and of a time that names none.
-fn home_zone(core: &Core) -> Tz {
+fn home_zone(core: &Core) -> TimeZone {
     zone(Some(&default_zone_name(&core.time.default_tz)))
 }

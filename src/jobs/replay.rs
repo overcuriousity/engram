@@ -168,7 +168,7 @@ impl Text {
 }
 
 fn day(at: i64) -> Option<String> {
-    chrono::DateTime::from_timestamp(at, 0).map(|d| d.format("%Y-%m-%d").to_string())
+    crate::core::zones::in_utc(at).map(|d| d.strftime("%Y-%m-%d").to_string())
 }
 
 /// From the graveyard once buried; `None` when there is no text anywhere.

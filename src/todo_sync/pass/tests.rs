@@ -131,13 +131,13 @@ impl World {
     /// Another program edits the to-do.
     fn change(&self, uid: &str, change: Change) {
         let ics = self.nc.get("tasks", uid).unwrap();
-        let new = ical::edit(&ics, &change, chrono_tz::UTC, NOW).unwrap();
+        let new = ical::edit(&ics, &change, &jiff::tz::TimeZone::UTC, NOW).unwrap();
         self.nc.put("tasks", uid, &new);
     }
 
     fn there_in(&self, list: &str, uid: &str) -> Option<Side> {
         let ics = self.nc.get(list, uid)?;
-        Some(ical::read(&ics, chrono_tz::Europe::Berlin).unwrap().side)
+        Some(ical::read(&ics, crate::core::zones::BERLIN).unwrap().side)
     }
 
     fn there(&self, uid: &str) -> Side {
@@ -513,7 +513,7 @@ async fn ticking_a_series_brings_the_next_todo() {
             w.core.complete_moment(&m.id).await.unwrap();
         } else {
             let ics = w.nc.get("home", &uid).unwrap();
-            let ticked = ical::edit(&ics, &done(true), chrono_tz::UTC, NOW).unwrap();
+            let ticked = ical::edit(&ics, &done(true), &jiff::tz::TimeZone::UTC, NOW).unwrap();
             w.nc.put("home", &uid, &ticked);
         }
         w.pass().await;
@@ -1094,7 +1094,7 @@ async fn to_an_unticked_list_sets_it_aside_and_back_resumes() {
     w.retitle(&l.artifact_id, "Feed the cat").await;
     w.is_quiet("changed aside").await;
     let ics = w.nc.get("other", "u1").unwrap();
-    let ics = ical::edit(&ics, &due(Some(AT + HOUR)), chrono_tz::UTC, NOW).unwrap();
+    let ics = ical::edit(&ics, &due(Some(AT + HOUR)), &jiff::tz::TimeZone::UTC, NOW).unwrap();
     w.nc.put("other", "u1", &ics);
 
     w.nc.move_to("other", "tasks", "u1");

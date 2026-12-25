@@ -4,10 +4,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use super::*;
+use crate::core::zones;
 use crate::todo_sync::Series;
 use crate::todo_sync::ical::Todo;
 
-pub(super) const BERLIN: Tz = Tz::Europe__Berlin;
+pub(super) const BERLIN: &TimeZone = zones::BERLIN;
 
 /// Tuesdays from 2026-09-29 on, across the change of the clocks on 25 October.
 pub(super) const PLANTS: &[&str] = &[
@@ -26,9 +27,9 @@ pub(super) fn week(n: i64) -> i64 {
 
 /// That time in Berlin, so many days later.
 pub(super) fn at(local: &str, days: i64) -> i64 {
-    let local: chrono::NaiveDateTime = local.parse().unwrap();
-    let local = local + chrono::Duration::days(days);
-    local.and_local_timezone(BERLIN).unwrap().timestamp()
+    let local: jiff::civil::DateTime = local.parse().unwrap();
+    let local = local + jiff::SignedDuration::from_hours(24 * days);
+    zones::earliest(local, BERLIN).unwrap()
 }
 
 /// Ways the date that is open gets ticked.
@@ -119,16 +120,16 @@ impl World {
                     slot: todo.side.due.unwrap(),
                     ..s
                 };
-                let next = from.after(0, zone);
+                let next = from.after(0, &zone);
                 let (to, left) = next.map_or((None, None), |n| (Some(n.slot), n.left));
                 self.set(&ical::advance(&ics, to, left, None, BERLIN, NOW).unwrap());
             }
             App::Closer => self.set(&ical::edit(&ics, &done(true), BERLIN, NOW).unwrap()),
             App::Excepter => {
-                let id = chrono::DateTime::from_timestamp(todo.series.unwrap().slot, 0).unwrap();
+                let id = todo.series.unwrap().slot;
                 // By its start, an hour before.
-                let id = (id - chrono::Duration::hours(1)).with_timezone(&BERLIN);
-                let id = id.format("%Y%m%dT%H%M%S");
+                let id = zones::local_in(id - 3_600, BERLIN).unwrap();
+                let id = id.strftime("%Y%m%dT%H%M%S");
                 let one = format!(
                     "BEGIN:VTODO\r\nUID:s1\r\nSUMMARY:{}\r\n\
                      RECURRENCE-ID;TZID=Europe/Berlin:{id}\r\nSTATUS:COMPLETED\r\nEND:VTODO\r\n\
@@ -152,13 +153,13 @@ fn plain(ics: &str) -> Side {
 }
 
 /// What the BOOX calendar leaves of an entry: a timed due in its own zone, whatever that had been.
-fn tablet(side: &Side, ticked: Option<i64>, zone: Tz) -> String {
-    let due = chrono::DateTime::from_timestamp(side.due.unwrap(), 0).unwrap();
+fn tablet(side: &Side, ticked: Option<i64>, zone: &TimeZone) -> String {
+    let due = |tz| zones::local_in(side.due.unwrap(), tz).unwrap();
     let due = match side.all_day {
-        true => format!("VALUE=DATE:{}", due.with_timezone(&BERLIN).format("%Y%m%d")),
+        true => format!("VALUE=DATE:{}", due(BERLIN).strftime("%Y%m%d")),
         false => {
-            let due = due.with_timezone(&zone).format("%Y%m%dT%H%M%S");
-            format!("TZID={}:{due}", zone.name())
+            let due = due(zone).strftime("%Y%m%dT%H%M%S");
+            format!("TZID={}:{due}", zones::name_of(zone))
         }
     };
     let state = match ticked {
@@ -613,7 +614,7 @@ async fn the_tablet_writes_a_date_that_has_passed() {
         (left_out, false, Some(9)),
         (days, true, Some(9)),
     ] {
-        for zone in [BERLIN, Tz::America__New_York] {
+        for zone in [BERLIN, &zones::named("America/New_York").unwrap()] {
             for act in [
                 "rename",
                 "tick before its day",
@@ -621,7 +622,7 @@ async fn the_tablet_writes_a_date_that_has_passed() {
                 "tick on its day",
                 "both",
             ] {
-                let case = format!("{lines:?} {zone} {act}");
+                let case = format!("{lines:?} {} {act}", zones::name_of(zone));
                 let mut w = match is_ticked {
                     true => World::behind(&lines).await,
                     false => World::series(&lines).await,
@@ -816,7 +817,11 @@ async fn an_old_copy_from_the_tablet_ticks_and_opens_nothing() {
                     }
                     w.core.clock = Clock::Fixed(week(n) + HOUR);
                     let ticked = act.starts_with("tick").then(|| w.core.clock.now());
-                    w.set(&tablet(&old, ticked, Tz::America__New_York));
+                    w.set(&tablet(
+                        &old,
+                        ticked,
+                        &zones::named("America/New_York").unwrap(),
+                    ));
                     w.pass().await;
                     w.is_quiet(&case).await;
 

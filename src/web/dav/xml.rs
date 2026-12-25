@@ -90,9 +90,9 @@ pub fn propfind(body: &str) -> Result<Want, BadBody> {
 
 /// `YYYYMMDDTHHMMSSZ`, the only form CalDAV allows in a time-range.
 fn instant(s: &str) -> Option<i64> {
-    chrono::NaiveDateTime::parse_from_str(s, "%Y%m%dT%H%M%SZ")
+    jiff::civil::DateTime::strptime("%Y%m%dT%H%M%SZ", s)
         .ok()
-        .map(|t| t.and_utc().timestamp())
+        .map(crate::core::zones::from_utc)
 }
 
 pub fn report(body: &str) -> Result<Report, BadBody> {

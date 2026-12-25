@@ -113,11 +113,10 @@ pub(crate) const REPEATS: &[(&str, Option<&str>)] = &[
 ];
 
 fn reminder_view(m: &crate::store::moments::Moment) -> ReminderView {
-    use chrono::TimeZone;
     let tz = crate::core::moments::zone(Some(&m.tz));
     let when =
-        m.at.and_then(|a| tz.timestamp_opt(a, 0).single())
-            .map(|d| d.format("%Y-%m-%dT%H:%M").to_string())
+        m.at.and_then(|a| crate::core::zones::local_in(a, &tz))
+            .map(|d| d.strftime("%Y-%m-%dT%H:%M").to_string())
             .unwrap_or_default();
     let repeat = REPEATS
         .iter()
@@ -126,7 +125,7 @@ fn reminder_view(m: &crate::store::moments::Moment) -> ReminderView {
     ReminderView {
         exists: true,
         when,
-        tz: tz.name().to_string(),
+        tz: crate::core::zones::name_of(&tz).to_string(),
         repeat,
         rule: m.rule.clone().unwrap_or_default(),
     }
@@ -726,9 +725,9 @@ async fn save_reminder(
     Form(f): Form<ReminderForm>,
 ) -> UiResult<Response> {
     let tz = crate::core::moments::zone(Some(&f.tz));
-    let at = chrono::NaiveDateTime::parse_from_str(&f.when, "%Y-%m-%dT%H:%M")
+    let at = jiff::civil::DateTime::strptime("%Y-%m-%dT%H:%M", &f.when)
         .ok()
-        .and_then(|dt| crate::core::moments::resolve_local(dt, tz))
+        .and_then(|dt| crate::core::moments::resolve_local(dt, &tz))
         .ok_or_else(|| Error::Validation(format!("when={}: a date and a time", f.when)))?;
     let rule = match REPEATS.iter().find(|(n, _)| *n == f.repeat) {
         Some((_, r)) => r.map(str::to_string),
@@ -737,7 +736,7 @@ async fn save_reminder(
     };
     tenant
         .core
-        .edit_reminder(&aid, at, tz.name(), rule.as_deref())
+        .edit_reminder(&aid, at, crate::core::zones::name_of(&tz), rule.as_deref())
         .await?;
     let d = build_artifact_detail(&tenant.core, &aid, &f.terms).await?;
     Ok(HtmlTemplate(ArtifactDetailFragment { d }).into_response())

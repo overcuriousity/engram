@@ -249,7 +249,7 @@ pub(crate) async fn members_of(
 }
 
 fn day(at: i64) -> Option<String> {
-    chrono::DateTime::from_timestamp(at, 0).map(|d| d.format("%Y-%m-%d").to_string())
+    crate::core::zones::in_utc(at).map(|d| d.strftime("%Y-%m-%d").to_string())
 }
 
 fn note(c: &Chunk) -> state::Note<'_> {

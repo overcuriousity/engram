@@ -1,6 +1,6 @@
 //! engram's side of a pair.
 
-use chrono_tz::Tz;
+use jiff::tz::TimeZone;
 
 use super::home_zone;
 use super::turn::{Ours, Row, Stand};
@@ -30,7 +30,7 @@ pub(super) struct Local {
     /// The next date is open, with a to-do of its own: the series waits until that is done.
     pub is_next_linked: bool,
     /// The reader's zone, for a series that names none.
-    pub home: Tz,
+    pub home: TimeZone,
 }
 
 #[derive(Clone, PartialEq)]
@@ -194,7 +194,7 @@ impl Local {
     }
 
     /// Whether the open reminder has yet to be placed where the series stands.
-    pub fn is_misplaced(&self, series: Option<&Series>, due: Option<i64>, tz: Tz) -> bool {
+    pub fn is_misplaced(&self, series: Option<&Series>, due: Option<i64>, tz: &TimeZone) -> bool {
         let Some(m) = self.moment.as_ref().filter(|m| m.done_at.is_none()) else {
             return false;
         };
@@ -361,13 +361,18 @@ impl Local {
         address(note, public_url)
     }
 
-    pub fn tz(&self) -> Option<Tz> {
+    pub fn tz(&self) -> Option<TimeZone> {
         self.moment.as_ref().map(|m| zone(Some(&m.tz)))
     }
 }
 
 /// `tz` is the reader's zone, for a series that names none.
-pub(super) fn is_misplaced(m: &Moment, series: Option<&Series>, due: Option<i64>, tz: Tz) -> bool {
+pub(super) fn is_misplaced(
+    m: &Moment,
+    series: Option<&Series>,
+    due: Option<i64>,
+    tz: &TimeZone,
+) -> bool {
     let is_there = m.effective() == due && m.rule.as_ref() == series.map(|s| &s.rule);
     let is_counted = series.is_none_or(|s| {
         m.slot.or(m.at) == Some(s.slot) && zone(Some(&m.tz)) == ical::zone_of(s, tz)

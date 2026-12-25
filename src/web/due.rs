@@ -1,6 +1,7 @@
 //! The due band: what is due, in the viewer's zone. Read-only over `moments` plus four button writes.
 
 use crate::core::moments::{DEFAULT_HOUR, zone};
+use crate::core::zones;
 use crate::store::moments::DueRow;
 use crate::tenants::Tenant;
 use crate::web::auth_routes::HtmlTemplate;
@@ -11,8 +12,8 @@ use axum::Router;
 use axum::extract::{Form, Path};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use chrono::{Datelike, TimeZone, Weekday};
-use chrono_tz::Tz;
+use jiff::civil::{DateTime, Weekday};
+use jiff::tz::TimeZone;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -137,22 +138,22 @@ pub(crate) fn refresh_in(queue_active: bool, next_at: Option<i64>, now: i64) -> 
 }
 
 /// *today 14:00* / *tomorrow 09:00* / *Fri 4 Sep 09:00* / *overdue since Thu 27 Aug 12:00*.
-pub(crate) fn when_words(at: i64, now: i64, tz: Tz) -> String {
-    let Some(d) = tz.timestamp_opt(at, 0).single() else {
+pub(crate) fn when_words(at: i64, now: i64, tz: &TimeZone) -> String {
+    let Some(d) = zones::local_in(at, tz) else {
         return String::new();
     };
-    let Some(n) = tz.timestamp_opt(now, 0).single() else {
+    let Some(n) = zones::local_in(now, tz) else {
         return String::new();
     };
-    let days = (d.date_naive() - n.date_naive()).num_days();
-    let hm = d.format("%H:%M");
+    let days = (d.date() - n.date()).get_days();
+    let hm = d.strftime("%H:%M");
     if at < now {
-        return format!("overdue since {} {}", d.format("%a %-d %b"), hm);
+        return format!("overdue since {} {}", d.strftime("%a %-d %b"), hm);
     }
     match days {
         0 => format!("today {hm}"),
         1 => format!("tomorrow {hm}"),
-        _ => format!("{} {hm}", d.format("%a %-d %b")),
+        _ => format!("{} {hm}", d.strftime("%a %-d %b")),
     }
 }
 
@@ -195,7 +196,7 @@ pub(crate) fn span_words(secs: i64) -> String {
 
 /// A countdown inside the heat window, a wall-clock time outside it, and how late once past.
 /// `DueView::full` keeps the absolute time.
-pub(crate) fn due_words(at: i64, now: i64, tz: Tz) -> String {
+pub(crate) fn due_words(at: i64, now: i64, tz: &TimeZone) -> String {
     let ahead = at - now;
     if ahead <= 0 {
         return format!("{} overdue", span_words(-ahead));
@@ -214,9 +215,9 @@ async fn render(
     all: bool,
     head: bool,
 ) -> UiResult<Response> {
-    let tz = zone(Some(tz_name));
+    let tz = &zone(Some(tz_name));
     // As the zone table spells it: echoed into `hx-vals` JSON, where a quote would break every button.
-    let tz_name = tz.name();
+    let tz_name = zones::name_of(tz);
     let now = tenant.core.clock.now();
     let horizon = now + tenant.core.time.horizon_hours as i64 * 3_600;
     let open = tenant.core.store.open_due(now, horizon).await?;
@@ -317,26 +318,24 @@ async fn undone(
 }
 
 /// `hour`, `tomorrow` 09:00, `monday` 09:00, in the viewer's zone; anything else is `None` and hides nothing.
-fn snooze_until(word: &str, now: i64, tz: Tz) -> Option<i64> {
+fn snooze_until(word: &str, now: i64, tz: &TimeZone) -> Option<i64> {
     if word == "hour" {
         return Some(now + 3_600);
     }
     if word != "tomorrow" && word != "monday" {
         return None;
     }
-    let today = tz.timestamp_opt(now, 0).single()?.date_naive();
-    let mut d = today + chrono::Duration::days(1);
+    let mut d = zones::day_in(now, tz)?.tomorrow().ok()?;
     if word == "monday" {
-        while d.weekday() != Weekday::Mon {
-            d += chrono::Duration::days(1);
+        while d.weekday() != Weekday::Monday {
+            d = d.tomorrow().ok()?;
         }
     }
-    let at = d.and_hms_opt(DEFAULT_HOUR, 0, 0)?;
-    local(at, tz)
+    local(d.at(DEFAULT_HOUR, 0, 0, 0), tz)
 }
 
 /// Resolves ambiguous and skipped local times; see `core::moments::resolve_local`.
-fn local(at: chrono::NaiveDateTime, tz: Tz) -> Option<i64> {
+fn local(at: DateTime, tz: &TimeZone) -> Option<i64> {
     crate::core::moments::resolve_local(at, tz)
 }
 
@@ -346,7 +345,7 @@ async fn snooze(
     Form(f): Form<TzForm>,
 ) -> UiResult<Response> {
     let mut just = None;
-    if let Some(until) = snooze_until(&f.until, tenant.core.clock.now(), zone(Some(&f.tz)))
+    if let Some(until) = snooze_until(&f.until, tenant.core.clock.now(), &zone(Some(&f.tz)))
         && tenant.core.store.snooze(&id, until).await?
     {
         tenant.core.store.rearm_remind().await?;
@@ -371,12 +370,16 @@ async fn set_date(
     Path(id): Path<String>,
     Form(f): Form<TzForm>,
 ) -> UiResult<Response> {
-    let tz = zone(Some(&f.tz));
-    let at = chrono::NaiveDateTime::parse_from_str(&f.when, "%Y-%m-%dT%H:%M")
+    let tz = &zone(Some(&f.tz));
+    let at = DateTime::strptime("%Y-%m-%dT%H:%M", &f.when)
         .ok()
         .and_then(|dt| local(dt, tz));
     if let (Some(at), Some(_)) = (at, tenant.core.store.moment(&id).await?) {
-        tenant.core.store.move_moment(&id, at, tz.name()).await?;
+        tenant
+            .core
+            .store
+            .move_moment(&id, at, zones::name_of(tz))
+            .await?;
         tenant.core.store.rearm_remind().await?;
     }
     render(&tenant, &f.tz, None, f.since, f.all == "1", f.head == "1").await
@@ -731,10 +734,7 @@ mod tests {
             .find(|c| c.in_results())
             .expect("a live artifact")
             .id;
-        let at = chrono_tz::Tz::Europe__Berlin
-            .with_ymd_and_hms(2026, 9, 1, 9, 0, 0)
-            .unwrap()
-            .timestamp();
+        let at = zones::at(zones::BERLIN, (2026, 9, 1), (9, 0));
         let id = core
             .store
             .insert_moment(&NewMoment {
@@ -828,10 +828,8 @@ mod tests {
             .unwrap()
             .snoozed_until
             .unwrap();
-        let local = chrono_tz::Tz::Europe__Berlin
-            .timestamp_opt(until, 0)
-            .unwrap();
-        assert_eq!(local.format("%H:%M").to_string(), "09:00");
+        let local = zones::local_in(until, zones::BERLIN).unwrap();
+        assert_eq!(local.strftime("%H:%M").to_string(), "09:00");
         assert!(until > crate::store::now());
     }
 
@@ -1097,11 +1095,9 @@ mod tests {
         let rows = core.store.open_due(0, i64::MAX).await.unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].moment.id, id);
-        let local = chrono_tz::Tz::Europe__Berlin
-            .timestamp_opt(rows[0].moment.at.unwrap(), 0)
-            .unwrap();
+        let local = zones::local_in(rows[0].moment.at.unwrap(), zones::BERLIN).unwrap();
         assert_eq!(
-            local.format("%Y-%m-%d %H:%M").to_string(),
+            local.strftime("%Y-%m-%d %H:%M").to_string(),
             "2027-01-05 10:30"
         );
     }
@@ -1123,10 +1119,7 @@ mod tests {
             .find(|c| c.in_results())
             .expect("a live artifact")
             .id;
-        let at = chrono_tz::Tz::Europe__Berlin
-            .with_ymd_and_hms(2026, 9, 1, 9, 0, 0)
-            .unwrap()
-            .timestamp();
+        let at = zones::at(zones::BERLIN, (2026, 9, 1), (9, 0));
         let id = core
             .store
             .insert_moment(&NewMoment {
@@ -1152,11 +1145,9 @@ mod tests {
         .unwrap();
         let open = core.store.open_due(0, i64::MAX).await.unwrap();
         assert_eq!(open.len(), 1);
-        let local = chrono_tz::Tz::Europe__Berlin
-            .timestamp_opt(open[0].moment.at.unwrap(), 0)
-            .unwrap();
+        let local = zones::local_in(open[0].moment.at.unwrap(), zones::BERLIN).unwrap();
         assert_eq!(
-            local.format("%Y-%m-%d %H:%M").to_string(),
+            local.strftime("%Y-%m-%d %H:%M").to_string(),
             "2026-10-01 09:00"
         );
         assert_eq!(
@@ -1180,10 +1171,7 @@ mod tests {
             .find(|c| c.in_results())
             .expect("a live artifact")
             .id;
-        let at = chrono_tz::Tz::Europe__Berlin
-            .with_ymd_and_hms(2026, 9, 1, 9, 0, 0)
-            .unwrap()
-            .timestamp();
+        let at = zones::at(zones::BERLIN, (2026, 9, 1), (9, 0));
         core.store
             .insert_moment(&NewMoment {
                 artifact_id: aid,
@@ -1331,12 +1319,9 @@ mod tests {
             .unwrap()
             .at
             .expect("the date is set");
-        let local = chrono_tz::Tz::Europe__Berlin
-            .timestamp_opt(at, 0)
-            .earliest()
-            .unwrap();
+        let local = zones::local_in(at, zones::BERLIN).unwrap();
         assert_eq!(
-            local.format("%Y-%m-%d %H:%M").to_string(),
+            local.strftime("%Y-%m-%d %H:%M").to_string(),
             "2026-10-25 02:30"
         );
     }
@@ -1362,12 +1347,9 @@ mod tests {
             .unwrap()
             .at
             .expect("the date is set");
-        let local = chrono_tz::Tz::Europe__Berlin
-            .timestamp_opt(at, 0)
-            .earliest()
-            .unwrap();
+        let local = zones::local_in(at, zones::BERLIN).unwrap();
         assert_eq!(
-            local.format("%Y-%m-%d %H:%M").to_string(),
+            local.strftime("%Y-%m-%d %H:%M").to_string(),
             "2027-03-28 03:00"
         );
     }
@@ -1630,11 +1612,8 @@ mod tests {
 
     #[test]
     fn when_words_read_like_a_person_would_say_them() {
-        let tz = chrono_tz::Tz::Europe__Berlin;
-        let now = tz
-            .with_ymd_and_hms(2026, 8, 30, 12, 0, 0)
-            .unwrap()
-            .timestamp();
+        let tz = zones::BERLIN;
+        let now = zones::at(tz, (2026, 8, 30), (12, 0));
         assert_eq!(when_words(now + 2 * 3_600, now, tz), "today 14:00");
         assert_eq!(when_words(now + 21 * 3_600, now, tz), "tomorrow 09:00");
         assert_eq!(when_words(now + 5 * 86_400, now, tz), "Fri 4 Sep 12:00");
@@ -1646,11 +1625,8 @@ mod tests {
 
     #[test]
     fn a_row_counts_down_inside_the_window_and_names_the_day_outside_it() {
-        let tz = chrono_tz::Tz::Europe__Berlin;
-        let now = tz
-            .with_ymd_and_hms(2026, 8, 30, 12, 0, 0)
-            .unwrap()
-            .timestamp();
+        let tz = zones::BERLIN;
+        let now = zones::at(tz, (2026, 8, 30), (12, 0));
         assert_eq!(due_words(now + 45, now, tz), "in 45s");
         assert_eq!(due_words(now + 12 * 60, now, tz), "in 12m");
         assert_eq!(due_words(now + 3 * 3_600 + 300, now, tz), "in 3h 05m");

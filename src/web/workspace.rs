@@ -345,9 +345,9 @@ fn captured(out: crate::core::ingest::IngestOutcome) -> Response {
 /// An unknown name is dropped, not refused: nobody typed this field, and a 400 would lose the capture.
 fn viewer_zone(tz: Option<&str>) -> Option<String> {
     let name = tz.map(str::trim).filter(|t| !t.is_empty())?;
-    match name.parse::<chrono_tz::Tz>() {
-        Ok(z) => Some(z.name().to_string()),
-        Err(_) => {
+    match crate::core::zones::named(name) {
+        Some(z) => Some(crate::core::zones::name_of(&z).to_string()),
+        None => {
             tracing::warn!(tz = %name, "the box sent a zone the table does not know; reading its dates in the default");
             None
         }

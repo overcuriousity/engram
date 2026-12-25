@@ -166,7 +166,7 @@ pub(crate) fn format_due(rows: &[crate::store::moments::DueRow], now: i64) -> St
                 crate::web::due::when_words(
                     at,
                     now,
-                    crate::core::moments::zone(Some(&r.moment.tz))
+                    &crate::core::moments::zone(Some(&r.moment.tz))
                 ),
                 r.moment.id
             ),
