@@ -176,7 +176,7 @@ mod tests {
 
     fn endpoint() -> Endpoint {
         Endpoint {
-            url: "https://engram.mikoshi.de".into(),
+            url: "https://engram.example.com".into(),
             token: "engram_x".into(),
         }
     }
@@ -210,7 +210,7 @@ mod tests {
         let out = render(&face(), &endpoint(), &body(serde_json::Value::Null));
         assert!(!out.contains("learning"), "{out}");
         assert!(out.contains("1842 artifacts"), "{out}");
-        assert!(out.contains("engram.mikoshi.de"), "{out}");
+        assert!(out.contains("engram.example.com"), "{out}");
     }
 
     #[test]
