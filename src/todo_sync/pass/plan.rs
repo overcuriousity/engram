@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chrono_tz::Tz;
+use jiff::tz::TimeZone;
 
 use super::local::{Local, unstored};
 use super::turn::{Act, Ask, Known, Theirs, Turn, judge, ours_at};
@@ -115,7 +115,11 @@ impl<'a> Remote<'a> {
         Ok(())
     }
 
-    async fn fetch(&mut self, tz: Tz, wanted: impl Fn(&Found) -> bool) -> Result<(), TodoError> {
+    async fn fetch(
+        &mut self,
+        tz: &TimeZone,
+        wanted: impl Fn(&Found) -> bool,
+    ) -> Result<(), TodoError> {
         for list in &self.ticked {
             let mut asked: HashMap<String, &mut Found> = self
                 .entries
@@ -198,7 +202,7 @@ struct Planner<'a> {
     core: &'a Core,
     s: &'a Settings<'a>,
     account: String,
-    tz: Tz,
+    tz: TimeZone,
     steps: Vec<Step>,
     unplaced: Vec<Unplaced>,
     seen: Vec<Seen>,
@@ -218,7 +222,7 @@ pub async fn plan(core: &Core, client: &Client, s: &Settings<'_>) -> Result<Plan
     }
 
     let mut remote = Remote::read(client, &s.account.lists).await?;
-    let at = locate(&mut remote, &locals, &known, tz).await?;
+    let at = locate(&mut remote, &locals, &known, &tz).await?;
 
     let mut p = Planner {
         core,
@@ -279,7 +283,7 @@ async fn locate(
     remote: &mut Remote<'_>,
     locals: &[Local],
     known: &[Seen],
-    tz: Tz,
+    tz: &TimeZone,
 ) -> Result<Vec<Option<usize>>, TodoError> {
     let owners: HashMap<&str, usize> = locals
         .iter()
@@ -330,7 +334,7 @@ async fn follow_moved(
     remote: &mut Remote<'_>,
     locals: &[Local],
     at: &mut [Option<usize>],
-    tz: Tz,
+    tz: &TimeZone,
 ) -> Result<(), TodoError> {
     let mut doubles = Vec::new();
     for (n, e) in remote.entries.iter().enumerate().filter(|(_, e)| !e.taken) {
@@ -500,7 +504,7 @@ impl Planner<'_> {
                         // Only its dates left the rule: nobody ended this pair.
                         let now = self.core.clock.now();
                         let known = link.series.as_ref();
-                        let refit = known.and_then(|s| ical::refit(ics, s, self.tz, now));
+                        let refit = known.and_then(|s| ical::refit(ics, s, &self.tz, now));
                         let Some((new, todo)) = refit else {
                             self.note_seen(e, Why::Repeats, Some(&todo.side.title));
                             return Ok(());
@@ -734,7 +738,7 @@ impl Planner<'_> {
         let is_sent = turn.asks() || to_there != Change::default();
         let is_owed_here = turn.act != Act::Keep
             || to_here != Change::default()
-            || (!turn.asks() && local.is_misplaced(turn.series.as_ref(), turn.due, local.home));
+            || (!turn.asks() && local.is_misplaced(turn.series.as_ref(), turn.due, &local.home));
         if is_sent && !is_owed_here && is_known && link.refused.as_ref() == Some(&base) {
             let asked = stored.series.as_ref().and_then(|s| s.asked.as_ref());
             let rule = turn.rule.as_ref().map(|r| r.clone().unwrap_or_default());
@@ -798,7 +802,7 @@ impl Planner<'_> {
             is_new,
         };
         let now = self.core.clock.now();
-        judge(&known, &ours, &theirs, now, self.tz)
+        judge(&known, &ours, &theirs, now, &self.tz)
             .filter(|t| t.act != Act::Arm || !local.is_next_linked)
     }
 
@@ -920,7 +924,7 @@ impl Planner<'_> {
         let ours = local.ours(known)?;
         let row = ours.open.as_ref()?;
         let rule = row.rule.as_ref()?;
-        let (mut at, _) = ours_at(known, local.link.base.due, &ours, self.tz)?;
+        let (mut at, _) = ours_at(known, local.link.base.due, &ours, &self.tz)?;
         if !ical::is_same_rule(rule, &at.rule) {
             (at.rule, at.left) = ical::without_count(rule);
             at.slot = row.date.unwrap_or(at.slot);
@@ -1078,10 +1082,7 @@ impl Planner<'_> {
 
     /// The same title at the same time; for a day without an hour, on the same day.
     fn are_equal(&self, ours: &Side, theirs: &Side) -> bool {
-        let day = |due: Option<i64>| {
-            let at = chrono::DateTime::from_timestamp(due?, 0)?;
-            Some(at.with_timezone(&self.tz).date_naive())
-        };
+        let day = |due: Option<i64>| crate::core::zones::day_in(due?, &self.tz);
         ours.title.trim() == theirs.title.trim()
             && (ours.due == theirs.due || (theirs.all_day && day(ours.due) == day(theirs.due)))
     }

@@ -699,7 +699,6 @@ async fn build_judge_ask(
     corpus_id: &str,
     neighbors: Vec<crate::infer::Neighbor>,
 ) -> Result<crate::infer::JudgeAsk> {
-    use chrono::TimeZone;
     let src = core.store.get_corpus(corpus_id).await?;
     let tz_name = src.metadata["tz"]
         .as_str()
@@ -709,14 +708,12 @@ async fn build_judge_ask(
     let tz = crate::core::moments::zone(Some(&tz_name));
     // A reminder asked for again on stored text is read against the day it was asked.
     let asked_at = src.metadata["intent_at"].as_i64().unwrap_or(0);
-    let now_local = tz
-        .timestamp_opt(src.created_at.max(asked_at), 0)
-        .single()
-        .map(|d| d.format("%Y-%m-%d %H:%M (%A)").to_string())
+    let now_local = crate::core::zones::local_in(src.created_at.max(asked_at), &tz)
+        .map(|d| d.strftime("%Y-%m-%d %H:%M (%A)").to_string())
         .unwrap_or_default();
     Ok(crate::infer::JudgeAsk {
         now_local,
-        tz: tz.name().to_string(),
+        tz: crate::core::zones::name_of(&tz).to_string(),
         forced_intent: src.metadata["intent"].as_str().map(String::from),
         neighbors,
     })

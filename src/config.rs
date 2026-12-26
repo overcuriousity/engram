@@ -2194,7 +2194,7 @@ impl Config {
             ));
         }
         let tz = self.time.default_tz.trim();
-        if !tz.is_empty() && tz.parse::<chrono_tz::Tz>().is_err() {
+        if !tz.is_empty() && crate::core::zones::named(tz).is_none() {
             return Err(ConfigError::Invalid(format!(
                 "time.default_tz {tz:?} is not an IANA zone name (e.g. \"Europe/Berlin\"): \
                  left standing, every capture from a door that sends no zone would be \

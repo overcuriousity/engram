@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use chrono_tz::Tz;
+use jiff::tz::TimeZone;
 use reqwest::{Method, RequestBuilder, Response, StatusCode, header, redirect};
 use sha2::Digest as _;
 use url::Url;
@@ -492,7 +492,7 @@ impl Client {
         // `text-match` also finds a UID that only holds this one. What cannot be read may be it.
         let mut found = false;
         for e in self.entries(list, &from, &doc)? {
-            let todo = ical::read(&e.ics, Tz::UTC).ok_or(TodoError::Unreadable)?;
+            let todo = ical::read(&e.ics, &TimeZone::UTC).ok_or(TodoError::Unreadable)?;
             found |= todo.uid == uid;
         }
         Ok(found)

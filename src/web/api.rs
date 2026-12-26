@@ -1,5 +1,6 @@
 use crate::core::fetch::only_a_url;
 use crate::core::search::SearchQuery;
+use crate::core::zones;
 use crate::error::{Error, Result};
 use crate::store::jobs::{FailedJob, Stage};
 use crate::tenants::Tenant;
@@ -311,9 +312,9 @@ pub(crate) fn capture_time(tz: Option<String>, intent: Option<String>) -> Result
     // An unknown zone is a 400; falling back to UTC would shift every date in the note.
     let tz = match tz.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
         None => None,
-        Some(name) => match name.parse::<chrono_tz::Tz>() {
-            Ok(z) => Some(z.name().to_string()),
-            Err(_) => {
+        Some(name) => match zones::named(name) {
+            Some(z) => Some(zones::name_of(&z).to_string()),
+            None => {
                 return Err(Error::Validation(format!(
                     "tz={name}: not an IANA zone name"
                 )));
@@ -335,19 +336,18 @@ pub(crate) fn capture_time(tz: Option<String>, intent: Option<String>) -> Result
 /// The two checks every door that takes a date makes: an instant readers can do arithmetic in,
 /// and a zone that exists. An empty zone is UTC; an unknown one is refused.
 pub(crate) fn checked_instant(at: i64, tz: &str) -> Result<String> {
-    if chrono::DateTime::from_timestamp(at, 0).is_none() || !(YEAR_ONE..=END_OF_9999).contains(&at)
-    {
+    if !(YEAR_ONE..=END_OF_9999).contains(&at) {
         return Err(Error::Validation(format!(
             "at={at}: seconds since the epoch, within the years 1 to 9999"
         )));
     }
     let name = tz.trim();
     if name.is_empty() {
-        return Ok(crate::core::moments::zone(None).name().to_string());
+        return Ok("UTC".to_string());
     }
-    match name.parse::<chrono_tz::Tz>() {
-        Ok(z) => Ok(z.name().to_string()),
-        Err(_) => Err(Error::Validation(format!(
+    match zones::named(name) {
+        Some(z) => Ok(zones::name_of(&z).to_string()),
+        None => Err(Error::Validation(format!(
             "tz={name}: not an IANA zone name"
         ))),
     }
@@ -2148,9 +2148,7 @@ async fn set_moment(
         crate::core::moments::validate_rule(rule).map_err(Error::Validation)?;
     }
     // `at` must be a representable timestamp: the band computes `abs(at - now)`.
-    if chrono::DateTime::from_timestamp(b.at, 0).is_none()
-        || !(YEAR_ONE..=END_OF_9999).contains(&b.at)
-    {
+    if !(YEAR_ONE..=END_OF_9999).contains(&b.at) {
         return Err(Error::Validation(format!(
             "at={}: seconds since the epoch, within the years 1 to 9999",
             b.at
@@ -2159,9 +2157,9 @@ async fn set_moment(
     // An unknown zone is refused rather than falling through to UTC.
     let tz = match b.tz.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
         None => "UTC".to_string(),
-        Some(name) => match name.parse::<chrono_tz::Tz>() {
-            Ok(z) => z.name().to_string(),
-            Err(_) => {
+        Some(name) => match zones::named(name) {
+            Some(z) => zones::name_of(&z).to_string(),
+            None => {
                 return Err(Error::Validation(format!(
                     "tz={name}: not an IANA zone name"
                 )));
@@ -2170,8 +2168,12 @@ async fn set_moment(
     };
     // Against its own date: a rule in the subset may still never come round from it.
     if let Some(rule) = b.rule.as_deref() {
-        crate::core::moments::validate_rule_from(rule, b.at, crate::core::moments::zone(Some(&tz)))
-            .map_err(Error::Validation)?;
+        crate::core::moments::validate_rule_from(
+            rule,
+            b.at,
+            &crate::core::moments::zone(Some(&tz)),
+        )
+        .map_err(Error::Validation)?;
     }
     let id = tenant
         .core
@@ -2400,7 +2402,6 @@ pub(crate) mod tests {
 
     async fn corpus_with_due(core: &crate::core::Core, rule: Option<&str>) -> (String, String) {
         use crate::store::moments::{Kind, NewMoment, Source};
-        use chrono::TimeZone;
         let out = core
             .ingest_capture(crate::core::ingest::Capture::new("Pay rent", "ui"))
             .await
@@ -2415,10 +2416,7 @@ pub(crate) mod tests {
             .find(|c| c.in_results())
             .expect("a live artifact")
             .id;
-        let at = chrono_tz::Tz::Europe__Berlin
-            .with_ymd_and_hms(2026, 9, 1, 9, 0, 0)
-            .unwrap()
-            .timestamp();
+        let at = crate::core::zones::at(crate::core::zones::BERLIN, (2026, 9, 1), (9, 0));
         let id = core
             .store
             .insert_moment(&NewMoment {

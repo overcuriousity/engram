@@ -1656,8 +1656,8 @@ pub(crate) mod tests {
         let core = test_core().await;
         let (cid, aid) = note(&core, "Water the plants").await;
         let m = linked(&core, &aid, Source::Classified, None).await;
-        let same = chrono::DateTime::from_timestamp(AT, 0).unwrap();
-        let same = same.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let same = crate::core::zones::in_utc(AT).unwrap();
+        let same = same.strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
         let repeats = crate::infer::Judgement {
             rule: Some("FREQ=DAILY".into()),
             ..judged("remind", Some(&same))

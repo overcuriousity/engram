@@ -96,12 +96,10 @@ schemars = "1.2.2"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 # EXIF carries when and where a photo was taken.
 kamadak-exif = "0.6.1"
-# Local time, applied only at the edge; storage stays Unix seconds. Flagged unmaintained
-# (RUSTSEC-2026-0543, chrono-tz -0555), no upstream fix: `cargo deny` is left failing on them.
-chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+# Local time, applied only at the edge; storage stays Unix seconds. The zone table is built in.
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 # The zone comes from the device, and a stored offset cannot cross a DST boundary.
 iana-time-zone = "0.1"
-chrono-tz = { version = "0.10.4", default-features = false, features = ["std"] }
 crossterm = "0.29.0"
 tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
 text-splitter = { version = "0.32", features = ["markdown"] }
@@ -121,6 +119,8 @@ rubato = { version = "5", optional = true }
 # `test-util` gives the gate's tests a pausable clock.
 tokio = { version = "1.53.1", features = ["full", "test-util"] }
 tempfile = "3"
+# A zone as a constant.
+jiff = { version = "1.1.1", default-features = false, features = ["static"] }
 temp-env = "0.3"
 wiremock = "0.6.5"
 # Already in the tree; named so a test can read the proxy example's location pattern.

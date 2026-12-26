@@ -265,28 +265,30 @@ pub fn allow_intent(meta: &mut serde_json::Value, intent: Intent) {
     }
 }
 
-use chrono::{Datelike, NaiveDate, TimeZone, Weekday};
-use chrono_tz::Tz;
+use crate::core::zones;
+use jiff::SignedDuration;
+use jiff::civil::{Date, DateTime, Weekday};
+use jiff::tz::TimeZone;
 use std::sync::LazyLock;
 
-pub const DEFAULT_HOUR: u32 = 9;
+pub const DEFAULT_HOUR: i8 = 9;
 
-pub fn zone(name: Option<&str>) -> Tz {
-    name.and_then(|n| n.parse::<Tz>().ok()).unwrap_or(Tz::UTC)
+pub fn zone(name: Option<&str>) -> TimeZone {
+    name.and_then(zones::named).unwrap_or(TimeZone::UTC)
 }
 
 /// Resolved once: it is read for every capture that arrives without a zone.
 static SERVER_ZONE: LazyLock<String> = LazyLock::new(|| {
     match iana_time_zone::get_timezone()
         .ok()
-        .filter(|n| n.parse::<Tz>().is_ok())
+        .filter(|n| zones::named(n).is_some())
     {
         Some(n) => n,
         None => {
             tracing::info!(
                 "the platform cannot name its zone; dates from doors that send none are read in UTC"
             );
-            Tz::UTC.name().to_string()
+            "UTC".to_string()
         }
     }
 });
@@ -309,7 +311,7 @@ struct Rule {
     by_day: Vec<Weekday>,
     /// `2TU` is the second Tuesday of the month, `-1FR` its last Friday.
     by_ordinal: Vec<(i8, Weekday)>,
-    by_month_day: Option<u32>,
+    by_month_day: Option<i8>,
     until: Option<Until>,
     count: Option<u32>,
 }
@@ -321,9 +323,9 @@ enum Until {
     /// `UNTIL=20260901T235959Z`: an instant, as written, in UTC.
     Instant(i64),
     /// Floating DATE-TIME, read in the reader's zone per RFC 5545.
-    Local(chrono::NaiveDateTime),
+    Local(DateTime),
     /// The last calendar day, read in the zone the occurrences resolve in.
-    LastDay(NaiveDate),
+    LastDay(Date),
 }
 
 /// `next_after` walks day by day with a bound scaling with the interval; larger is a typo or an
@@ -340,13 +342,13 @@ enum Freq {
 
 fn weekday_of(code: &str) -> Option<Weekday> {
     Some(match code {
-        "MO" => Weekday::Mon,
-        "TU" => Weekday::Tue,
-        "WE" => Weekday::Wed,
-        "TH" => Weekday::Thu,
-        "FR" => Weekday::Fri,
-        "SA" => Weekday::Sat,
-        "SU" => Weekday::Sun,
+        "MO" => Weekday::Monday,
+        "TU" => Weekday::Tuesday,
+        "WE" => Weekday::Wednesday,
+        "TH" => Weekday::Thursday,
+        "FR" => Weekday::Friday,
+        "SA" => Weekday::Saturday,
+        "SU" => Weekday::Sunday,
         _ => return None,
     })
 }
@@ -358,11 +360,11 @@ fn ordinal_of(day: &str) -> Option<(i8, Weekday)> {
     ((1..=5).contains(&n) || (-5..=-1).contains(&n)).then_some((n, weekday_of(code)?))
 }
 
-fn is_ordinal(date: NaiveDate, n: i8, day: Weekday) -> bool {
-    let before = date.day0() / 7 + 1;
-    let after = (date.num_days_in_month() as u32 - date.day()) / 7 + 1;
+fn is_ordinal(date: Date, n: i8, day: Weekday) -> bool {
+    let before = (date.day() - 1) / 7 + 1;
+    let after = (date.days_in_month() - date.day()) / 7 + 1;
     let place = if n > 0 { before } else { after };
-    date.weekday() == day && place == n.unsigned_abs() as u32
+    date.weekday() == day && place == n.abs()
 }
 
 fn parse_rule(rule: &str) -> Result<Rule, String> {
@@ -418,7 +420,7 @@ fn parse_rule(rule: &str) -> Result<Rule, String> {
             }
             "BYMONTHDAY" => {
                 r.by_month_day = Some(
-                    v.parse::<u32>()
+                    v.parse::<i8>()
                         .ok()
                         .filter(|n| (1..=31).contains(n))
                         .ok_or("BYMONTHDAY out of range")?,
@@ -429,13 +431,10 @@ fn parse_rule(rule: &str) -> Result<Rule, String> {
                 // floating (RFC 5545), both read in the reader's zone, or every zone west of
                 // Greenwich loses the last day.
                 r.until = Some(
-                    chrono::NaiveDateTime::parse_from_str(v, "%Y%m%dT%H%M%SZ")
-                        .map(|dt| Until::Instant(dt.and_utc().timestamp()))
-                        .or_else(|_| {
-                            chrono::NaiveDateTime::parse_from_str(v, "%Y%m%dT%H%M%S")
-                                .map(Until::Local)
-                        })
-                        .or_else(|_| NaiveDate::parse_from_str(v, "%Y%m%d").map(Until::LastDay))
+                    DateTime::strptime("%Y%m%dT%H%M%SZ", v)
+                        .map(|dt| Until::Instant(zones::from_utc(dt)))
+                        .or_else(|_| DateTime::strptime("%Y%m%dT%H%M%S", v).map(Until::Local))
+                        .or_else(|_| Date::strptime("%Y%m%d", v).map(Until::LastDay))
                         .map_err(|_| format!("UNTIL={v} is not a date"))?,
                 );
             }
@@ -482,7 +481,7 @@ pub fn validate_rule(rule: &str) -> Result<(), String> {
 /// A rule as another program wrote it, in engram's own subset; `at` is the open date it belongs to.
 /// What says nothing here is dropped, the rest is refused with the reason. `COUNT` and `UNTIL` stay
 /// as written.
-pub fn adopt_rule(raw: &str, at: i64, tz: Tz) -> Result<String, String> {
+pub fn adopt_rule(raw: &str, at: i64, tz: &TimeZone) -> Result<String, String> {
     let upper = raw.trim().to_ascii_uppercase();
     let mut parts: Vec<(&str, String)> = vec![];
     for part in upper.split(';').filter(|p| !p.is_empty()) {
@@ -512,7 +511,7 @@ pub fn adopt_rule(raw: &str, at: i64, tz: Tz) -> Result<String, String> {
         parts.retain(|(k, _)| *k != "WKST");
     }
     if freq == Some("YEARLY")
-        && let Some(date) = tz.timestamp_opt(at, 0).single()
+        && let Some(date) = zones::day_in(at, tz)
     {
         let names = |key, n| value_of(&parts, key).and_then(|v| v.parse().ok()) == Some(n);
         let (is_month, is_day) = (
@@ -568,34 +567,26 @@ pub const YEAR_ONE: i64 = -62_135_596_800;
 pub const END_OF_9999: i64 = 253_402_300_799;
 
 /// An ambiguous fall-back hour takes its earlier reading; a spring-forward gap rolls to the first
-/// valid instant. `None` outside years 1 to 9999: `%Y` parses six-digit years and an unchecked add
-/// at chrono's ceiling panics.
-pub(crate) fn resolve_local(dt: chrono::NaiveDateTime, tz: Tz) -> Option<i64> {
-    let stamped = |d: chrono::DateTime<Tz>| {
-        let ts = d.timestamp();
-        (YEAR_ONE..=END_OF_9999).contains(&ts).then_some(ts)
-    };
-    if let Some(d) = tz.from_local_datetime(&dt).earliest() {
-        return stamped(d);
-    }
+/// valid instant. `None` outside years 1 to 9999.
+pub(crate) fn resolve_local(dt: DateTime, tz: &TimeZone) -> Option<i64> {
     // Gaps are 30 or 60 minutes almost everywhere; three hours of quarter-hour steps covers
     // historical 2 h ones.
-    (1..=12)
+    (0..=12)
         .find_map(|q| {
-            dt.checked_add_signed(chrono::Duration::minutes(15 * q))
-                .and_then(|shifted| tz.from_local_datetime(&shifted).earliest())
+            let shifted = dt.checked_add(SignedDuration::from_mins(15 * q)).ok()?;
+            zones::earliest(shifted, tz)
         })
-        .and_then(stamped)
+        .filter(|at| (YEAR_ONE..=END_OF_9999).contains(at))
 }
 
 /// Strictly after `at`, keeping `at`'s wall-clock in `tz`. COUNT is enforced by `complete_moment`.
-pub fn next_after(rule: &str, at: i64, tz: Tz) -> Option<i64> {
+pub fn next_after(rule: &str, at: i64, tz: &TimeZone) -> Option<i64> {
     next_after_anchored(rule, at, tz, None)
 }
 
 /// Takes the wall-clock from `anchor`, so a time rolled out of a DST gap does not become the new
 /// time. See `Store::series_anchor`; `None` reads it off `at`.
-pub fn next_after_anchored(rule: &str, at: i64, tz: Tz, anchor: Option<i64>) -> Option<i64> {
+pub fn next_after_anchored(rule: &str, at: i64, tz: &TimeZone, anchor: Option<i64>) -> Option<i64> {
     occurrence_after(&parse_rule(rule).ok()?, at, tz, anchor)
 }
 
@@ -604,7 +595,7 @@ pub fn next_after_anchored(rule: &str, at: i64, tz: Tz, anchor: Option<i64>) -> 
 pub(crate) fn dates_after(
     rule: &str,
     at: i64,
-    tz: Tz,
+    tz: &TimeZone,
     anchor: Option<i64>,
 ) -> impl Iterator<Item = i64> {
     let rule = parse_rule(rule).ok();
@@ -614,7 +605,7 @@ pub(crate) fn dates_after(
 
 /// A rule in the subset can still have no occurrence after `at`: every seventh day from a
 /// Wednesday, narrowed to Tuesdays. `UNTIL` is set aside, as a rule that has run out is sound.
-pub fn validate_rule_from(rule: &str, at: i64, tz: Tz) -> Result<(), String> {
+pub fn validate_rule_from(rule: &str, at: i64, tz: &TimeZone) -> Result<(), String> {
     let mut r = parse_rule(rule)?;
     r.until = None;
     match occurrence_after(&r, at, tz, None) {
@@ -623,21 +614,25 @@ pub fn validate_rule_from(rule: &str, at: i64, tz: Tz) -> Result<(), String> {
     }
 }
 
-fn occurrence_after(r: &Rule, at: i64, tz: Tz, anchor: Option<i64>) -> Option<i64> {
-    let start = tz.timestamp_opt(at, 0).single()?;
+fn days_from(from: Date, to: Date) -> i64 {
+    to.duration_since(from).as_hours() / 24
+}
+
+fn occurrence_after(r: &Rule, at: i64, tz: &TimeZone, anchor: Option<i64>) -> Option<i64> {
+    let start = zones::local_in(at, tz)?;
     let time = anchor
-        .and_then(|a| tz.timestamp_opt(a, 0).single())
-        .map(|a| a.time())
-        .unwrap_or_else(|| start.time());
-    let origin = start.date_naive();
+        .and_then(|a| zones::local_in(a, tz))
+        .unwrap_or(start)
+        .time();
+    let origin = start.date();
     let mut date = origin;
     // Bounded: one interval step never needs more than four years of days (a yearly 29 Feb).
     for _ in 0..(366 * 4 * r.interval as usize + 1) {
-        date += chrono::Duration::days(1);
+        date = date.tomorrow().ok()?;
         let hit = match r.freq {
             // BYDAY narrows a daily rule rather than expanding it (RFC 5545).
             Freq::Daily => {
-                (date - origin).num_days() % r.interval as i64 == 0
+                days_from(origin, date) % r.interval as i64 == 0
                     && (r.by_day.is_empty() || r.by_day.contains(&date.weekday()))
             }
             Freq::Weekly => {
@@ -645,15 +640,13 @@ fn occurrence_after(r: &Rule, at: i64, tz: Tz, anchor: Option<i64>) -> Option<i6
                 let days: &[Weekday] = if r.by_day.is_empty() { &own } else { &r.by_day };
                 // RFC 5545 counts calendar weeks (WKST defaults to Monday), not 7-day blocks from
                 // the origin.
-                let monday = |d: chrono::NaiveDate| {
-                    d - chrono::Duration::days(d.weekday().num_days_from_monday() as i64)
-                };
-                let weeks = (monday(date) - monday(origin)).num_days() / 7;
+                let since_monday = i64::from(origin.weekday().to_monday_zero_offset());
+                let weeks = (days_from(origin, date) + since_monday) / 7;
                 days.contains(&date.weekday()) && weeks % r.interval as i64 == 0
             }
             Freq::Monthly => {
-                let months = (date.year() - origin.year()) * 12
-                    + (date.month() as i32 - origin.month() as i32);
+                let months = i32::from(date.year() - origin.year()) * 12
+                    + i32::from(date.month() - origin.month());
                 // BYDAY without an ordinal names every such weekday; with BYMONTHDAY the two
                 // intersect.
                 let any_day = r.by_day.is_empty() && r.by_ordinal.is_empty();
@@ -670,13 +663,13 @@ fn occurrence_after(r: &Rule, at: i64, tz: Tz, anchor: Option<i64>) -> Option<i6
             Freq::Yearly => {
                 date.month() == origin.month()
                     && date.day() == r.by_month_day.unwrap_or(origin.day())
-                    && (date.year() - origin.year()) % r.interval as i32 == 0
+                    && i32::from(date.year() - origin.year()) % r.interval as i32 == 0
             }
         };
         if !hit {
             continue;
         }
-        let dt = date.and_time(time);
+        let dt = date.to_datetime(time);
         let Some(ts) = resolve_local(dt, tz) else {
             continue;
         };
@@ -701,7 +694,7 @@ fn occurrence_after(r: &Rule, at: i64, tz: Tz, anchor: Option<i64>) -> Option<i6
 pub fn next_after_both(
     rule: &str,
     at: i64,
-    tz: Tz,
+    tz: &TimeZone,
     anchor: Option<i64>,
     after: i64,
 ) -> Option<i64> {
@@ -783,7 +776,7 @@ impl crate::core::Core {
             && let Some(at) = next_after_both(
                 rule,
                 at,
-                zone(Some(&m.tz)),
+                &zone(Some(&m.tz)),
                 self.series_anchor_of(&m).await,
                 now,
             )
@@ -792,10 +785,8 @@ impl crate::core::Core {
         }
         let anchor = self.series_anchor_of(&m).await;
         let is_date = |date: i64| {
-            let tz = zone(Some(&m.tz));
-            let day = |at| {
-                chrono::DateTime::from_timestamp(at, 0).map(|d| d.with_timezone(&tz).date_naive())
-            };
+            let tz = &zone(Some(&m.tz));
+            let day = |at| zones::day_in(at, tz);
             let (Some(rule), Some(at)) = (m.rule.as_deref(), m.slot.or(m.at)) else {
                 return false;
             };
@@ -907,7 +898,7 @@ impl crate::core::Core {
             (Some(rule), Some(at)) => next_after_both(
                 rule,
                 at,
-                zone(Some(&m.tz)),
+                &zone(Some(&m.tz)),
                 self.series_anchor_of(&m).await,
                 m.done_at.unwrap_or(at),
             ),
@@ -969,7 +960,7 @@ impl crate::core::Core {
         rule: Option<&str>,
     ) -> crate::error::Result<String> {
         if let Some(r) = rule {
-            validate_rule_from(r, at, zone(Some(tz))).map_err(crate::error::Error::Validation)?;
+            validate_rule_from(r, at, &zone(Some(tz))).map_err(crate::error::Error::Validation)?;
         }
         let art = self.store.get_artifact(artifact_id).await?;
         let id = match self.store.open_due_for_artifact(artifact_id).await? {
@@ -1025,6 +1016,7 @@ impl crate::core::Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jiff::civil::date;
 
     async fn an_artifact(core: &crate::core::Core, text: &str) -> String {
         let out = core
@@ -1047,10 +1039,7 @@ mod tests {
         use crate::store::moments::{Kind, NewMoment, Source};
         let core = crate::core::test_support::test_core().await;
         let aid = an_artifact(&core, "Reisenthel Rucksack kaufen").await;
-        let at = berlin()
-            .with_ymd_and_hms(2026, 10, 27, 19, 0, 0)
-            .unwrap()
-            .timestamp();
+        let at = zones::at(berlin(), (2026, 10, 27), (19, 0));
         let invented = "FREQ=DAILY;INTERVAL=1;BYDAY=TU";
         core.store
             .insert_moment(&NewMoment {
@@ -1105,10 +1094,7 @@ mod tests {
         use crate::store::moments::Source;
         let core = crate::core::test_support::test_core().await;
         let aid = an_artifact(&core, "Signal-Gruppe bereinigen").await;
-        let at = berlin()
-            .with_ymd_and_hms(2026, 10, 30, 11, 0, 0)
-            .unwrap()
-            .timestamp();
+        let at = zones::at(berlin(), (2026, 10, 30), (11, 0));
 
         let id = core
             .edit_reminder(&aid, at, "Europe/Berlin", Some("FREQ=WEEKLY"))
@@ -1193,12 +1179,7 @@ mod tests {
             .insert_moment(&NewMoment {
                 artifact_id: aid.clone(),
                 kind: Kind::Due,
-                at: Some(
-                    berlin()
-                        .with_ymd_and_hms(2026, 8, 31, 9, 0, 0)
-                        .unwrap()
-                        .timestamp(),
-                ),
+                at: Some(zones::at(berlin(), (2026, 8, 31), (9, 0))),
                 tz: "Europe/Berlin".into(),
                 rule: Some(rule.into()),
                 source: Source::Cue,
@@ -1251,12 +1232,7 @@ mod tests {
                     .insert_moment(&NewMoment {
                         artifact_id: aid.clone(),
                         kind: Kind::Due,
-                        at: Some(
-                            berlin()
-                                .with_ymd_and_hms(2026, 8, day, 9, 0, 0)
-                                .unwrap()
-                                .timestamp(),
-                        ),
+                        at: Some(zones::at(berlin(), (2026, 8, day), (9, 0))),
                         tz: "Europe/Berlin".into(),
                         rule: Some(rule.into()),
                         source: Source::Cue,
@@ -1318,12 +1294,7 @@ mod tests {
             .insert_moment(&NewMoment {
                 artifact_id: aid.clone(),
                 kind: Kind::Due,
-                at: Some(
-                    berlin()
-                        .with_ymd_and_hms(2026, 8, 31, 9, 0, 0)
-                        .unwrap()
-                        .timestamp(),
-                ),
+                at: Some(zones::at(berlin(), (2026, 8, 31), (9, 0))),
                 tz: "Europe/Berlin".into(),
                 rule: Some(rule.into()),
                 source: Source::Cue,
@@ -1367,10 +1338,7 @@ mod tests {
             .expect("a live artifact")
             .id;
         let rule = "FREQ=DAILY";
-        let wed = berlin()
-            .with_ymd_and_hms(2026, 9, 2, 9, 0, 0)
-            .unwrap()
-            .timestamp();
+        let wed = zones::at(berlin(), (2026, 9, 2), (9, 0));
         let id = core
             .store
             .insert_moment(&NewMoment {
@@ -1418,12 +1386,7 @@ mod tests {
             .expect("a live artifact")
             .id;
         let rule = "FREQ=DAILY";
-        let day = |d| {
-            berlin()
-                .with_ymd_and_hms(2026, 9, d, 9, 0, 0)
-                .unwrap()
-                .timestamp()
-        };
+        let day = |d| zones::at(berlin(), (2026, 9, d), (9, 0));
         let row = |at: i64| NewMoment {
             artifact_id: aid.clone(),
             kind: Kind::Due,
@@ -1477,12 +1440,7 @@ mod tests {
     #[tokio::test]
     async fn a_recurrence_ticked_late_is_next_due_after_now() {
         let mut core = crate::core::test_support::test_core().await;
-        let day = |d, h| {
-            berlin()
-                .with_ymd_and_hms(2026, 9, d, h, 0, 0)
-                .unwrap()
-                .timestamp()
-        };
+        let day = |d, h| zones::at(berlin(), (2026, 9, d), (h, 0));
         let id = daily_from(&core, "Take the tablets", day(2, 9)).await;
         core.clock = crate::core::context::Clock::Fixed(day(5, 12));
 
@@ -1505,11 +1463,8 @@ mod tests {
         assert_eq!(open[0].moment.id, id);
     }
 
-    fn berlin_at(d: u32, h: u32, m: u32) -> i64 {
-        berlin()
-            .with_ymd_and_hms(2026, 9, d, h, m, 0)
-            .unwrap()
-            .timestamp()
+    fn berlin_at(d: i8, h: i8, m: i8) -> i64 {
+        zones::at(berlin(), (2026, 9, d), (h, m))
     }
 
     async fn complete_at(core: &mut crate::core::Core, id: &str, now: i64) -> Vec<i64> {
@@ -1689,10 +1644,7 @@ mod tests {
     #[tokio::test]
     async fn a_completion_that_cannot_arm_its_successor_is_not_a_completion() {
         let mut core = crate::core::test_support::test_core().await;
-        let at = berlin()
-            .with_ymd_and_hms(2026, 9, 2, 9, 0, 0)
-            .unwrap()
-            .timestamp();
+        let at = zones::at(berlin(), (2026, 9, 2), (9, 0));
         let id = daily_from(&core, "Water the plants", at).await;
         core.clock = crate::core::context::Clock::Fixed(at + 60);
         // runtime: a trigger that exists only in this test.
@@ -1714,10 +1666,7 @@ mod tests {
 
     #[test]
     fn a_rule_with_no_occurrence_after_its_date_is_refused() {
-        let wed = berlin()
-            .with_ymd_and_hms(2026, 9, 2, 9, 0, 0)
-            .unwrap()
-            .timestamp();
+        let wed = zones::at(berlin(), (2026, 9, 2), (9, 0));
         let z = berlin();
         assert!(
             validate_rule_from("FREQ=DAILY;INTERVAL=7;BYDAY=TU", wed, z).is_err(),
@@ -1735,10 +1684,7 @@ mod tests {
     #[tokio::test]
     async fn a_hand_set_rule_that_never_recurs_from_its_date_is_refused() {
         let core = crate::core::test_support::test_core().await;
-        let wed = berlin()
-            .with_ymd_and_hms(2027, 9, 1, 9, 0, 0)
-            .unwrap()
-            .timestamp();
+        let wed = zones::at(berlin(), (2027, 9, 1), (9, 0));
         let id = daily_from(&core, "Put the bins out", wed).await;
         let aid = core.store.moment(&id).await.unwrap().unwrap().artifact_id;
         let refused = core
@@ -1827,39 +1773,29 @@ mod tests {
         assert_eq!(old["intent_refused"], serde_json::json!(["journal"]));
     }
 
-    fn berlin() -> chrono_tz::Tz {
-        chrono_tz::Tz::Europe__Berlin
+    fn berlin() -> &'static TimeZone {
+        zones::BERLIN
     }
 
     #[test]
     fn a_year_no_calendar_can_spell_is_refused_rather_than_panicked_over() {
-        let ceiling = chrono::NaiveDateTime::MAX;
-        assert_eq!(resolve_local(ceiling, berlin()), None);
-        assert_eq!(resolve_local(chrono::NaiveDateTime::MIN, berlin()), None);
-        let past_9999 = chrono::NaiveDate::from_ymd_opt(20_000, 1, 1)
-            .expect("chrono spells it even though a moment may not")
-            .and_hms_opt(0, 0, 0)
-            .unwrap();
-        assert_eq!(resolve_local(past_9999, berlin()), None);
-        // The bound is on the instant, not the local year, so 10000-01-01 east of UTC is still
-        // allowed.
-        let just_inside = chrono::NaiveDate::from_ymd_opt(10_000, 1, 1)
-            .unwrap()
-            .and_hms_opt(0, 0, 0)
-            .unwrap();
-        assert!(resolve_local(just_inside, berlin()).is_some_and(|at| at <= END_OF_9999));
-        let ordinary = chrono::NaiveDate::from_ymd_opt(2026, 9, 11)
-            .unwrap()
-            .and_hms_opt(9, 0, 0)
-            .unwrap();
-        let at = resolve_local(ordinary, berlin()).expect("an ordinary date");
+        assert_eq!(resolve_local(DateTime::MIN, berlin()), None);
+        // The bound is on the instant, not the local year: the last hour of 9999 is past it only
+        // west of UTC.
+        let new_york = zones::named("America/New_York").unwrap();
+        assert_eq!(resolve_local(DateTime::MAX, &new_york), None);
+        assert!(resolve_local(DateTime::MAX, berlin()).is_some_and(|at| at <= END_OF_9999));
+        let at =
+            resolve_local(date(2026, 9, 11).at(9, 0, 0, 0), berlin()).expect("an ordinary date");
         assert!((YEAR_ONE..=END_OF_9999).contains(&at));
     }
     fn local(at: i64) -> String {
-        berlin()
-            .timestamp_opt(at, 0)
+        local_of(at, berlin())
+    }
+    fn local_of(at: i64, tz: &TimeZone) -> String {
+        zones::local_in(at, tz)
             .unwrap()
-            .format("%Y-%m-%d %H:%M")
+            .strftime("%Y-%m-%d %H:%M")
             .to_string()
     }
 
@@ -1899,10 +1835,7 @@ mod tests {
     #[test]
     fn weekly_keeps_the_wall_clock_across_dst() {
         // Monday 2026-10-19 09:00 CEST → Monday 2026-10-26 09:00 CET (DST ends 25 Oct).
-        let at = berlin()
-            .with_ymd_and_hms(2026, 10, 19, 9, 0, 0)
-            .unwrap()
-            .timestamp();
+        let at = zones::at(berlin(), (2026, 10, 19), (9, 0));
         let next = next_after("FREQ=WEEKLY;BYDAY=MO", at, berlin()).unwrap();
         assert_eq!(local(next), "2026-10-26 09:00");
         assert_eq!(
@@ -1914,10 +1847,7 @@ mod tests {
 
     #[test]
     fn a_spring_forward_does_not_move_a_daily_reminder_for_good() {
-        let anchor = berlin()
-            .with_ymd_and_hms(2027, 3, 26, 2, 30, 0)
-            .unwrap()
-            .timestamp();
+        let anchor = zones::at(berlin(), (2027, 3, 26), (2, 30));
         let gap_day = next_after("FREQ=DAILY", anchor, berlin()).unwrap();
         assert_eq!(
             local(gap_day),
@@ -1945,10 +1875,7 @@ mod tests {
 
     #[test]
     fn byday_picks_the_next_listed_day() {
-        let mon = berlin()
-            .with_ymd_and_hms(2026, 8, 31, 9, 0, 0)
-            .unwrap()
-            .timestamp();
+        let mon = zones::at(berlin(), (2026, 8, 31), (9, 0));
         assert_eq!(
             local(next_after("FREQ=WEEKLY;BYDAY=MO,WE", mon, berlin()).unwrap()),
             "2026-09-02 09:00"
@@ -1961,17 +1888,14 @@ mod tests {
             parse_rule("FREQ=WEEKLY;BYDAY=MO,MO,MO,TU,MO")
                 .unwrap()
                 .by_day,
-            vec![Weekday::Mon, Weekday::Tue]
+            vec![Weekday::Monday, Weekday::Tuesday]
         );
         let huge = format!(
             "FREQ=MONTHLY;INTERVAL=100;BYDAY={}",
             "MO,".repeat(50_000) + "MO"
         );
-        assert_eq!(parse_rule(&huge).unwrap().by_day, vec![Weekday::Mon]);
-        let mon = berlin()
-            .with_ymd_and_hms(2026, 8, 31, 9, 0, 0)
-            .unwrap()
-            .timestamp();
+        assert_eq!(parse_rule(&huge).unwrap().by_day, vec![Weekday::Monday]);
+        let mon = zones::at(berlin(), (2026, 8, 31), (9, 0));
         assert_eq!(
             local(next_after("FREQ=WEEKLY;BYDAY=MO,WE,MO,WE", mon, berlin()).unwrap()),
             "2026-09-02 09:00"
@@ -1980,10 +1904,7 @@ mod tests {
 
     #[test]
     fn monthly_on_the_31st_skips_short_months() {
-        let at = berlin()
-            .with_ymd_and_hms(2026, 8, 31, 9, 0, 0)
-            .unwrap()
-            .timestamp();
+        let at = zones::at(berlin(), (2026, 8, 31), (9, 0));
         assert_eq!(
             local(next_after("FREQ=MONTHLY;BYMONTHDAY=31", at, berlin()).unwrap()),
             "2026-10-31 09:00"
@@ -1992,30 +1913,18 @@ mod tests {
 
     #[test]
     fn until_ends_the_rule() {
-        let at = berlin()
-            .with_ymd_and_hms(2026, 8, 31, 9, 0, 0)
-            .unwrap()
-            .timestamp();
+        let at = zones::at(berlin(), (2026, 8, 31), (9, 0));
         assert!(next_after("FREQ=DAILY;UNTIL=20260831T235959Z", at, berlin()).is_none());
         assert!(next_after("FREQ=DAILY;UNTIL=20260901T235959Z", at, berlin()).is_some());
     }
 
     #[test]
     fn a_date_only_until_is_the_readers_day_not_a_utc_instant() {
-        let la: Tz = "America/Los_Angeles".parse().unwrap();
-        let at = la
-            .with_ymd_and_hms(2026, 8, 31, 18, 0, 0)
-            .unwrap()
-            .timestamp();
+        let la = &zones::named("America/Los_Angeles").unwrap();
+        let at = zones::at(la, (2026, 8, 31), (18, 0));
         let next = next_after("FREQ=DAILY;UNTIL=20260901", at, la)
             .expect("the last day the operator named was dropped");
-        assert_eq!(
-            la.timestamp_opt(next, 0)
-                .unwrap()
-                .format("%Y-%m-%d %H:%M")
-                .to_string(),
-            "2026-09-01 18:00"
-        );
+        assert_eq!(local_of(next, la), "2026-09-01 18:00");
         assert!(next_after("FREQ=DAILY;UNTIL=20260901", next, la).is_none());
 
         // The `Z` form means its UTC instant for everyone.
@@ -2024,30 +1933,18 @@ mod tests {
 
     #[test]
     fn a_floating_until_is_a_wall_clock_in_the_readers_zone() {
-        let la: Tz = "America/Los_Angeles".parse().unwrap();
-        let at = la
-            .with_ymd_and_hms(2026, 8, 31, 18, 0, 0)
-            .unwrap()
-            .timestamp();
+        let la = &zones::named("America/Los_Angeles").unwrap();
+        let at = zones::at(la, (2026, 8, 31), (18, 0));
         let next = next_after("FREQ=DAILY;UNTIL=20260901T235959", at, la)
             .expect("a floating UNTIL is not a rule outside the subset");
-        assert_eq!(
-            la.timestamp_opt(next, 0)
-                .unwrap()
-                .format("%Y-%m-%d %H:%M")
-                .to_string(),
-            "2026-09-01 18:00"
-        );
+        assert_eq!(local_of(next, la), "2026-09-01 18:00");
         assert!(next_after("FREQ=DAILY;UNTIL=20260901T235959", next, la).is_none());
         assert!(next_after("FREQ=DAILY;UNTIL=20260901T235959", at, la).is_some());
     }
 
     #[test]
     fn interval_and_yearly() {
-        let at = berlin()
-            .with_ymd_and_hms(2026, 8, 31, 9, 0, 0)
-            .unwrap()
-            .timestamp();
+        let at = zones::at(berlin(), (2026, 8, 31), (9, 0));
         assert_eq!(
             local(next_after("FREQ=DAILY;INTERVAL=3", at, berlin()).unwrap()),
             "2026-09-03 09:00"
@@ -2060,24 +1957,14 @@ mod tests {
 
     #[test]
     fn a_weekly_interval_counts_calendar_weeks_not_day_blocks() {
-        let wed = resolve_local(
-            chrono::NaiveDate::from_ymd_opt(2026, 9, 2)
-                .unwrap()
-                .and_hms_opt(9, 0, 0)
-                .unwrap(),
-            berlin(),
-        )
-        .unwrap();
+        let wed = at_nine(2026, 9, 2);
         let next = next_after("FREQ=WEEKLY;INTERVAL=2;BYDAY=MO", wed, berlin()).unwrap();
         assert_eq!(local(next), "2026-09-14 09:00");
     }
 
     #[test]
     fn byday_narrows_a_daily_rule_instead_of_being_ignored() {
-        let fri = berlin()
-            .with_ymd_and_hms(2026, 9, 4, 9, 0, 0)
-            .unwrap()
-            .timestamp();
+        let fri = zones::at(berlin(), (2026, 9, 4), (9, 0));
         assert_eq!(
             local(next_after("FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR", fri, berlin()).unwrap()),
             "2026-09-07 09:00",
@@ -2087,10 +1974,7 @@ mod tests {
 
     #[test]
     fn byday_under_monthly_names_every_such_weekday_of_the_month() {
-        let mon = berlin()
-            .with_ymd_and_hms(2026, 9, 7, 9, 0, 0)
-            .unwrap()
-            .timestamp();
+        let mon = zones::at(berlin(), (2026, 9, 7), (9, 0));
         assert_eq!(
             local(next_after("FREQ=MONTHLY;BYDAY=MO", mon, berlin()).unwrap()),
             "2026-09-14 09:00"
@@ -2099,10 +1983,7 @@ mod tests {
 
     #[test]
     fn monthly_with_both_parts_is_their_intersection() {
-        let at = berlin()
-            .with_ymd_and_hms(2026, 9, 13, 9, 0, 0)
-            .unwrap()
-            .timestamp();
+        let at = zones::at(berlin(), (2026, 9, 13), (9, 0));
         assert_eq!(
             local(next_after("FREQ=MONTHLY;BYMONTHDAY=13;BYDAY=SU", at, berlin()).unwrap()),
             "2026-12-13 09:00"
@@ -2111,10 +1992,7 @@ mod tests {
 
     #[test]
     fn bymonthday_moves_a_yearly_rule_off_the_origin_day() {
-        let at = berlin()
-            .with_ymd_and_hms(2026, 8, 31, 9, 0, 0)
-            .unwrap()
-            .timestamp();
+        let at = zones::at(berlin(), (2026, 8, 31), (9, 0));
         assert_eq!(
             local(next_after("FREQ=YEARLY;BYMONTHDAY=15", at, berlin()).unwrap()),
             "2027-08-15 09:00"
@@ -2130,19 +2008,13 @@ mod tests {
 
     #[test]
     fn a_time_in_the_spring_forward_gap_rolls_to_the_gap_close() {
-        let dt = chrono::NaiveDate::from_ymd_opt(2027, 3, 28)
-            .unwrap()
-            .and_hms_opt(2, 30, 0)
-            .unwrap();
+        let dt = date(2027, 3, 28).at(2, 30, 0, 0);
         let ts = resolve_local(dt, berlin()).unwrap();
         assert_eq!(local(ts), "2027-03-28 03:00");
     }
 
-    fn at_nine(y: i32, m: u32, d: u32) -> i64 {
-        berlin()
-            .with_ymd_and_hms(y, m, d, 9, 0, 0)
-            .unwrap()
-            .timestamp()
+    fn at_nine(y: i16, m: i8, d: i8) -> i64 {
+        zones::at(berlin(), (y, m, d), (9, 0))
     }
 
     fn dates(rule: &str, from: i64, n: usize) -> Vec<String> {
@@ -2260,10 +2132,7 @@ mod tests {
             assert!(adopt_rule(bad, at, berlin()).is_err(), "{bad}");
         }
         // The month is the reader's: 00:30 in Berlin is still December in UTC.
-        let new_year = berlin()
-            .with_ymd_and_hms(2027, 1, 1, 0, 30, 0)
-            .unwrap()
-            .timestamp();
+        let new_year = zones::at(berlin(), (2027, 1, 1), (0, 30));
         assert!(adopt_rule("FREQ=YEARLY;BYMONTH=1", new_year, berlin()).is_ok());
     }
 

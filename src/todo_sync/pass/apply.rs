@@ -1,13 +1,14 @@
 //! Carries a plan out, one entry at a time. The link is saved between the two sides' writes, so
 //! that a pass that stops anywhere is met again as a change on one side only.
 
-use chrono_tz::Tz;
+use jiff::tz::TimeZone;
 
 use super::local::Local;
 use super::{
     Entry, Export, Import, Outcome, Pair, Plan, Settings, Step, Twin, home_zone, is_current,
 };
 use crate::core::Core;
+use crate::core::zones;
 use crate::store::todo_links::{Link, State};
 use crate::todo_sync::client::Client;
 use crate::todo_sync::ical::{self, Change};
@@ -26,7 +27,7 @@ pub(super) struct Applier<'a> {
     pub(super) core: &'a Core,
     client: &'a Client,
     pub(super) s: &'a Settings<'a>,
-    pub(super) tz: Tz,
+    pub(super) tz: TimeZone,
     /// Lists that were gone when the plan was made.
     missing: Vec<String>,
 }
@@ -157,7 +158,8 @@ impl Applier<'_> {
         let sent = link.base.clone();
         let address = e.local.address(self.s.public_url);
         let now = self.core.clock.now();
-        let tz = e.local.tz().unwrap_or(self.tz);
+        let tz = e.local.tz();
+        let tz = tz.as_ref().unwrap_or(&self.tz);
         let mut ics = ical::create(&link.uid, &link.base, address.as_deref(), tz, now);
         match self.series_anew(&ics, &link) {
             Some((repeating, read)) => {
@@ -209,7 +211,7 @@ impl Applier<'_> {
         }
         let hrefs = [href.to_owned()];
         let entry = self.client.fetch(list, &hrefs).await.ok()?.pop()?;
-        let todo = ical::read(&entry.ics, self.tz)?;
+        let todo = ical::read(&entry.ics, &self.tz)?;
         (todo.side == *sent && !entry.etag.is_empty()).then_some(entry.etag)
     }
 
@@ -246,7 +248,7 @@ impl Applier<'_> {
     ) -> Result<bool, TodoError> {
         let entry = self.client.fetch(list, &[href.to_owned()]).await?.pop();
         Ok(entry.is_some_and(|e| {
-            ical::read(&e.ics, self.tz).is_some_and(|t| t.repeats)
+            ical::read(&e.ics, &self.tz).is_some_and(|t| t.repeats)
                 && !known.is_some_and(|k| ical::has_rule_of(&e.ics, k))
         }))
     }
@@ -463,11 +465,11 @@ impl Applier<'_> {
         let Some(ics) = self.content(link, entry).await? else {
             return Ok(Sent::Changed);
         };
-        if ical::read(&ics, self.tz).is_none_or(|t| t.repeats || t.series.is_some()) {
+        if ical::read(&ics, &self.tz).is_none_or(|t| t.repeats || t.series.is_some()) {
             return Ok(Sent::Changed);
         }
         let now = self.core.clock.now();
-        let Ok(new) = ical::edit(&ics, change, self.tz, now) else {
+        let Ok(new) = ical::edit(&ics, change, &self.tz, now) else {
             return Ok(Sent::Changed);
         };
         self.put(link, entry, &new).await
@@ -527,7 +529,7 @@ impl Applier<'_> {
         let back = self.restore(local, link).await?;
         if back.moment.is_none() {
             let tz =
-                w.tz.map_or_else(|| self.tz.name().to_string(), str::to_string);
+                w.tz.map_or_else(|| zones::name_of(&self.tz).to_string(), str::to_string);
             let mut link = link.clone();
             link.dropped = None;
             let fresh = core.note_from_todo(w.base, &tz, link).await?;

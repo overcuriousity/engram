@@ -1,13 +1,15 @@
 //! VTODOs as another program wrote them. An edit works on content lines, so that what engram does
 //! not know comes back byte for byte.
 
-use chrono::{Datelike, NaiveDate, NaiveDateTime, TimeDelta};
-use chrono_tz::Tz;
+use jiff::civil::{Date, DateTime, Time, Weekday, time};
+use jiff::tz::TimeZone;
+use jiff::{SignedDuration, ToSpan};
 
 use super::{MAX_DATES, Series, Side};
 use crate::core::moments::{
     DEFAULT_HOUR, adopt_rule, next_after_anchored, resolve_local, rule_count,
 };
+use crate::core::zones::{self, day_in, local_in};
 use crate::web::dav::ical::{escape, fold, utc};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -220,29 +222,29 @@ fn unescape(text: &str) -> String {
 }
 
 /// A `TZID` as an IANA zone. Some programs put a path in front of the name.
-fn named_zone(tzid: &str) -> Option<Tz> {
-    tzid.parse().ok().or_else(|| {
+fn named_zone(tzid: &str) -> Option<TimeZone> {
+    zones::named(tzid).or_else(|| {
         let mut parts = tzid.rsplit('/');
         let (city, area) = (parts.next()?, parts.next()?);
-        format!("{area}/{city}").parse().ok()
+        zones::named(&format!("{area}/{city}"))
     })
 }
 
 /// A `DUE` or `DTSTART`.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct When {
     at: i64,
     /// Set for a day without an hour.
-    day: Option<NaiveDate>,
+    day: Option<Date>,
     /// The zone its `TZID` names, where known.
-    zone: Option<Tz>,
+    zone: Option<TimeZone>,
 }
 
-fn when(line: &Line, default_tz: Tz) -> Option<When> {
+fn when(line: &Line, default_tz: &TimeZone) -> Option<When> {
     let value = line.value.trim();
     if value.len() == 8 {
-        let day = NaiveDate::parse_from_str(value, "%Y%m%d").ok()?;
-        let at = resolve_local(day.and_hms_opt(DEFAULT_HOUR, 0, 0)?, default_tz)?;
+        let day = Date::strptime("%Y%m%d", value).ok()?;
+        let at = resolve_local(at_default_hour(day), default_tz)?;
         return Some(When {
             at,
             day: Some(day),
@@ -253,15 +255,15 @@ fn when(line: &Line, default_tz: Tz) -> Option<When> {
         Some(v) => (v, true),
         None => (value, false),
     };
-    let local = NaiveDateTime::parse_from_str(local, "%Y%m%dT%H%M%S").ok()?;
+    let local = DateTime::strptime("%Y%m%dT%H%M%S", local).ok()?;
     let zone = line.param("TZID").filter(|_| !is_utc).and_then(named_zone);
-    let tz = if is_utc {
-        Tz::UTC
+    let at = if is_utc {
+        zones::from_utc(local)
     } else {
-        zone.unwrap_or(default_tz)
+        resolve_local(local, zone.as_ref().unwrap_or(default_tz))?
     };
     Some(When {
-        at: resolve_local(local, tz)?,
+        at,
         day: None,
         zone,
     })
@@ -297,17 +299,15 @@ fn duration(text: &str) -> Option<(i64, i64)> {
 }
 
 /// `DUE`, or what `DTSTART` and `DURATION` add up to.
-fn due_of(c: &Component, lines: &[Line], default_tz: Tz) -> Option<When> {
+fn due_of(c: &Component, lines: &[Line], default_tz: &TimeZone) -> Option<When> {
     if let Some(due) = c.find(lines, "DUE") {
         return when(due, default_tz);
     }
     let start = when(c.find(lines, "DTSTART")?, default_tz)?;
     let (days, seconds) = duration(&c.find(lines, "DURATION")?.value)?;
-    let tz = start.zone.unwrap_or(default_tz);
-    let local = chrono::DateTime::from_timestamp(start.at, 0)?
-        .with_timezone(&tz)
-        .naive_local()
-        .checked_add_signed(chrono::TimeDelta::try_days(days)?)?;
+    let tz = start.zone.as_ref().unwrap_or(default_tz);
+    let days = SignedDuration::from_secs(days.checked_mul(86_400)?);
+    let local = local_in(start.at, tz)?.checked_add(days).ok()?;
     let day = match start.day {
         Some(_) if seconds == 0 => Some(local.date()),
         _ => None,
@@ -326,7 +326,7 @@ fn is_done(c: &Component, lines: &[Line]) -> bool {
 }
 
 /// The date of an entry in a series, which may have a start alone.
-fn date_of(c: &Component, lines: &[Line], default_tz: Tz) -> Option<When> {
+fn date_of(c: &Component, lines: &[Line], default_tz: &TimeZone) -> Option<When> {
     if c.find(lines, "DUE").is_some() || c.find(lines, "DURATION").is_some() {
         return due_of(c, lines, default_tz);
     }
@@ -334,9 +334,9 @@ fn date_of(c: &Component, lines: &[Line], default_tz: Tz) -> Option<When> {
 }
 
 /// The zone a timed value is written in, UTC included; `None` where it is the reader's.
-fn clock(line: &Line) -> Option<Tz> {
+fn clock(line: &Line) -> Option<TimeZone> {
     if line.value.trim().ends_with('Z') {
-        return Some(Tz::UTC);
+        return Some(TimeZone::UTC);
     }
     line.param("TZID").and_then(named_zone)
 }
@@ -345,23 +345,31 @@ fn is_day(line: &Line) -> bool {
     line.value.trim().len() == 8
 }
 
-fn local_in(at: i64, tz: Tz) -> Option<NaiveDateTime> {
-    let at = chrono::DateTime::from_timestamp(at, 0)?;
-    Some(at.with_timezone(&tz).naive_local())
+fn at_default_hour(day: Date) -> DateTime {
+    day.at(DEFAULT_HOUR, 0, 0, 0)
 }
 
-fn at_default_hour(day: NaiveDate) -> Option<NaiveDateTime> {
-    day.and_hms_opt(DEFAULT_HOUR, 0, 0)
+/// As `BYDAY` names it.
+fn code_of(day: Weekday) -> &'static str {
+    match day {
+        Weekday::Monday => "MO",
+        Weekday::Tuesday => "TU",
+        Weekday::Wednesday => "WE",
+        Weekday::Thursday => "TH",
+        Weekday::Friday => "FR",
+        Weekday::Saturday => "SA",
+        Weekday::Sunday => "SU",
+    }
 }
 
 /// The day a series of whole days means by a time: a midnight, or the end of a day, by the reader's
 /// clock, else the day as written.
-fn day_meant(written: NaiveDateTime, is_utc: bool, zone: Tz) -> Option<NaiveDate> {
+fn day_meant(written: DateTime, is_utc: bool, zone: &TimeZone) -> Option<Date> {
     let here = match is_utc {
-        true => local_in(written.and_utc().timestamp(), zone)?,
+        true => local_in(zones::from_utc(written), zone)?,
         false => written,
     };
-    let is_edge = ["00:00:00", "23:59:59"].contains(&here.time().to_string().as_str());
+    let is_edge = [Time::midnight(), time(23, 59, 59, 0)].contains(&here.time());
     Some(if is_edge { here.date() } else { written.date() })
 }
 
@@ -392,16 +400,16 @@ fn with_part(rule: &str, key: &str, value: Option<&str>) -> String {
 
 /// How a series counts: from its start, by the clock of one zone. The due keeps its distance.
 struct Count {
-    zone: Tz,
+    zone: TimeZone,
     /// `zone`, where the entry names it.
-    named: Option<Tz>,
-    default_tz: Tz,
+    named: Option<TimeZone>,
+    default_tz: TimeZone,
     /// The first start by that zone's clock; a day stands at the default hour.
-    first: NaiveDateTime,
+    first: DateTime,
     starts_on_days: bool,
     due_on_days: bool,
     /// From a start to its due, by the clock.
-    distance: TimeDelta,
+    distance: SignedDuration,
     /// By which the starts are counted, without `COUNT`.
     by_start: String,
     /// The same for the dues, which is what engram counts.
@@ -411,7 +419,7 @@ struct Count {
 
 impl Count {
     /// `None` for whatever engram cannot follow.
-    fn of(c: &Component, lines: &[Line], default_tz: Tz) -> Option<Count> {
+    fn of(c: &Component, lines: &[Line], default_tz: &TimeZone) -> Option<Count> {
         let mut rules = c.props.iter().filter(|&&i| lines[i].name == "RRULE");
         let rule = &lines[*rules.next()?];
         let has = |name| c.find(lines, name).is_some();
@@ -422,16 +430,16 @@ impl Count {
         let due = date_of(c, lines, default_tz)?;
         let start = match start_line {
             Some(l) => when(l, default_tz)?,
-            None => due,
+            None => due.clone(),
         };
         let mut times = [start_line, c.find(lines, "DUE")].into_iter().flatten();
         let named = times.find(|l| !is_day(l)).and_then(clock);
-        let zone = named.unwrap_or(default_tz);
-        let local = |w: When| match w.day {
-            Some(day) => at_default_hour(day),
+        let zone = named.as_ref().unwrap_or(default_tz);
+        let local = |w: &When| match w.day {
+            Some(day) => Some(at_default_hour(day)),
             None => local_in(w.at, zone),
         };
-        let (first, first_due) = (local(start)?, local(due)?);
+        let (first, first_due) = (local(&start)?, local(&due)?);
 
         let rule = adopt_rule(&rule.value, resolve_local(first, zone)?, zone).ok()?;
         let count = rule_count(&rule);
@@ -441,8 +449,8 @@ impl Count {
             Some(until) => Some(last_day(until, first, start.day.is_some(), zone)?),
             None => None,
         };
-        let ending = |rule: &str, day: Option<NaiveDate>| {
-            let day = day.map(|d| d.format("%Y%m%d").to_string());
+        let ending = |rule: &str, day: Option<Date>| {
+            let day = day.map(|d| d.strftime("%Y%m%d").to_string());
             with_part(rule, "UNTIL", day.as_deref())
         };
         let by_start = match start.day {
@@ -452,21 +460,21 @@ impl Count {
         let by_due = if first == first_due && start.day.is_none() && due.day.is_none() {
             rule
         } else {
-            let days = first_due.date() - first.date();
+            let days = first_due.date().duration_since(first.date());
             let last = match last {
-                Some(day) => Some(day.checked_add_signed(days)?),
+                Some(day) => Some(day.checked_add(days).ok()?),
                 None => None,
             };
             ending(&for_dues(rule, first.date(), first_due.date())?, last)
         };
         Some(Count {
-            zone,
+            zone: zone.clone(),
             named,
-            default_tz,
+            default_tz: default_tz.clone(),
             first,
             starts_on_days: start.day.is_some(),
             due_on_days: due.day.is_some(),
-            distance: first_due - first,
+            distance: first_due.duration_since(first),
             by_start,
             by_due,
             count,
@@ -474,87 +482,87 @@ impl Count {
     }
 
     /// The day of every start, the first included.
-    fn starts(&self) -> impl Iterator<Item = NaiveDate> + '_ {
-        let first = resolve_local(self.first, self.zone);
+    fn starts(&self) -> impl Iterator<Item = Date> + '_ {
+        let first = resolve_local(self.first, &self.zone);
         std::iter::successors(first, move |&at| {
-            next_after_anchored(&self.by_start, at, self.zone, first)
+            next_after_anchored(&self.by_start, at, &self.zone, first)
         })
-        .map_while(|at| Some(local_in(at, self.zone)?.date()))
+        .map_while(|at| day_in(at, &self.zone))
         .take(self.count.map_or(MAX_DATES, |n| MAX_DATES.min(n as usize)))
     }
 
     /// The due of the date that starts on `day`.
-    fn due(&self, day: NaiveDate) -> Option<i64> {
-        let start = day.and_time(self.first.time());
-        let due = start.checked_add_signed(self.distance)?;
+    fn due(&self, day: Date) -> Option<i64> {
+        let start = day.to_datetime(self.first.time());
+        let due = start.checked_add(self.distance).ok()?;
         match self.due_on_days {
-            true => resolve_local(at_default_hour(due.date())?, self.default_tz),
-            false => resolve_local(due, self.zone),
+            true => resolve_local(at_default_hour(due.date()), &self.default_tz),
+            false => resolve_local(due, &self.zone),
         }
     }
 
     /// The start that belongs to a due at `at`. A time that the change of the clocks moved is put
     /// back, or it would stay moved.
-    fn start_for(&self, at: i64) -> Option<NaiveDateTime> {
+    fn start_for(&self, at: i64) -> Option<DateTime> {
         let tz = match self.due_on_days {
-            true => self.default_tz,
-            false => self.zone,
+            true => &self.default_tz,
+            false => &self.zone,
         };
-        let start = local_in(at, tz)?.checked_sub_signed(self.distance)?;
-        let by_rule = [start.date().pred_opt()?, start.date()]
+        let start = local_in(at, tz)?.checked_sub(self.distance).ok()?;
+        let by_rule = [start.date().yesterday().ok()?, start.date()]
             .into_iter()
             .find(|&day| self.due(day) == Some(at))
-            .map(|day| day.and_time(self.first.time()));
+            .map(|day| day.to_datetime(self.first.time()));
         by_rule.or(Some(start))
     }
 
     /// The day a `RECURRENCE-ID` or an `EXDATE` speaks of, and its instant where it says one. No
     /// two dates share a day, so the day is enough, whatever zone or kind of value names it.
-    fn named_by(&self, line: &Line, value: &str) -> Option<(NaiveDate, i64)> {
+    fn named_by(&self, line: &Line, value: &str) -> Option<(Date, i64)> {
         let value = value.trim();
         if value.len() == 8 {
-            return Some((NaiveDate::parse_from_str(value, "%Y%m%d").ok()?, i64::MAX));
+            return Some((Date::strptime("%Y%m%d", value).ok()?, i64::MAX));
         }
         let (local, is_utc) = match value.strip_suffix('Z') {
             Some(v) => (v, true),
             None => (value, false),
         };
-        let local = NaiveDateTime::parse_from_str(local, "%Y%m%dT%H%M%S").ok()?;
+        let local = DateTime::strptime("%Y%m%dT%H%M%S", local).ok()?;
         if self.starts_on_days {
-            return Some((day_meant(local, is_utc, self.zone)?, i64::MAX));
+            return Some((day_meant(local, is_utc, &self.zone)?, i64::MAX));
         }
-        let tz = match is_utc {
-            true => Tz::UTC,
-            false => line.param("TZID").and_then(named_zone).unwrap_or(self.zone),
+        let zone = line.param("TZID").and_then(named_zone);
+        let at = match is_utc {
+            true => zones::from_utc(local),
+            false => resolve_local(local, zone.as_ref().unwrap_or(&self.zone))?,
         };
-        let at = resolve_local(local, tz)?;
-        Some((local_in(at, self.zone)?.date(), at))
+        Some((day_in(at, &self.zone)?, at))
     }
 }
 
 /// The last day `UNTIL` leaves for a start.
-fn last_day(until: &str, first: NaiveDateTime, on_days: bool, zone: Tz) -> Option<NaiveDate> {
+fn last_day(until: &str, first: DateTime, on_days: bool, zone: &TimeZone) -> Option<Date> {
     if until.len() == 8 {
-        return NaiveDate::parse_from_str(until, "%Y%m%d").ok();
+        return Date::strptime("%Y%m%d", until).ok();
     }
     let utc = until.strip_suffix('Z');
-    let written = NaiveDateTime::parse_from_str(utc.unwrap_or(until), "%Y%m%dT%H%M%S").ok()?;
+    let written = DateTime::strptime("%Y%m%dT%H%M%S", utc.unwrap_or(until)).ok()?;
     if on_days {
         return day_meant(written, utc.is_some(), zone);
     }
     let here = match utc {
-        Some(_) => local_in(written.and_utc().timestamp(), zone)?,
+        Some(_) => local_in(zones::from_utc(written), zone)?,
         None => written,
     };
     match first.time() <= here.time() {
         true => Some(here.date()),
-        false => here.date().pred_opt(),
+        false => here.date().yesterday().ok(),
     }
 }
 
 /// A yearly rule that names its own date, for the date it is moved to.
-fn with_date(rule: String, old: NaiveDate, new: NaiveDate) -> String {
-    let is = |key, n: u32| part(&rule, key).map(|v| v.trim().parse() == Ok(n));
+fn with_date(rule: String, old: Date, new: Date) -> String {
+    let is = |key, n: i8| part(&rule, key).map(|v| v.trim().parse() == Ok(n));
     let is_yearly = part(&rule, "FREQ").is_some_and(|f| f.trim().eq_ignore_ascii_case("YEARLY"));
     let is_day = is("BYMONTHDAY", old.day());
     if !is_yearly || is("BYMONTH", old.month()) != Some(true) || is_day == Some(false) {
@@ -568,7 +576,7 @@ fn with_date(rule: String, old: NaiveDate, new: NaiveDate) -> String {
 }
 
 /// A rule that names the one day it starts on, for another start.
-fn named_anew(rule: &str, start: NaiveDate) -> String {
+fn named_anew(rule: &str, start: Date) -> String {
     let mut new = rule.to_owned();
     let mut name = |key, is_one: &dyn Fn(&str) -> bool, value: String| {
         if part(rule, key).is_some_and(|v| is_one(v.trim())) {
@@ -578,8 +586,7 @@ fn named_anew(rule: &str, start: NaiveDate) -> String {
     let is_freq = |f: &str| part(rule, "FREQ").is_some_and(|v| v.trim().eq_ignore_ascii_case(f));
     let is_number = |v: &str| v.parse::<u32>().is_ok();
     if is_freq("WEEKLY") {
-        let day = start.weekday().to_string()[..2].to_ascii_uppercase();
-        name("BYDAY", &|v| v.len() == 2, day);
+        name("BYDAY", &|v| v.len() == 2, code_of(start.weekday()).into());
     }
     if is_freq("MONTHLY") || is_freq("YEARLY") {
         name("BYMONTHDAY", &is_number, start.day().to_string());
@@ -604,7 +611,7 @@ pub fn has_rule_of(ics: &str, known: &Series) -> bool {
 
 /// An entry whose dates another app moved off the day its rule names, with the rule moved along, and
 /// as it reads then; its `lines` have the rule still on the server. `None` where that does not do.
-pub fn refit(ics: &str, known: &Series, default_tz: Tz, now: i64) -> Option<(String, Todo)> {
+pub fn refit(ics: &str, known: &Series, default_tz: &TimeZone, now: i64) -> Option<(String, Todo)> {
     if !has_rule_of(ics, known) {
         return None;
     }
@@ -616,10 +623,9 @@ pub fn refit(ics: &str, known: &Series, default_tz: Tz, now: i64) -> Option<(Str
         .find(&lines, "DTSTART")
         .or_else(|| c.find(&lines, "DUE"))?;
     let start = when(first, default_tz)?;
-    let zone = clock(first).unwrap_or(default_tz);
-    let day = start
-        .day
-        .or_else(|| Some(local_in(start.at, zone)?.date()))?;
+    let zone = clock(first);
+    let zone = zone.as_ref().unwrap_or(default_tz);
+    let day = start.day.or_else(|| day_in(start.at, zone))?;
     let (new, ()) = rewrite(ics, &lines, c, |e| {
         let value = named_anew(&rule.value, day);
         e.set("RRULE", &rule.params.concat(), &value);
@@ -638,14 +644,13 @@ pub fn refit(ics: &str, known: &Series, default_tz: Tz, now: i64) -> Option<(Str
 
 /// The starts' rule as one for the dues. Where these fall on other days, only a rule that says the
 /// same of both will do: "every Monday" is not when a thing begun on Mondays is due.
-fn for_dues(mut rule: String, start: NaiveDate, due: NaiveDate) -> Option<String> {
+fn for_dues(mut rule: String, start: Date, due: Date) -> Option<String> {
     if start == due {
         return Some(rule);
     }
     let freq = part(&rule, "FREQ")?.to_owned();
     // A part that only repeats what the start says anyway.
-    let weekday = start.weekday().to_string()[..2].to_ascii_uppercase();
-    if freq == "WEEKLY" && part(&rule, "BYDAY") == Some(weekday.as_str()) {
+    if freq == "WEEKLY" && part(&rule, "BYDAY") == Some(code_of(start.weekday())) {
         rule = with_part(&rule, "BYDAY", None);
     }
     if part(&rule, "BYMONTHDAY").and_then(|d| d.parse().ok()) == Some(start.day()) {
@@ -660,8 +665,9 @@ fn for_dues(mut rule: String, start: NaiveDate, due: NaiveDate) -> Option<String
     // Both days must be there each time, as far apart, or one skips where the other does not.
     let is_steady = if freq == "YEARLY" {
         (1..=4).all(|n| {
-            let later = |day: NaiveDate| day.with_year(day.year() + n);
-            later(start).is_some_and(|s| later(due) == s.checked_add_signed(due - start))
+            let later = |day: Date| day.with().year(day.year() + n).build().ok();
+            later(start)
+                .is_some_and(|s| later(due) == s.checked_add(due.duration_since(start)).ok())
         })
     } else {
         let same_month = (start.year(), start.month()) == (due.year(), due.month());
@@ -679,19 +685,19 @@ struct Standing {
     /// How many dates lie before the open one.
     before: usize,
     /// The start of the open date, or of the last one where every date has passed.
-    day: NaiveDate,
+    day: Date,
     is_over: bool,
     /// Exceptions ticked or cancelled the date the entry itself is at.
     is_behind: bool,
     /// Dates follow the open one.
     has_more: bool,
     /// What `EXDATE` names. Stepped over, never a sign that the dates before it have passed.
-    left_out: Vec<(NaiveDate, i64)>,
+    left_out: Vec<(Date, i64)>,
 }
 
 impl Standing {
     /// `None` for whatever engram cannot follow.
-    fn of(todos: &[Component], lines: &[Line], default_tz: Tz) -> Option<Standing> {
+    fn of(todos: &[Component], lines: &[Line], default_tz: &TimeZone) -> Option<Standing> {
         let master = todos
             .iter()
             .position(|c| c.find(lines, "RECURRENCE-ID").is_none())?;
@@ -700,7 +706,7 @@ impl Standing {
         let uid = |c: &Component| c.find(lines, "UID").map(|l| l.value.clone());
 
         // The latest date ticked or cancelled: whatever is before it has passed.
-        let mut passed: Option<(NaiveDate, i64)> = None;
+        let mut passed: Option<(Date, i64)> = None;
         let mut open = Vec::new();
         for (i, other) in todos.iter().enumerate().filter(|(i, _)| *i != master) {
             let id = other.find(lines, "RECURRENCE-ID")?;
@@ -722,15 +728,15 @@ impl Standing {
             }
         }
 
-        let first = resolve_local(count.first, count.zone)?;
+        let first = resolve_local(count.first, &count.zone)?;
         // An entry moved to a later hour of the day it was last ticked is ahead of that tick, and
         // is not the date left out on that day.
         let is_later = |n: usize, at: i64| n == 0 && first > at;
-        let is_ahead = |n: usize, day: NaiveDate| {
+        let is_ahead = |n: usize, day: Date| {
             passed.is_none_or(|(p, at)| day > p || (day == p && is_later(n, at)))
         };
         let is_out =
-            |n: usize, day: NaiveDate| left_out.iter().any(|&(d, at)| d == day && !is_later(n, at));
+            |n: usize, day: Date| left_out.iter().any(|&(d, at)| d == day && !is_later(n, at));
         let (mut before, mut last) = (0, None);
         let mut starts = count.starts();
         let found = starts.by_ref().enumerate().find(|&(n, day)| {
@@ -764,18 +770,18 @@ impl Standing {
     }
 
     /// Start and due of the open date once a person has moved it to be due at `to`.
-    fn moved_by_hand(&self, to: i64) -> Option<(NaiveDateTime, NaiveDateTime)> {
+    fn moved_by_hand(&self, to: i64) -> Option<(DateTime, DateTime)> {
         let count = &self.count;
-        let due = local_in(to, count.zone)?;
-        let start = self.day.and_time(count.first.time());
-        let is_one_day = start.date() == start.checked_add_signed(count.distance)?.date();
+        let due = local_in(to, &count.zone)?;
+        let start = self.day.to_datetime(count.first.time());
+        let is_one_day = start.date() == start.checked_add(count.distance).ok()?.date();
         match is_one_day || start > due {
-            true => Some((due.checked_sub_signed(count.distance)?, due)),
+            true => Some((due.checked_sub(count.distance).ok()?, due)),
             false => Some((start, due)),
         }
     }
 
-    fn is_left_out(&self, day: NaiveDate) -> bool {
+    fn is_left_out(&self, day: Date) -> bool {
         self.left_out.iter().any(|(d, _)| *d == day)
     }
 
@@ -785,18 +791,18 @@ impl Standing {
     fn step_over(&self, to: i64, left: Option<u32>) -> Option<Option<(i64, u32)>> {
         let count = &self.count;
         let start = count.start_for(to)?;
-        let at = resolve_local(start, count.zone)?;
-        let is_out = |&(d, left_out): &(NaiveDate, i64)| d == start.date() && at <= left_out;
+        let at = resolve_local(start, &count.zone)?;
+        let is_out = |&(d, left_out): &(Date, i64)| d == start.date() && at <= left_out;
         if !self.left_out.iter().any(is_out) {
             return Some(Some((to, 0)));
         }
-        let anchor = resolve_local(count.first, count.zone);
+        let anchor = resolve_local(count.first, &count.zone);
         let ahead = std::iter::successors(Some(at), |&at| {
-            next_after_anchored(&count.by_start, at, count.zone, anchor)
+            next_after_anchored(&count.by_start, at, &count.zone, anchor)
         });
         let dates = left.map_or(MAX_DATES, |n| MAX_DATES.min(n as usize));
         for (n, at) in ahead.take(dates).enumerate().skip(1) {
-            let day = local_in(at, count.zone)?.date();
+            let day = day_in(at, &count.zone)?;
             if !self.is_left_out(day) {
                 return Some(Some((count.due(day)?, u32::try_from(n).ok()?)));
             }
@@ -822,40 +828,40 @@ fn kept_lines(c: &Component, lines: &[Line]) -> Vec<String> {
 }
 
 /// The zone a series is counted in, as `Todo::tz` says of a whole entry.
-pub fn zone_of(series: &Series, default_tz: Tz) -> Tz {
+pub fn zone_of(series: &Series, default_tz: &TimeZone) -> TimeZone {
     let lines: Vec<Line> = series.lines.iter().cloned().map(Line::parse).collect();
     let find = |name| lines.iter().find(|l: &&Line| l.name == name);
     let (start, due) = (find("DTSTART"), find("DUE"));
     if due.or(start).is_none_or(is_day) {
-        return default_tz;
+        return default_tz.clone();
     }
     let timed = [start, due].into_iter().flatten().find(|l| !is_day(l));
-    timed.and_then(clock).unwrap_or(default_tz)
+    timed.and_then(clock).unwrap_or_else(|| default_tz.clone())
 }
 
 /// An instant with the time of day the series is due at. Not always the open date's own: the change
 /// of the clocks may have moved that one, and the entry still says the hour.
-pub(super) fn anchor_of(series: &Series, zone: Tz) -> i64 {
+pub(super) fn anchor_of(series: &Series, zone: &TimeZone) -> i64 {
     let hour = || {
         let lines: Vec<Line> = series.lines.iter().cloned().map(Line::parse).collect();
         let find = |name| lines.iter().find(|l: &&Line| l.name == name);
         let has_length = find("DURATION").is_some();
         let due = find("DUE").or_else(|| find("DTSTART").filter(|_| !has_length))?;
-        if clock(due).is_some_and(|tz| tz != zone) || when(due, zone)?.at != series.slot {
+        if clock(due).is_some_and(|tz| tz != *zone) || when(due, zone)?.at != series.slot {
             return None;
         }
         let value = due.value.trim().trim_end_matches('Z');
-        let local = NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%S").ok()?;
+        let local = DateTime::strptime("%Y%m%dT%H%M%S", value).ok()?;
         if local_in(series.slot, zone)? == local {
             return None;
         }
-        resolve_local(local.checked_add_signed(TimeDelta::days(1))?, zone)
+        resolve_local(local.checked_add(1.day()).ok()?, zone)
     };
     hour().unwrap_or(series.slot)
 }
 
 /// The due of the entry itself, which stays behind the open date where exceptions tick it.
-pub(super) fn written_due(series: &Series, default_tz: Tz) -> Option<i64> {
+pub(super) fn written_due(series: &Series, default_tz: &TimeZone) -> Option<i64> {
     let lines: Vec<Line> = series.lines.iter().cloned().map(Line::parse).collect();
     let all = Component {
         end: lines.len(),
@@ -908,7 +914,7 @@ pub fn is_same_rule(a: &str, b: &str) -> bool {
 }
 
 /// `None` where there is no readable VTODO with a UID.
-pub fn read(ics: &str, default_tz: Tz) -> Option<Todo> {
+pub fn read(ics: &str, default_tz: &TimeZone) -> Option<Todo> {
     let lines = content_lines(ics);
     let todos = vtodos(&lines);
     let c = master(&todos, &lines)?;
@@ -924,11 +930,13 @@ pub fn read(ics: &str, default_tz: Tz) -> Option<Todo> {
         side: Side {
             title: text("SUMMARY"),
             description: text("DESCRIPTION"),
-            due: due.map(|d| d.at),
-            all_day: due.is_some_and(|d| d.day.is_some()),
+            due: due.as_ref().map(|d| d.at),
+            all_day: due.as_ref().is_some_and(|d| d.day.is_some()),
             done: is_done(c, &lines),
         },
-        tz: due.and_then(|d| d.zone).map(|z| z.name().to_owned()),
+        tz: due
+            .and_then(|d| d.zone)
+            .map(|z| zones::name_of(&z).to_owned()),
         series: None,
         repeats: false,
         closed_early: false,
@@ -961,7 +969,12 @@ fn is_single(c: &Component, todos: &[Component], lines: &[Line]) -> bool {
 
 /// What `read` says of an entry that repeats. `None`, with `todo` as it was, where engram cannot
 /// follow it.
-fn read_series(todo: &mut Todo, todos: &[Component], lines: &[Line], default_tz: Tz) -> Option<()> {
+fn read_series(
+    todo: &mut Todo,
+    todos: &[Component],
+    lines: &[Line],
+    default_tz: &TimeZone,
+) -> Option<()> {
     let s = Standing::of(todos, lines, default_tz)?;
     let own = date_of(&todos[s.master], lines, default_tz)?;
     let slot = match s.before {
@@ -978,14 +991,14 @@ fn read_series(todo: &mut Todo, todos: &[Component], lines: &[Line], default_tz:
     if let Some(description) = text("DESCRIPTION") {
         side.description = description;
     }
-    side.due = Some(moved.map_or(slot, |m| m.at));
+    side.due = Some(moved.as_ref().map_or(slot, |m| m.at));
     side.all_day = moved.map_or(s.count.due_on_days, |m| m.day.is_some());
     let is_closed = side.done;
     side.done = s.is_over || (is_closed && !s.has_more);
     todo.closed_early = is_closed && !side.done;
     todo.is_behind = s.is_behind && !(is_closed && s.is_over);
-    let zone = s.count.named.filter(|_| !s.count.due_on_days);
-    todo.tz = zone.map(|z| z.name().to_owned());
+    let zone = s.count.named.as_ref().filter(|_| !s.count.due_on_days);
+    todo.tz = zone.map(|z| zones::name_of(z).to_owned());
     todo.series = Some(Series {
         left: s.left().map(|n| if side.done { 0 } else { n }),
         rule: s.count.by_due,
@@ -1004,14 +1017,15 @@ fn written(head: &str, value: &str, eol: &str) -> String {
 
 /// The parameters and value that say `at`: in `zone` where its wall clock there means `at` again,
 /// else in UTC, as in the repeated hour of an autumn night.
-fn timed(at: i64, zone: Option<(Tz, &str)>) -> (String, String) {
+fn timed(at: i64, zone: Option<(&TimeZone, &str)>) -> (String, String) {
     if let Some((tz, param)) = zone
-        && let Some(d) = chrono::DateTime::from_timestamp(at, 0)
+        && let Some(local) = local_in(at, tz)
+        && resolve_local(local, tz) == Some(at)
     {
-        let local = d.with_timezone(&tz).naive_local();
-        if resolve_local(local, tz) == Some(at) {
-            return (param.to_owned(), local.format("%Y%m%dT%H%M%S").to_string());
-        }
+        return (
+            param.to_owned(),
+            local.strftime("%Y%m%dT%H%M%S").to_string(),
+        );
     }
     (String::new(), utc(at))
 }
@@ -1095,7 +1109,7 @@ impl<'a> Edit<'a> {
         self.set(name, &params, &escape(text));
     }
 
-    fn set_due(&mut self, due: Option<i64>, default_tz: Tz) {
+    fn set_due(&mut self, due: Option<i64>, default_tz: &TimeZone) {
         let (lines, todo) = (self.lines, self.todo);
         self.remove("DURATION");
         let Some(at) = due else {
@@ -1114,12 +1128,15 @@ impl<'a> Edit<'a> {
                 .find(|p| p.to_ascii_uppercase().starts_with(";TZID="))?;
             Some((when(l, default_tz)?.zone?, param.as_str()))
         });
+        let zone = zone.as_ref().map(|(tz, param)| (tz, *param));
         let (params, value) = timed(at, zone);
         self.set("DUE", &params, &value);
 
         // Start and due must be the same kind of value, and the start not the later one.
         if let (Some(start), Some(line)) = (start, start_line) {
-            let distance = old.map_or(0, |o| o.at.saturating_sub(start.at).max(0));
+            let distance = old
+                .as_ref()
+                .map_or(0, |o| o.at.saturating_sub(start.at).max(0));
             // A floating start beside a due in UTC would be two kinds of time.
             let floating = start.day.is_none()
                 && line.param("TZID").is_none()
@@ -1131,9 +1148,7 @@ impl<'a> Edit<'a> {
             } else {
                 start.day.map(|day| {
                     let tz = zone.map_or(default_tz, |z| z.0);
-                    day.and_hms_opt(DEFAULT_HOUR, 0, 0)
-                        .and_then(|local| resolve_local(local, tz))
-                        .unwrap_or(start.at)
+                    resolve_local(at_default_hour(day), tz).unwrap_or(start.at)
                 })
             };
             if let Some(moved) = moved {
@@ -1145,9 +1160,7 @@ impl<'a> Edit<'a> {
         let Some(old) = old else { return };
         // A day given an hour keeps its alarms' time of day: they move by whole days.
         let shift = match old.day {
-            Some(day) => chrono::DateTime::from_timestamp(at, 0).map_or(0, |d| {
-                (d.with_timezone(&default_tz).date_naive() - day).num_days() * 86_400
-            }),
+            Some(day) => day_in(at, default_tz).map_or(0, |d| d.duration_since(day).as_secs()),
             None => at.saturating_sub(old.at),
         };
         self.move_alarms(old.at, at, shift);
@@ -1161,11 +1174,11 @@ impl<'a> Edit<'a> {
             let Some(fixed) = trigger.value.trim().strip_suffix('Z') else {
                 continue;
             };
-            let Ok(fixed) = NaiveDateTime::parse_from_str(fixed, "%Y%m%dT%H%M%S") else {
+            let Ok(fixed) = DateTime::strptime("%Y%m%dT%H%M%S", fixed) else {
                 continue;
             };
             let head = format!("TRIGGER{}", trigger.params.concat());
-            let fixed = fixed.and_utc().timestamp();
+            let fixed = zones::from_utc(fixed);
             // One set to the due time itself stays with it, whatever hour a day is given.
             let moved = if fixed == old {
                 at
@@ -1178,7 +1191,7 @@ impl<'a> Edit<'a> {
 
     /// engram's own entry went out without an alarm where it had no due, or one that was past: it
     /// gets one with a due ahead. Any other without one is a person's.
-    fn ring_at(&mut self, at: i64, title: Option<&str>, default_tz: Tz, now: i64) {
+    fn ring_at(&mut self, at: i64, title: Option<&str>, default_tz: &TimeZone, now: i64) {
         let (lines, todo) = (self.lines, self.todo);
         let is_own = todo
             .find(lines, "UID")
@@ -1254,7 +1267,7 @@ impl<'a> Edit<'a> {
     fn move_series(
         &mut self,
         count: &Count,
-        (start, due): (NaiveDateTime, NaiveDateTime),
+        (start, due): (DateTime, DateTime),
         left: Option<u32>,
         keeps_days: bool,
         rang: i64,
@@ -1264,7 +1277,7 @@ impl<'a> Edit<'a> {
         // A length does for a due only while it stays the same.
         let has_length = todo.find(lines, "DURATION").is_some();
         let due_line = todo.find(lines, "DUE").or_else(|| {
-            let is_new = has_length && due - start != count.distance;
+            let is_new = has_length && due.duration_since(start) != count.distance;
             start_line.filter(|_| is_new)
         });
         let dates = [("DTSTART", start, start_line), ("DUE", due, due_line)];
@@ -1272,18 +1285,19 @@ impl<'a> Edit<'a> {
         for (name, local, line) in dates {
             let Some(line) = line else { continue };
             if is_day(line) && keeps_days {
-                let day = local.format("%Y%m%d").to_string();
+                let day = local.strftime("%Y%m%d").to_string();
                 self.set(name, &line.params.concat(), &day);
                 continue;
             }
             // A day given an hour is written as the other value is, else in the reader's clock.
             let like = if is_day(line) { timed } else { Some(line) };
-            let zone = like.and_then(clock).unwrap_or(count.default_tz);
-            let local = match zone == count.zone {
+            let zone = like.and_then(clock);
+            let zone = zone.as_ref().unwrap_or(&count.default_tz);
+            let local = match *zone == count.zone {
                 true => local,
-                false => local_in(resolve_local(local, count.zone)?, zone)?,
+                false => local_in(resolve_local(local, &count.zone)?, zone)?,
             };
-            let mut value = local.format("%Y%m%dT%H%M%S").to_string();
+            let mut value = local.strftime("%Y%m%dT%H%M%S").to_string();
             if like.is_some_and(|l| l.value.trim().ends_with('Z')) {
                 value.push('Z');
             }
@@ -1302,9 +1316,9 @@ impl<'a> Edit<'a> {
             }
         }
         let zone = if count.due_on_days && keeps_days {
-            count.default_tz
+            &count.default_tz
         } else {
-            count.zone
+            &count.zone
         };
         let to = resolve_local(due, zone)?;
         self.move_alarms(rang, to, to.saturating_sub(rang));
@@ -1359,7 +1373,12 @@ fn rewrite<'a, T>(
 /// The entry with `change` made to it, every other line as it was, `COUNT` too. The texts are those
 /// of the whole series; a due is the open date's, alone where that has a VTODO of its own. For the
 /// later dates see `Series::moved_to`. The start goes along on one day, or if it would come later.
-pub fn edit(ics: &str, change: &Change, default_tz: Tz, now: i64) -> Result<String, Refusal> {
+pub fn edit(
+    ics: &str,
+    change: &Change,
+    default_tz: &TimeZone,
+    now: i64,
+) -> Result<String, Refusal> {
     let lines = content_lines(ics);
     let todos = vtodos(&lines);
     let todo = master(&todos, &lines).ok_or(Refusal::Unreadable)?;
@@ -1422,7 +1441,7 @@ pub fn edit(ics: &str, change: &Change, default_tz: Tz, now: i64) -> Result<Stri
 }
 
 /// Whether the open date is the entry's own, no tick or exception having passed it.
-fn is_at_its_own(ics: &str, default_tz: Tz) -> bool {
+fn is_at_its_own(ics: &str, default_tz: &TimeZone) -> bool {
     let lines = content_lines(ics);
     Standing::of(&vtodos(&lines), &lines, default_tz).is_some_and(|s| s.before == 0 && !s.is_over)
 }
@@ -1434,7 +1453,7 @@ fn edit_alone(
     lines: &[Line],
     (master, alone): (&Component, &Component),
     change: &Change,
-    default_tz: Tz,
+    default_tz: &TimeZone,
     now: i64,
 ) -> String {
     let texts = [
@@ -1479,7 +1498,7 @@ pub fn advance(
     to: Option<i64>,
     left: Option<u32>,
     restore: Option<&Series>,
-    tz: Tz,
+    tz: &TimeZone,
     now: i64,
 ) -> Result<String, Refusal> {
     let lines = content_lines(ics);
@@ -1513,7 +1532,7 @@ pub fn advance(
     let (new, moved) = rewrite(&restored, &lines, todo, |e| {
         e.set_done(false, now);
         e.stamp(now);
-        let due = start.checked_add_signed(s.count.distance)?;
+        let due = start.checked_add(s.count.distance).ok()?;
         e.move_series(&s.count, (start, due), left, true, rang)?;
         // Back to a date that was ticked by itself: that tick is taken back too.
         for other in &todos {
@@ -1534,7 +1553,7 @@ pub fn advance(
 }
 
 /// A single to-do, start and due, brought to the date `at`, each written as it was.
-pub fn bring_to(ics: &str, at: i64, default_tz: Tz, now: i64) -> Result<String, Refusal> {
+pub fn bring_to(ics: &str, at: i64, default_tz: &TimeZone, now: i64) -> Result<String, Refusal> {
     let lines = content_lines(ics);
     let todos = vtodos(&lines);
     let todo = master(&todos, &lines).ok_or(Refusal::Unreadable)?;
@@ -1544,13 +1563,15 @@ pub fn bring_to(ics: &str, at: i64, default_tz: Tz, now: i64) -> Result<String, 
             let Some(line) = todo.find(&lines, name) else {
                 continue;
             };
-            let zone = clock(line).unwrap_or(default_tz);
-            let by = local_in(at, zone)? - local_in(old.at, zone)?;
-            let to = local_in(when(line, default_tz)?.at, zone)?.checked_add_signed(by)?;
+            let zone = clock(line);
+            let zone = zone.as_ref().unwrap_or(default_tz);
+            let by = local_in(at, zone)?.duration_since(local_in(old.at, zone)?);
+            let to = local_in(when(line, default_tz)?.at, zone)?;
+            let to = to.checked_add(by).ok()?;
             let value = match (is_day(line), line.value.trim().ends_with('Z')) {
-                (true, _) => to.format("%Y%m%d"),
-                (_, true) => to.format("%Y%m%dT%H%M%SZ"),
-                _ => to.format("%Y%m%dT%H%M%S"),
+                (true, _) => to.strftime("%Y%m%d"),
+                (_, true) => to.strftime("%Y%m%dT%H%M%SZ"),
+                _ => to.strftime("%Y%m%dT%H%M%S"),
             };
             e.set(name, &line.params.concat(), &value.to_string());
         }
@@ -1568,7 +1589,7 @@ pub fn set_rule(
     ics: &str,
     rule: Option<&str>,
     left: Option<u32>,
-    default_tz: Tz,
+    default_tz: &TimeZone,
     now: i64,
 ) -> Result<String, Refusal> {
     let lines = content_lines(ics);
@@ -1594,9 +1615,9 @@ pub fn set_rule(
         .or_else(|| todo.find(&lines, "DUE"));
     if let Some(start) = start.filter(|l| !is_day(l))
         && let Some(day) = part(rule, "UNTIL").filter(|u| u.len() == 8)
-        && let Ok(day) = NaiveDate::parse_from_str(day, "%Y%m%d")
-        && let Some(end) = day.and_hms_opt(23, 59, 59)
-        && let Some(end) = resolve_local(end, clock(start).unwrap_or(default_tz))
+        && let Ok(day) = Date::strptime("%Y%m%d", day)
+        && let zone = clock(start)
+        && let Some(end) = resolve_local(day.at(23, 59, 59, 0), zone.as_ref().unwrap_or(default_tz))
     {
         value = with_part(&value, "UNTIL", Some(&utc(end)));
     }
@@ -1628,13 +1649,13 @@ fn complete(
 ) -> Option<String> {
     let mut last = None;
     if s.has_more {
-        let days: Vec<NaiveDate> = s.count.starts().collect();
+        let days: Vec<Date> = s.count.starts().collect();
         if days.len() >= MAX_DATES {
             return None;
         }
         let day = days.into_iter().rfind(|&day| !s.is_left_out(day))?;
-        let start = day.and_time(s.count.first.time());
-        last = Some((start, start.checked_add_signed(s.count.distance)?));
+        let start = day.to_datetime(s.count.first.time());
+        last = Some((start, start.checked_add(s.count.distance).ok()?));
     }
     let (new, moved) = rewrite(ics, lines, todo, |e| {
         e.set_done(true, now);
@@ -1647,7 +1668,7 @@ fn complete(
 
 /// A whole new entry, with an alarm at its due time unless that is past: a calendar app could ring
 /// for every overdue one at once.
-pub fn create(uid: &str, side: &Side, link: Option<&str>, tz: Tz, now: i64) -> String {
+pub fn create(uid: &str, side: &Side, link: Option<&str>, tz: &TimeZone, now: i64) -> String {
     let mut out = String::new();
     let mut line = |head: &str, value: &str| out.push_str(&written(head, value, "\r\n"));
     line("BEGIN", "VCALENDAR");
@@ -1667,10 +1688,8 @@ pub fn create(uid: &str, side: &Side, link: Option<&str>, tz: Tz, now: i64) -> S
     }
     if let Some(at) = side.due {
         if side.all_day {
-            let day = chrono::DateTime::from_timestamp(at, 0)
-                .unwrap_or_default()
-                .with_timezone(&tz);
-            line("DUE;VALUE=DATE", &day.format("%Y%m%d").to_string());
+            let day = day_in(at, tz).unwrap_or(jiff::civil::date(1970, 1, 1));
+            line("DUE;VALUE=DATE", &day.strftime("%Y%m%d").to_string());
         } else {
             line("DUE", &utc(at));
         }
@@ -1700,8 +1719,9 @@ pub fn create(uid: &str, side: &Side, link: Option<&str>, tz: Tz, now: i64) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jiff::civil::date;
 
-    const BERLIN: Tz = Tz::Europe__Berlin;
+    const BERLIN: &TimeZone = zones::BERLIN;
     // 2026-09-01 07:00:00 UTC, 09:00 in Berlin.
     const AT: i64 = 1_788_246_000;
     const NOW: i64 = AT - 86_400;
@@ -1847,9 +1867,8 @@ mod tests {
         t.series.as_ref().expect("a series")
     }
 
-    fn at(tz: Tz, (y, m, d): (i32, u32, u32), (h, min): (u32, u32)) -> i64 {
-        let day = NaiveDate::from_ymd_opt(y, m, d).unwrap();
-        resolve_local(day.and_hms_opt(h, min, 0).unwrap(), tz).unwrap()
+    fn at(tz: &TimeZone, (y, m, d): (i16, i8, i8), (h, min): (i8, i8)) -> i64 {
+        resolve_local(date(y, m, d).at(h, min, 0, 0), tz).unwrap()
     }
 
     #[test]
@@ -2185,10 +2204,10 @@ mod tests {
             ((2026, 10, 20), (2026, 10, 27)),
             ((2027, 3, 23), (2027, 3, 30)),
         ] {
-            let day = |(y, m, d): (i32, u32, u32)| format!("{y}{m:02}{d:02}");
+            let day = |(y, m, d): (i16, i8, i8)| format!("{y}{m:02}{d:02}");
             for (zone, head, tail) in [
                 (BERLIN, "DUE;TZID=Europe/Berlin:", "T090000"),
-                (Tz::UTC, "DUE:", "T090000Z"),
+                (&TimeZone::UTC, "DUE:", "T090000Z"),
                 (BERLIN, "DUE:", "T090000"),
                 (BERLIN, "DUE;VALUE=DATE:", ""),
             ] {
@@ -2200,7 +2219,8 @@ mod tests {
                 // As engram reckons it, by the zone the entry is counted in.
                 let tz =
                     crate::core::moments::zone(Some(t.tz.as_deref().unwrap_or("Europe/Berlin")));
-                let next = crate::core::moments::next_after(&series_of(&t).rule, slot, tz).unwrap();
+                let next =
+                    crate::core::moments::next_after(&series_of(&t).rule, slot, &tz).unwrap();
                 assert_eq!(next, at(zone, to, (9, 0)), "{head}{tail}");
                 let out = advance(&ics, Some(next), None, None, BERLIN, NOW).unwrap();
                 assert!(has(&out, &due(to)), "{out}");
@@ -2270,7 +2290,7 @@ mod tests {
             Some(AT),
             "not a day after Christmas"
         );
-        let christmas = at(Tz::UTC, (2026, 12, 25), (7, 0));
+        let christmas = at(&TimeZone::UTC, (2026, 12, 25), (7, 0));
         let out = advance(&far, Some(christmas), None, None, BERLIN, NOW).unwrap();
         assert_eq!(read_berlin(&out).side.due, Some(christmas + DAY), "{out}");
         assert!(has(&out, "EXDATE:20261225T070000Z"));
@@ -2502,7 +2522,7 @@ mod tests {
 
         // The last one, though the moved date counts as one by itself in the entry.
         let ics = todo(&["DUE:20260907T070000Z", "RRULE:FREQ=WEEKLY;BYDAY=TU;COUNT=2"]);
-        let to = at(Tz::UTC, (2026, 9, 15), (7, 0));
+        let to = at(&TimeZone::UTC, (2026, 9, 15), (7, 0));
         let out = advance(&ics, Some(to), Some(1), None, BERLIN, NOW).unwrap();
         let t = read_berlin(&out);
         assert!(!t.side.done);
@@ -2888,10 +2908,10 @@ mod tests {
 
     #[test]
     fn a_new_all_day_due_keeps_its_day_in_the_zone() {
-        for tz in [Tz::Pacific__Auckland, Tz::America__Los_Angeles] {
+        for name in ["Pacific/Auckland", "America/Los_Angeles"] {
+            let tz = &zones::named(name).unwrap();
             // 09:00 on 2026-12-01 there; in Auckland that is still 30 November in UTC.
-            let day = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
-            let due = resolve_local(day.and_hms_opt(9, 0, 0).unwrap(), tz);
+            let due = resolve_local(date(2026, 12, 1).at(9, 0, 0, 0), tz);
             let side = Side {
                 title: "s".into(),
                 due,
@@ -2899,7 +2919,7 @@ mod tests {
                 ..Side::default()
             };
             let ics = create("u9", &side, None, tz, NOW);
-            assert!(has(&ics, "DUE;VALUE=DATE:20261201"), "{tz}: {ics}");
+            assert!(has(&ics, "DUE;VALUE=DATE:20261201"), "{name}: {ics}");
             assert_eq!(read(&ics, tz).unwrap().side, side);
         }
     }

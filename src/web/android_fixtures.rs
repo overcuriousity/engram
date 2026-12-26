@@ -186,9 +186,9 @@ async fn the_android_fixtures_are_shapes_this_server_sends() {
         .await
         .unwrap();
 
-    let today = chrono::DateTime::from_timestamp(doc.created_at, 0)
+    let today = crate::core::zones::in_utc(doc.created_at)
         .unwrap()
-        .format("%Y-%m-%d")
+        .strftime("%Y-%m-%d")
         .to_string();
     let (app, cookie) = app_with_cookie(core).await;
     let get = |uri: String| {

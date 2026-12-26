@@ -1,6 +1,8 @@
 //! The situation a page view happened in, and the fixed-length vector it becomes.
 //! Pure functions, so the encoder can be pinned by a table of cases.
 
+use crate::core::zones;
+
 /// Where this feature reads the time; tests need a seventh Friday at 14:52 on demand.
 #[derive(Debug, Clone, Copy)]
 pub enum Clock {
@@ -34,42 +36,24 @@ pub struct LocalTime {
 /// The zone comes from the client, never config: it carries DST, which an offset cannot.
 /// The offset is the fallback, then UTC, which is every row written before this feature.
 pub fn local_time(at: i64, tz: Option<&str>, offset_mins: Option<i32>) -> LocalTime {
-    use chrono::{DateTime, Datelike, TimeZone, Timelike};
-
-    let utc = DateTime::from_timestamp(at, 0).unwrap_or_default();
-    let naive = match tz.and_then(|z| z.parse::<chrono_tz::Tz>().ok()) {
-        Some(z) => z.from_utc_datetime(&utc.naive_utc()).naive_local(),
+    let local = match tz.and_then(zones::named) {
+        Some(z) => zones::local_in(at, &z),
         // `checked_mul`: a browser-sent offset past ±35 791 394 overflows; that reads as no offset.
         None => match offset_mins
             .and_then(|m| m.checked_mul(60))
-            .and_then(chrono::FixedOffset::east_opt)
+            .filter(|s| s.abs() < 86_400)
         {
-            Some(o) => o.from_utc_datetime(&utc.naive_utc()).naive_local(),
-            None => utc.naive_utc(),
+            Some(o) => zones::in_utc(at.saturating_add(o.into())),
+            None => zones::in_utc(at),
         },
     };
+    let local = local.unwrap_or(jiff::civil::date(1970, 1, 1).at(0, 0, 0, 0));
     LocalTime {
-        hour: naive.hour() as f32 + naive.minute() as f32 / 60.0,
-        weekday: naive.weekday().num_days_from_monday(),
-        day: naive.day(),
-        month: naive.month(),
-        days_in_month: days_in_month(naive.year(), naive.month()),
-    }
-}
-
-fn days_in_month(year: i32, month: u32) -> u32 {
-    use chrono::NaiveDate;
-    let (y, m) = if month == 12 {
-        (year + 1, 1)
-    } else {
-        (year, month + 1)
-    };
-    let first = NaiveDate::from_ymd_opt(year, month, 1);
-    let next = NaiveDate::from_ymd_opt(y, m, 1);
-    match (first, next) {
-        (Some(a), Some(b)) => (b - a).num_days() as u32,
-        // Unreachable for a date chrono just produced; nothing here may take a page view down.
-        _ => 30,
+        hour: f32::from(local.hour()) + f32::from(local.minute()) / 60.0,
+        weekday: local.weekday().to_monday_zero_offset() as u32,
+        day: local.day() as u32,
+        month: local.month() as u32,
+        days_in_month: local.days_in_month() as u32,
     }
 }
 

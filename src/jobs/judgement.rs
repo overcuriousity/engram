@@ -5,9 +5,12 @@ use crate::core::Core;
 use crate::core::moments::{
     DEFAULT_HOUR, Intent, default_zone_name, intent_refused, validate_rule, zone,
 };
+use crate::core::zones;
 use crate::error::Result;
 use crate::infer::Judgement;
 use crate::store::moments::{Kind, NewMoment, Source};
+use jiff::civil::{Date, DateTime};
+use jiff::tz::{Offset, TimeZone};
 
 /// Best-effort: a journal row that failed to write is a warning, never a lost reminder.
 async fn journal(core: &Core, moment_id: &str, anchor_id: &str, what: &str) {
@@ -36,9 +39,9 @@ pub async fn apply(core: &Core, corpus_id: &str, anchor_id: &str, j: &Judgement)
         .filter(|t| !t.is_empty())
         .map(String::from)
         .unwrap_or_else(|| default_zone_name(&core.time.default_tz));
-    let tz = zone(Some(&tz_name));
+    let tz = &zone(Some(&tz_name));
     // Spelled as the zone table spells it: the due band reads the wall clock back out of it.
-    let tz_name = tz.name().to_string();
+    let tz_name = zones::name_of(tz).to_string();
 
     // No weekday correction: the JUDGE block states the capture's weekday. Recorded before anything
     // is withdrawn; later reads of the operator's word use the returned `meta`, since a press can
@@ -256,10 +259,9 @@ async fn record_intent(
 
 /// For a null `when`. `next_after` is strict: "every Monday", written on a Monday, starts next
 /// Monday.
-fn first_occurrence(rule: &str, created_at: i64, tz: chrono_tz::Tz) -> Option<i64> {
-    use chrono::TimeZone;
-    let day = tz.timestamp_opt(created_at, 0).single()?.date_naive();
-    let anchor = crate::core::moments::resolve_local(day.and_hms_opt(DEFAULT_HOUR, 0, 0)?, tz)?;
+fn first_occurrence(rule: &str, created_at: i64, tz: &TimeZone) -> Option<i64> {
+    let day = zones::day_in(created_at, tz)?;
+    let anchor = crate::core::moments::resolve_local(day.at(DEFAULT_HOUR, 0, 0, 0), tz)?;
     crate::core::moments::next_after(rule, anchor, tz)
 }
 
@@ -276,7 +278,7 @@ async fn confirm_created(
     core: &Core,
     art: &crate::store::artifacts::Chunk,
     at: Option<i64>,
-    tz: chrono_tz::Tz,
+    tz: &TimeZone,
 ) -> Result<()> {
     let opening = art
         .text
@@ -303,7 +305,7 @@ async fn confirm_created(
 
 /// A local wall clock or date in `tz`. A stated offset is honoured: models append `Z` to anything
 /// ISO-shaped.
-pub(crate) fn parse_local(s: &str, tz: chrono_tz::Tz) -> Option<i64> {
+pub(crate) fn parse_local(s: &str, tz: &TimeZone) -> Option<i64> {
     parse_stated(s, tz).map(|s| s.at)
 }
 
@@ -314,13 +316,12 @@ pub(crate) struct Stated {
     pub timed: bool,
 }
 
-pub(crate) fn parse_stated(s: &str, tz: chrono_tz::Tz) -> Option<Stated> {
+pub(crate) fn parse_stated(s: &str, tz: &TimeZone) -> Option<Stated> {
     let s = s.trim();
     match split_offset(s) {
         Some((head, off)) => {
-            use chrono::TimeZone;
             let (n, timed) = naive(head)?;
-            let at = off.from_local_datetime(&n).single()?.timestamp();
+            let at = zones::from_utc(n) - i64::from(off.seconds());
             // The range `resolve_local` holds the other arm to.
             let spelled = crate::core::moments::YEAR_ONE..=crate::core::moments::END_OF_9999;
             spelled.contains(&at).then_some(Stated { at, timed })
@@ -336,42 +337,51 @@ pub(crate) fn parse_stated(s: &str, tz: chrono_tz::Tz) -> Option<Stated> {
 }
 
 /// "Past" for a day-only answer: whether the day, not `DEFAULT_HOUR`, has gone by.
-fn day_not_past(at: i64, now: i64, tz: chrono_tz::Tz) -> bool {
-    use chrono::TimeZone;
-    let day = |t: i64| Some(tz.timestamp_opt(t, 0).single()?.date_naive());
-    match (day(at), day(now)) {
+fn day_not_past(at: i64, now: i64, tz: &TimeZone) -> bool {
+    match (zones::day_in(at, tz), zones::day_in(now, tz)) {
         (Some(a), Some(n)) => a >= n,
         _ => false,
     }
 }
 
 /// A bare date means `DEFAULT_HOUR`. Fractional seconds are accepted: models send `09:00:00.000Z`.
-fn naive(s: &str) -> Option<(chrono::NaiveDateTime, bool)> {
-    chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M")
-        .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S"))
-        .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f"))
-        .map(|n| (n, true))
-        .or_else(|_| {
-            chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").map(|d| {
-                (
-                    d.and_time(chrono::NaiveTime::MIN)
-                        + chrono::Duration::hours(DEFAULT_HOUR as i64),
-                    false,
-                )
-            })
-        })
-        .ok()
+fn naive(s: &str) -> Option<(DateTime, bool)> {
+    let timed = [
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S%.f",
+    ]
+    .iter()
+    .find_map(|format| DateTime::strptime(format, s).ok());
+    if let Some(timed) = timed {
+        return Some((timed, true));
+    }
+    let day = Date::strptime("%Y-%m-%d", s).ok()?;
+    Some((day.at(DEFAULT_HOUR, 0, 0, 0), false))
 }
 
 /// The sign is searched after the `T`, so the date's own dashes are not taken for one.
-fn split_offset(s: &str) -> Option<(&str, chrono::FixedOffset)> {
+fn split_offset(s: &str) -> Option<(&str, Offset)> {
     if let Some(head) = s.strip_suffix('Z').or_else(|| s.strip_suffix('z')) {
-        return Some((head, chrono::FixedOffset::east_opt(0)?));
+        return Some((head, Offset::UTC));
     }
     let time_at = s.find(['T', 't'])?;
     let at = s[time_at..].rfind(['+', '-'])? + time_at;
     let (head, tail) = s.split_at(at);
-    Some((head, tail.parse().ok()?))
+    Some((head, offset(tail)?))
+}
+
+/// `+02:00` or `+0200`.
+fn offset(s: &str) -> Option<Offset> {
+    let digits: String = s.get(1..)?.replacen(':', "", 1);
+    if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (hours, minutes) = digits.split_at(2);
+    let (hours, minutes) = (hours.parse::<i32>().ok()?, minutes.parse::<i32>().ok()?);
+    let sign = if s.starts_with('-') { -1 } else { 1 };
+    let is_spelled = hours < 24 && minutes < 60;
+    is_spelled.then(|| Offset::from_seconds(sign * (hours * 60 + minutes) * 60).ok())?
 }
 
 #[cfg(test)]
@@ -385,10 +395,11 @@ mod tests {
     };
     use crate::jobs::test_support::drain;
     use async_trait::async_trait;
+    use jiff::civil::Weekday;
 
     #[test]
     fn a_when_with_fractional_seconds_is_a_date() {
-        let utc = chrono_tz::UTC;
+        let utc = &TimeZone::UTC;
         let plain = parse_local("2026-09-04T09:00:00Z", utc).expect("the plain spelling");
         assert_eq!(parse_local("2026-09-04T09:00:00.000Z", utc), Some(plain));
         assert_eq!(parse_local("2026-09-04T09:00:00.123456Z", utc), Some(plain));
@@ -539,9 +550,8 @@ mod tests {
         assert_eq!(rows[0].moment.rule, None, "still not a repetition");
         let at = rows[0].moment.at.expect("the rule carried the date");
         let tz = crate::core::moments::zone(Some(&rows[0].moment.tz));
-        use chrono::{Datelike, TimeZone, Timelike};
-        let local = tz.timestamp_opt(at, 0).single().unwrap();
-        assert_eq!(local.weekday(), chrono::Weekday::Fri);
+        let local = zones::local_in(at, &tz).unwrap();
+        assert_eq!(local.weekday(), Weekday::Friday);
         assert_eq!(local.hour(), crate::core::moments::DEFAULT_HOUR);
     }
 
@@ -573,12 +583,10 @@ mod tests {
             .collect();
         assert_eq!(events.len(), 1, "{events:?}");
         let tz = crate::core::moments::zone(Some(&events[0].tz));
-        use chrono::TimeZone;
         assert_eq!(
-            tz.timestamp_opt(events[0].at.unwrap(), 0)
-                .single()
+            zones::local_in(events[0].at.unwrap(), &tz)
                 .unwrap()
-                .format("%Y-%m-%d %H:%M")
+                .strftime("%Y-%m-%d %H:%M")
                 .to_string(),
             "2099-09-12 20:00",
             "the date the note states is not moved onto the named weekday"
@@ -766,7 +774,7 @@ mod tests {
         let tz = crate::core::moments::zone(Some(&crate::core::moments::default_zone_name(
             &core.time.default_tz,
         )));
-        assert_eq!(rows[0].moment.at, parse_local("2099-09-04T09:00", tz));
+        assert_eq!(rows[0].moment.at, parse_local("2099-09-04T09:00", &tz));
         assert_eq!(
             core.store.get_corpus(&out.id).await.unwrap().metadata["pre_read"]["has_date"],
             0.0
@@ -824,9 +832,8 @@ mod tests {
             assert_eq!(rows.len(), 1, "when = {when}: {rows:?}");
             assert_eq!(rows[0].moment.at.is_some(), dated, "when = {when}");
             if dated {
-                use chrono::{TimeZone, Timelike};
                 let at = rows[0].moment.at.expect("the day was filed with its hour");
-                let local = chrono_tz::UTC.timestamp_opt(at, 0).single().unwrap();
+                let local = zones::in_utc(at).unwrap();
                 assert_eq!(local.hour(), crate::core::moments::DEFAULT_HOUR);
                 assert!(
                     at < AFTERNOON,
@@ -863,15 +870,7 @@ mod tests {
             at > late,
             "the recurrence advanced past the clock rather than being dropped"
         );
-        use chrono::{Datelike, TimeZone};
-        assert_eq!(
-            chrono_tz::UTC
-                .timestamp_opt(at, 0)
-                .single()
-                .unwrap()
-                .weekday(),
-            chrono::Weekday::Fri
-        );
+        assert_eq!(zones::in_utc(at).unwrap().weekday(), Weekday::Friday);
         assert_eq!(
             rows[0].moment.rule.as_deref(),
             Some("FREQ=WEEKLY;BYDAY=FR"),
@@ -898,13 +897,9 @@ mod tests {
 
         let rows = core.store.open_due(0, i64::MAX).await.unwrap();
         assert_eq!(rows.len(), 1, "{rows:?}");
-        use chrono::TimeZone;
-        let at = chrono_tz::UTC
-            .timestamp_opt(rows[0].moment.at.expect("dated"), 0)
-            .single()
-            .unwrap();
+        let at = zones::in_utc(rows[0].moment.at.expect("dated")).unwrap();
         assert_eq!(
-            at.format("%Y-%m-%d %H:%M").to_string(),
+            at.strftime("%Y-%m-%d %H:%M").to_string(),
             "2026-09-17 18:30",
             "the next Thursday at the stated time, not the day of capture at the default hour"
         );
@@ -937,7 +932,7 @@ mod tests {
 
     #[test]
     fn a_when_with_an_offset_is_held_to_the_years_a_date_can_spell() {
-        let utc = chrono_tz::UTC;
+        let utc = &TimeZone::UTC;
         assert_eq!(parse_local("+12000-01-01T09:00:00", utc), None);
         assert_eq!(parse_local("+12000-01-01T09:00:00Z", utc), None);
         assert_eq!(parse_local("+12000-01-01T09:00:00+02:00", utc), None);
@@ -1114,12 +1109,9 @@ mod tests {
         assert!(again.duplicate);
         drain(&core).await;
 
-        use chrono::TimeZone;
-        let today = chrono_tz::UTC
-            .timestamp_opt(core.clock.now(), 0)
-            .single()
+        let today = zones::in_utc(core.clock.now())
             .unwrap()
-            .format("%Y-%m-%d")
+            .strftime("%Y-%m-%d")
             .to_string();
         let seen = watcher
             .0

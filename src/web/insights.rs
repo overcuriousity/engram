@@ -1119,8 +1119,8 @@ async fn judgement_lines(core: &crate::core::Core) -> Result<(Vec<String>, Vec<S
     let since = |m: Option<crate::store::decision_log::ThresholdMove>| match m {
         Some(m) => format!(
             "moved {}: {}",
-            chrono::DateTime::from_timestamp(m.moved_at, 0)
-                .map(|d| d.format("%Y-%m-%d").to_string())
+            crate::core::zones::in_utc(m.moved_at)
+                .map(|d| d.strftime("%Y-%m-%d").to_string())
                 .unwrap_or_default(),
             m.reason
         ),
@@ -1963,7 +1963,7 @@ mod tests {
         judged(&core.store, m, "not_held", true, AskVerdict::Wrong).await;
 
         let body = insights(core).await;
-        let today = chrono::Utc::now().format("%Y-%m-%d");
+        let today = jiff::Timestamp::now().strftime("%Y-%m-%d");
         assert!(body.contains("judgement lines (5)"), "{body}");
         assert!(
             body.contains(&format!(

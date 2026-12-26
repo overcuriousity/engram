@@ -246,7 +246,7 @@ impl World {
             ..Change::default()
         };
         let ics = self.nc.get("tasks", uid).unwrap();
-        let new = ical::edit(&ics, &done, chrono_tz::UTC, NOW).unwrap();
+        let new = ical::edit(&ics, &done, &jiff::tz::TimeZone::UTC, NOW).unwrap();
         self.nc.put("tasks", uid, &new);
     }
 

@@ -1,6 +1,7 @@
 //! One day of the base: captures, due, references and sittings, read from tables with no model call.
 
 use crate::core::moments::zone;
+use crate::core::zones;
 use crate::error::Error;
 use crate::store::moments::Kind;
 use crate::tenants::Tenant;
@@ -12,8 +13,8 @@ use axum::Router;
 use axum::extract::{Path, Query};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
-use chrono::{NaiveDate, TimeZone};
-use chrono_tz::Tz;
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -83,41 +84,30 @@ impl DayTemplate {
 }
 
 /// `[from, to)` in Unix seconds, in the viewer's zone.
-fn bounds(date: NaiveDate, tz: Tz) -> Option<(i64, i64)> {
-    // Checked: chrono's `%Y` reads six-digit years, so a URL can name `NaiveDate::MAX`.
-    let next = date.checked_add_signed(chrono::Duration::days(1))?;
+fn bounds(date: Date, tz: &TimeZone) -> Option<(i64, i64)> {
+    // Checked: a URL can name the last day there is.
+    let next = date.tomorrow().ok()?;
     Some((day_start(date, tz)?, day_start(next, tz)?))
 }
 
 /// Or the day's first instant where there is no local midnight (zones that spring forward at 00:00).
-fn day_start(date: NaiveDate, tz: Tz) -> Option<i64> {
-    for hour in 0..4 {
-        let local = date.and_hms_opt(hour, 0, 0)?;
-        if let Some(d) = tz.from_local_datetime(&local).earliest() {
-            return Some(d.timestamp());
-        }
-    }
-    None
+fn day_start(date: Date, tz: &TimeZone) -> Option<i64> {
+    (0..4).find_map(|hour| zones::earliest(date.at(hour, 0, 0, 0), tz))
 }
 
-fn hm(at: i64, tz: Tz) -> String {
-    tz.timestamp_opt(at, 0)
-        .single()
-        .map(|d| d.format("%H:%M").to_string())
+fn hm(at: i64, tz: &TimeZone) -> String {
+    zones::local_in(at, tz)
+        .map(|d| d.strftime("%H:%M").to_string())
         .unwrap_or_default()
 }
 
 async fn today(tenant: Tenant, Query(q): Query<TzQuery>) -> UiResult<Response> {
     let tz = zone(Some(&q.tz));
-    let d = tz
-        .timestamp_opt(tenant.core.clock.now(), 0)
-        .single()
-        .map(|d| d.date_naive())
-        .unwrap_or_default();
+    let d = zones::day_in(tenant.core.clock.now(), &tz).ok_or(Error::NotFound)?;
     Ok(Redirect::to(&format!(
         "/ui/day/{}?tz={}",
-        d.format("%Y-%m-%d"),
-        tz.name()
+        d.strftime("%Y-%m-%d"),
+        zones::name_of(&tz)
     ))
     .into_response())
 }
@@ -170,12 +160,12 @@ pub(crate) struct DaySitting {
 }
 
 /// `NotFound` for a date that is not one, which both doors answer with.
-pub(crate) async fn facts(tenant: &Tenant, date: &str, tz: Tz) -> Result<Day, Error> {
-    let Ok(day) = NaiveDate::parse_from_str(date, "%Y-%m-%d") else {
+pub(crate) async fn facts(tenant: &Tenant, date: &str, tz: &TimeZone) -> Result<Day, Error> {
+    let Ok(day) = Date::strptime("%Y-%m-%d", date) else {
         return Err(Error::NotFound);
     };
-    // Round-tripped: chrono reads `%Y-%m-%d` leniently, so the canonical spelling goes back out.
-    let date = day.format("%Y-%m-%d").to_string();
+    // Round-tripped: `%Y-%m-%d` is read leniently, so the canonical spelling goes back out.
+    let date = day.strftime("%Y-%m-%d").to_string();
     let Some((from, to)) = bounds(day, tz) else {
         return Err(Error::NotFound);
     };
@@ -255,7 +245,7 @@ pub(crate) async fn facts(tenant: &Tenant, date: &str, tz: Tz) -> Result<Day, Er
 
     Ok(Day {
         date,
-        tz: tz.name().to_string(),
+        tz: zones::name_of(tz).to_string(),
         from,
         to,
         captured,
@@ -271,7 +261,7 @@ pub(crate) async fn api_day(
     Path(date): Path<String>,
     Query(q): Query<TzQuery>,
 ) -> crate::error::Result<axum::Json<Day>> {
-    Ok(axum::Json(facts(&tenant, &date, zone(Some(&q.tz))).await?))
+    Ok(axum::Json(facts(&tenant, &date, &zone(Some(&q.tz))).await?))
 }
 
 async fn page(
@@ -279,9 +269,9 @@ async fn page(
     Path(date): Path<String>,
     Query(q): Query<TzQuery>,
 ) -> UiResult<Response> {
-    let tz = zone(Some(&q.tz));
+    let tz = &zone(Some(&q.tz));
     let d = facts(&tenant, &date, tz).await?;
-    let day = NaiveDate::parse_from_str(&d.date, "%Y-%m-%d").map_err(|_| Error::NotFound)?;
+    let day = Date::strptime("%Y-%m-%d", &d.date).map_err(|_| Error::NotFound)?;
     let from = d.from;
     // As the zone table spells it: it goes back out on every `prev`/`next` href.
     let tz_name = d.tz;
@@ -318,26 +308,26 @@ async fn page(
 
     let t = DayTemplate {
         prev: day
-            .checked_sub_signed(chrono::Duration::days(1))
+            .yesterday()
             .unwrap_or(day)
-            .format("%Y-%m-%d")
+            .strftime("%Y-%m-%d")
             .to_string(),
         next: day
-            .checked_add_signed(chrono::Duration::days(1))
+            .tomorrow()
             .unwrap_or(day)
-            .format("%Y-%m-%d")
+            .strftime("%Y-%m-%d")
             .to_string(),
         prev_label: day
-            .checked_sub_signed(chrono::Duration::days(1))
+            .yesterday()
             .unwrap_or(day)
-            .format("%a %-d %b")
+            .strftime("%a %-d %b")
             .to_string(),
         next_label: day
-            .checked_add_signed(chrono::Duration::days(1))
+            .tomorrow()
             .unwrap_or(day)
-            .format("%a %-d %b")
+            .strftime("%a %-d %b")
             .to_string(),
-        heading: day.format("%A, %-d %B %Y").to_string(),
+        heading: day.strftime("%A, %-d %B %Y").to_string(),
         tz: tz_name,
         captured,
         was_due,
@@ -358,6 +348,7 @@ mod tests {
     use crate::web::test_support::{app_with_cookie, body_of};
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+    use jiff::civil::date;
     use tower::ServiceExt;
 
     fn get(uri: &str, cookie: &str) -> Request<Body> {
@@ -409,9 +400,9 @@ mod tests {
 
     #[test]
     fn a_day_with_no_local_midnight_still_has_bounds() {
-        // Havana skipped 00:00 on 2026-03-08, so `.earliest()` is None that day.
-        let tz: Tz = "America/Havana".parse().unwrap();
-        let day = NaiveDate::from_ymd_opt(2026, 3, 8).unwrap();
+        // Havana skipped 00:00 on 2026-03-08, so its midnight is no instant that day.
+        let tz = &zones::named("America/Havana").unwrap();
+        let day = date(2026, 3, 8);
         let (from, to) = bounds(day, tz).expect("the day starts at 01:00, not never");
         assert!(from < to);
         assert_eq!(hm(from, tz), "01:00");
@@ -419,8 +410,8 @@ mod tests {
 
     #[test]
     fn the_edge_of_representable_time_is_a_404_not_a_panic() {
-        // The +1 for the upper bound of `NaiveDate::MAX` must answer `None`, not panic.
-        assert!(bounds(NaiveDate::MAX, "UTC".parse().unwrap()).is_none());
+        // The +1 for the upper bound of `Date::MAX` must answer `None`, not panic.
+        assert!(bounds(Date::MAX, &TimeZone::UTC).is_none());
     }
 
     #[tokio::test]
@@ -492,11 +483,8 @@ mod tests {
     #[tokio::test]
     async fn a_captured_row_on_a_day_carries_no_body() {
         let mut core = test_core().await;
-        let tz = chrono_tz::Tz::Europe__Berlin;
-        let day = tz
-            .with_ymd_and_hms(2026, 8, 30, 0, 0, 0)
-            .unwrap()
-            .timestamp();
+        let tz = zones::BERLIN;
+        let day = zones::at(tz, (2026, 8, 30), (0, 0));
         core.clock = Clock::Fixed(day + 10 * 3_600);
         let out = core
             .ingest_capture(Capture::new(
@@ -505,7 +493,7 @@ mod tests {
             ))
             .await
             .unwrap();
-        let (from, _) = bounds(NaiveDate::from_ymd_opt(2026, 8, 30).unwrap(), tz).unwrap();
+        let (from, _) = bounds(date(2026, 8, 30), tz).unwrap();
         sqlx::query!(
             "UPDATE corpora SET created_at = ? WHERE id = ?",
             from + 3_600,
@@ -536,11 +524,8 @@ mod tests {
     #[tokio::test]
     async fn a_sitting_names_a_passage_it_opened_by_how_its_text_opens() {
         let mut core = test_core().await;
-        let tz = chrono_tz::Tz::Europe__Berlin;
-        let day = tz
-            .with_ymd_and_hms(2026, 8, 30, 0, 0, 0)
-            .unwrap()
-            .timestamp();
+        let tz = zones::BERLIN;
+        let day = zones::at(tz, (2026, 8, 30), (0, 0));
         core.clock = Clock::Fixed(day + 10 * 3_600);
         let src = core
             .store
@@ -587,11 +572,8 @@ mod tests {
     #[tokio::test]
     async fn the_day_shows_captures_what_was_due_what_refers_to_it_and_sittings() {
         let mut core = test_core().await;
-        let tz = chrono_tz::Tz::Europe__Berlin;
-        let day = tz
-            .with_ymd_and_hms(2026, 8, 30, 0, 0, 0)
-            .unwrap()
-            .timestamp();
+        let tz = zones::BERLIN;
+        let day = zones::at(tz, (2026, 8, 30), (0, 0));
         core.clock = Clock::Fixed(day + 10 * 3_600);
         let day_at = |hour: i64| day + hour * 3_600;
         let out = core
@@ -640,7 +622,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let (from, _) = bounds(NaiveDate::from_ymd_opt(2026, 8, 30).unwrap(), tz).unwrap();
+        let (from, _) = bounds(date(2026, 8, 30), tz).unwrap();
         sqlx::query!(
             "UPDATE corpora SET created_at = ? WHERE id = ?",
             from + 3_600,

@@ -18,6 +18,7 @@ pub mod search;
 pub mod sitting;
 pub mod todo_note;
 pub mod trails;
+pub mod zones;
 
 use crate::config::Config;
 use crate::infer::budget::TokenCounter;

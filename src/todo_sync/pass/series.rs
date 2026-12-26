@@ -2,13 +2,14 @@
 //! that can be turned down; a pass stopped after it finds the entry at its new date, and does
 //! engram's half.
 
-use chrono_tz::Tz;
+use jiff::tz::TimeZone;
 
 use super::apply::{Applier, Did, Sent, Writing, with, without};
 use super::local::{Local, is_misplaced};
 use super::turn::{Act, Ask, Turn};
 use super::{Entry, Pair};
 use crate::core::moments::Completed;
+use crate::core::zones;
 use crate::store::moments::{Moment, Place};
 use crate::store::todo_links::Link;
 use crate::todo_sync::ical::{self, Change, Refusal, Todo};
@@ -21,7 +22,7 @@ fn compose(
     turn: &Turn,
     texts: &Change,
     known: Option<&Series>,
-    tz: Tz,
+    tz: &TimeZone,
     now: i64,
 ) -> Result<(String, Todo), Refusal> {
     let mut new = ics.to_owned();
@@ -121,7 +122,7 @@ impl Applier<'_> {
     /// again: then its open date goes out alone.
     pub(super) fn series_anew(&self, ics: &str, link: &Link) -> Option<(String, Todo)> {
         let at = link.series.as_ref()?;
-        let (tz, now) = (self.tz, self.core.clock.now());
+        let (tz, now) = (&self.tz, self.core.clock.now());
         let mut new = ical::advance(ics, link.base.due, at.left, Some(at), tz, now).ok()?;
         let read = ical::read(&new, tz)?;
         if !ical::is_same_rule(&read.series.as_ref()?.rule, &at.rule) {
@@ -145,7 +146,7 @@ impl Applier<'_> {
             return Ok((Sent::Changed, None));
         };
         let now = self.core.clock.now();
-        let (new, read) = match compose(&ics, turn, texts, known, self.tz, now) {
+        let (new, read) = match compose(&ics, turn, texts, known, &self.tz, now) {
             Ok(new) => new,
             Err(Refusal::Unreadable) => return Ok((Sent::Changed, None)),
             Err(Refusal::Unfollowable) => return Ok((Sent::Refused, None)),
@@ -218,7 +219,7 @@ impl Applier<'_> {
         let is_misplaced = match is_date_refused {
             // The rule may be new to engram all the same.
             true => stored.series.is_none(),
-            false => local.is_misplaced(turn.series.as_ref(), turn.due, self.tz),
+            false => local.is_misplaced(turn.series.as_ref(), turn.due, &self.tz),
         };
         let is_owed_here = turn.act != Act::Keep || is_texted || is_misplaced;
 
@@ -476,16 +477,16 @@ impl Applier<'_> {
             return Ok(());
         };
         let series = turn.series.as_ref();
-        if !is_misplaced(&m, series, turn.due, self.tz) {
+        if !is_misplaced(&m, series, turn.due, &self.tz) {
             return Ok(());
         }
-        let zone = series.map(|s| ical::zone_of(s, self.tz));
+        let zone = series.map(|s| ical::zone_of(s, &self.tz));
         let is_due = m.effective() == turn.due;
         let place = Place {
             at: if is_due { m.at } else { turn.due },
             slot: series.map(|s| s.slot),
             rule: series.map(|s| s.rule.as_str()),
-            tz: zone.map_or(m.tz.as_str(), |z| z.name()),
+            tz: zone.as_ref().map_or(m.tz.as_str(), zones::name_of),
             keeps_snooze: is_due,
             by_hand: by_hand && !is_due,
         };
@@ -514,11 +515,9 @@ impl Applier<'_> {
         link.series = entry.series.or_else(|| known.filter(|_| entry.drops_rules));
         link.dropped = None;
         link.base = entry.side;
-        let tz = link
-            .series
-            .as_ref()
-            .map(|s| ical::zone_of(s, self.tz).name());
-        let tz = tz.or(entry.tz.as_deref()).unwrap_or(self.tz.name());
+        let zone = link.series.as_ref().map(|s| ical::zone_of(s, &self.tz));
+        let tz = zone.as_ref().map(zones::name_of).or(entry.tz.as_deref());
+        let tz = tz.unwrap_or(zones::name_of(&self.tz));
         let side = link.base.clone();
         self.core.note_from_todo(&side, tz, link).await?;
         Ok(Did::Wrote)

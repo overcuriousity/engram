@@ -444,8 +444,8 @@ pub(crate) async fn idle_foot(
         .into_iter()
         .map(
             |(id, title_hint, origin, created_at, opening)| IdleRecentRow {
-                day: chrono::DateTime::from_timestamp(created_at, 0)
-                    .map(|d| d.format("%Y-%m-%d").to_string())
+                day: crate::core::zones::in_utc(created_at)
+                    .map(|d| d.strftime("%Y-%m-%d").to_string())
                     .unwrap_or_default(),
                 at: created_at,
                 when: ago(created_at),
@@ -731,10 +731,9 @@ fn offer_view(o: crate::core::recommend::Offer, snippet: String) -> OfferView {
         when: o
             .at
             .and_then(|at| {
-                use chrono::TimeZone;
                 let zone = crate::core::moments::zone(o.at_tz.as_deref());
-                let local = zone.timestamp_opt(at, 0).single()?;
-                Some(local.format("%Y-%m-%d %H:%M").to_string())
+                let local = crate::core::zones::local_in(at, &zone)?;
+                Some(local.strftime("%Y-%m-%d %H:%M").to_string())
             })
             .unwrap_or_default(),
         // The rung rides on the link, the only place it still exists; every rung, the random one included.

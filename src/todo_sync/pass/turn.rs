@@ -2,7 +2,7 @@
 //! Every app's way of ticking comes down to that date, so a pass that was stopped after a write
 //! finds the other side already there, and only does what is left.
 
-use chrono_tz::Tz;
+use jiff::tz::TimeZone;
 
 use crate::todo_sync::ical::{self, is_same_rule};
 use crate::todo_sync::{Series, Side};
@@ -127,7 +127,7 @@ enum Moved {
 }
 
 /// Where the entry stands, by the rule the link knows.
-fn place(known: &Known, theirs: &Theirs, due: Option<i64>, tz: Tz) -> (Moved, Series) {
+fn place(known: &Known, theirs: &Theirs, due: Option<i64>, tz: &TimeZone) -> (Moved, Series) {
     let old = known.series;
     let base_due = known.base.due;
     // A rule that was dropped is still the known one.
@@ -171,7 +171,7 @@ fn place(known: &Known, theirs: &Theirs, due: Option<i64>, tz: Tz) -> (Moved, Se
         (Some(then), Some(now)) => then.checked_sub(now),
         _ => None,
     };
-    let zone = ical::zone_of(old, tz);
+    let zone = &ical::zone_of(old, tz);
     // Another program counts on from where the entry stood, which may be a moved date.
     let from_base = || {
         let base = Series {
@@ -217,7 +217,7 @@ fn place(known: &Known, theirs: &Theirs, due: Option<i64>, tz: Tz) -> (Moved, Se
 /// The series at the last date finished in engram since. One that was moved first goes on from there
 /// as `moved_to` says, and by a new rule from the date it was given with: the same as where a pass had
 /// seen it.
-fn walked(known: &Series, ours: &Ours, since: &[i64], zone: Tz) -> Series {
+fn walked(known: &Series, ours: &Ours, since: &[i64], zone: &TimeZone) -> Series {
     since.iter().fold(known.clone(), |s, &date| {
         if let Some((at, Some(rule))) = &ours.restated
             && *at == date
@@ -247,9 +247,9 @@ pub(super) fn ours_at(
     known: &Series,
     base_due: Option<i64>,
     ours: &Ours,
-    tz: Tz,
+    tz: &TimeZone,
 ) -> Option<(Series, Option<i64>)> {
-    let zone = ical::zone_of(known, tz);
+    let zone = &ical::zone_of(known, tz);
     let open = ours.open.as_ref();
     let by_hand = |s: Series, r: &Row| match r.due {
         // A snooze puts the one date off, and the series keeps its time.
@@ -296,8 +296,8 @@ pub(super) fn ours_at(
 }
 
 /// The date the series ended at in engram, with what was left then: an undo opens that one again.
-fn last_at(known: &Series, seen: &Series, ours: &Ours, act: Act, tz: Tz) -> Series {
-    let zone = ical::zone_of(known, tz);
+fn last_at(known: &Series, seen: &Series, ours: &Ours, act: Act, tz: &TimeZone) -> Series {
+    let zone = &ical::zone_of(known, tz);
     let open = ours.open.as_ref().and_then(|r| r.date.or(r.due));
     let last = match (ours.stand, act) {
         (Stand::Ticked { .. }, Act::Complete) => {
@@ -338,7 +338,7 @@ fn after_moved(
     seen: &Series,
     ours: &Ours,
     at: i64,
-    zone: Tz,
+    zone: &TimeZone,
 ) -> (Series, Option<Series>) {
     let next = known.after(known.slot, zone);
     let ticked = ours
@@ -362,7 +362,7 @@ fn after_moved(
 
 /// Whether the entry is what the BOOX calendar had before a date was done: it sends its own copy,
 /// however old, over what is there by then.
-fn is_old_copy(known: &Known, ours: &Ours, theirs: &Theirs, tz: Tz) -> bool {
+fn is_old_copy(known: &Known, ours: &Ours, theirs: &Theirs, tz: &TimeZone) -> bool {
     let (side, open) = (theirs.side, known.base.due);
     let Some(due) = side
         .due
@@ -370,8 +370,7 @@ fn is_old_copy(known: &Known, ours: &Ours, theirs: &Theirs, tz: Tz) -> bool {
     else {
         return false;
     };
-    let day =
-        |at| chrono::DateTime::from_timestamp(at, 0).map(|d| d.with_timezone(&tz).date_naive());
+    let day = |at| crate::core::zones::day_in(at, tz);
     let is_due = |at: i64| at == due || (side.all_day && day(at) == day(due));
     if known.is_new || open.is_none_or(is_due) {
         return false;
@@ -380,7 +379,7 @@ fn is_old_copy(known: &Known, ours: &Ours, theirs: &Theirs, tz: Tz) -> bool {
         return true;
     }
     // One ticked along with others there has no row here: it follows one that has.
-    let zone = ical::zone_of(known.series, tz);
+    let zone = &ical::zone_of(known.series, tz);
     let mut before: Vec<i64> = ours.past.iter().copied().filter(|&f| f < due).collect();
     before.sort_unstable();
     due < known.series.slot
@@ -395,7 +394,7 @@ fn is_old_copy(known: &Known, ours: &Ours, theirs: &Theirs, tz: Tz) -> bool {
 
 /// Exceptions tick a series and leave the entry at the date it had. An app that keeps no rule then
 /// writes that date, and means the open one: whether it did, and the side as it is meant.
-fn at_open_date(known: &Known, theirs: &Theirs, now: i64, tz: Tz) -> (Side, bool) {
+fn at_open_date(known: &Known, theirs: &Theirs, now: i64, tz: &TimeZone) -> (Side, bool) {
     let mut side = theirs.side.clone();
     let is_written = side.due.is_some() && side.due == ical::written_due(known.series, tz);
     if theirs.series.is_some() || known.is_new || !is_written {
@@ -405,8 +404,7 @@ fn at_open_date(known: &Known, theirs: &Theirs, now: i64, tz: Tz) -> (Side, bool
         return (side, false);
     };
     // Before its day, a tick is one of a date that has passed.
-    let day =
-        |at| chrono::DateTime::from_timestamp(at, 0).map(|d| d.with_timezone(&tz).date_naive());
+    let day = |at| crate::core::zones::day_in(at, tz);
     if !known.base.done
         && side.due < Some(known.series.slot)
         && day(theirs.done_at.unwrap_or(now)) < day(open)
@@ -419,7 +417,13 @@ fn at_open_date(known: &Known, theirs: &Theirs, now: i64, tz: Tz) -> (Side, bool
 
 /// `None`: there is no next date although the rule has not ended, so nothing is known, and nothing
 /// is done.
-pub(super) fn judge(known: &Known, ours: &Ours, theirs: &Theirs, now: i64, tz: Tz) -> Option<Turn> {
+pub(super) fn judge(
+    known: &Known,
+    ours: &Ours,
+    theirs: &Theirs,
+    now: i64,
+    tz: &TimeZone,
+) -> Option<Turn> {
     let base = known.base;
     let is_lost = theirs.series.is_none() && (theirs.drops_rules || theirs.side.done);
     let is_old = is_old_copy(known, ours, theirs, tz);
@@ -540,7 +544,7 @@ pub(super) fn judge(known: &Known, ours: &Ours, theirs: &Theirs, now: i64, tz: T
         });
     }
 
-    let zone = ical::zone_of(&seen, tz);
+    let zone = &ical::zone_of(&seen, tz);
     let from = match moved {
         Moved::Same => &seen,
         _ => known.series,
@@ -706,7 +710,7 @@ pub(super) fn judge(known: &Known, ours: &Ours, theirs: &Theirs, now: i64, tz: T
 mod tests {
     use super::*;
 
-    const BERLIN: Tz = Tz::Europe__Berlin;
+    const BERLIN: &TimeZone = crate::core::zones::BERLIN;
     const HOUR: i64 = 3_600;
     /// 2026-09-01, a Tuesday, 09:00 in Berlin.
     const D1: i64 = 1_788_246_000;
@@ -719,10 +723,9 @@ mod tests {
 
     fn series(rule: &str, slot: i64, left: Option<u32>) -> Series {
         let count = left.map_or(String::new(), |n| format!(";COUNT={n}"));
-        let local = chrono::DateTime::from_timestamp(slot, 0)
+        let local = crate::core::zones::local_in(slot, BERLIN)
             .unwrap()
-            .with_timezone(&BERLIN)
-            .format("%Y%m%dT%H%M%S");
+            .strftime("%Y%m%dT%H%M%S");
         Series {
             rule: rule.into(),
             slot,

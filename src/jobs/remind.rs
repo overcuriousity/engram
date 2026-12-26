@@ -345,7 +345,7 @@ pub fn compose(rows: &[crate::store::moments::DueRow], now: i64) -> (String, Str
         let when = crate::web::due::when_words(
             eff(&row.moment),
             now,
-            crate::core::moments::zone(Some(&row.moment.tz)),
+            &crate::core::moments::zone(Some(&row.moment.tz)),
         );
         // The opening only where the title is a name; otherwise the label already is the opening.
         let body = match row.named {
@@ -361,7 +361,7 @@ pub fn compose(rows: &[crate::store::moments::DueRow], now: i64) -> (String, Str
             let when = crate::web::due::due_words(
                 eff(&row.moment),
                 now,
-                crate::core::moments::zone(Some(&row.moment.tz)),
+                &crate::core::moments::zone(Some(&row.moment.tz)),
             );
             format!("{} — {when}", row.title)
         })
